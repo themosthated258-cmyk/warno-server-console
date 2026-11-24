@@ -2265,6 +2265,9 @@ def check_empty_restart(st, now, uptime_s, restart_fn):
     """T5：脏(封禁写盘待落盘)+空房满5分钟+容器启动>60s 才重启；有人绝不重启。
 
     总开关（POST /emptyrestart）关闭时只清计时，绝不重启。
+    BUG-025（2026-11-25）：名单未知（rcon_online is None：还没点名成功过、
+    或 RCON 失联）≠ 空房。此时不计时、不重启，计时清零，等拿到可靠名单
+    后重新数满 5 分钟。宁可多等，不可误重启满员房间。
     """
     if not EMPTY_RESTART_ENABLED:
         with st.lock:
@@ -2274,7 +2277,10 @@ def check_empty_restart(st, now, uptime_s, restart_fn):
         if not st.dirty:
             st.empty_since = None
             return False
-        online = st.rcon_online or []
+        if st.rcon_online is None:
+            st.empty_since = None
+            return False
+        online = st.rcon_online
         if online:
             st.empty_since = None
             return False
@@ -2465,6 +2471,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send({"ok": False, "error": "未知接口"}, 404)
 
     # ---------------- 写操作（默认关闭） ----------------
+    def _drain_body(self):
+        """丢弃请求体（有上限），让这次 HTTP 往善能干净收尾。"""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        while n > 0:
+            chunk = self.rfile.read(min(n, 65536))
+            if not chunk:
+                break
+            n -= len(chunk)
+
     def do_POST(self):
         from urllib.parse import urlparse
         path = urlparse(self.path).path.rstrip("/") or "/"
@@ -2472,6 +2490,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self._auth():
             return self._send({"ok": False, "error": "token 无效"}, 401)
         if not WRITE_ENABLED:
+            # 先读完请求体再回绝：否则 Windows 客户端会收到连接被中止
+            # （WinError 10053），而不是我们给的 403。
+            self._drain_body()
             return self._send({"ok": False, "error":
                                "写操作没开。启动时加 --allow-write 才能用这些接口"}, 403)
 
