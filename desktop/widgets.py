@@ -1,8 +1,25 @@
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFontMetrics, QPainter, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractScrollArea, QApplication, QComboBox, QLabel, QMessageBox,
     QSizePolicy, QSpinBox)
+
+
+def later(parent, ms, fn):
+    """ms 毫秒后在界面线程执行 fn。定时器挂在 parent 名下：parent 销毁时它一起销毁，
+    绝不会在页面关掉以后回来碰已经销毁的控件。
+
+    不要用 QTimer.singleShot(ms, lambda: self.xxx())：lambda 没有接收者，页面关了它照样触发
+    （2026-11-25 04:17 崩溃日志就是这个）。"""
+    timer = QTimer(parent)
+    timer.setSingleShot(True)
+
+    def _run():
+        timer.deleteLater()
+        fn()
+    timer.timeout.connect(_run)
+    timer.start(ms)
+    return timer
 
 
 # 注意：不要用应用级事件过滤器实现滚轮守卫。

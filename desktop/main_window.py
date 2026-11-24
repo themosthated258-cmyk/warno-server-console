@@ -1,5 +1,6 @@
 import ctypes
 import sys
+import time
 from ctypes import wintypes
 
 from PySide6.QtCore import QByteArray, QPoint, Qt, QTimer
@@ -7,6 +8,7 @@ from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton,
     QStackedWidget, QVBoxLayout, QWidget)
 
+from backend import runlog
 from . import theme as th
 from .dashboard import Dashboard
 from .dialogs import ServerManagerDialog, SiteDialog
@@ -24,6 +26,7 @@ HTCAPTION = 2
 HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT = 10, 11, 12, 13, 14
 HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT = 15, 16, 17
 RESIZE_BORDER = 8  # 逻辑像素，命中时按 DPI 比例换算成物理像素
+GUI_GAP_LOG_S = 2.0  # 界面线程超过这个时间没动过，就往运行日志记一笔
 
 
 def resize_hit(x, y, width, height, border):
@@ -183,6 +186,12 @@ class MainWindow(QMainWindow):
         self.dashboard.status.setText('刷新失败：' + str(error))
 
     def _auto_refresh(self):
+        # 界面线程被卡住时定时器不响；恢复后第一次跳动就能量出卡了多久，记下来备查。
+        now = time.monotonic()
+        gap = now - getattr(self, '_last_tick', now)
+        self._last_tick = now
+        if gap > GUI_GAP_LOG_S:
+            runlog('[界面] 界面线程 %.1f 秒没有响应（刚恢复）' % gap)
         if self.stack.currentWidget() is self.dashboard and self.isVisible():
             self.refresh_dashboard()
 

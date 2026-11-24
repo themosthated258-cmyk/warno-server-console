@@ -1,7 +1,7 @@
 import json
 import time
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QGridLayout, QHBoxLayout, QHeaderView,
@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 
 from backend import runlog
 from .dialogs import BAN_PRESETS, BanDialog
-from .widgets import confirm
+from .widgets import confirm, later
 
 
 class TeamSlotList(list):
@@ -300,7 +300,7 @@ class PlayersPage(QWidget):
         for pid in changed:
             for item in self.player_items.get(pid, []):
                 item.setBackground(QColor(201, 168, 106, 45))
-            QTimer.singleShot(1200, lambda p=pid: self._clear_flash(p))
+            later(self, 1200, lambda p=pid: self._clear_flash(p))
         self._render_teams()
 
     def _clear_flash(self, pid):

@@ -73,6 +73,38 @@ class TestUiRunlog(unittest.TestCase):
         import backend as B
         self.assertLessEqual(B.SIDE_SITE_POLL_S, 1.0)
 
+    def test_slow_request_is_logged(self):
+        # 「整个没响应」时要能查到是哪个请求等了很久
+        import time
+        runner = Runner(max_workers=1)
+        self.addCleanup(runner.shutdown)
+
+        def slow():
+            time.sleep(0.05)
+            return None
+        with mock.patch('desktop.workers.SLOW_CALL_S', 0.02), \
+                mock.patch('desktop.workers.runlog') as log:
+            runner.submit('action:kick:4:1', slow, lambda r: None, lambda e: None)
+            runner.pool.waitForDone(5000)
+        self.assertEqual(log.call_count, 1)
+        self.assertIn('action:kick:4:1', log.call_args[0][0])
+
+    def test_gui_thread_gap_is_logged(self):
+        # 界面线程被卡住时定时器不响；恢复后第一次跳动就能量出卡了多久
+        import time
+        from desktop.main_window import MainWindow
+        from desktop.state import UiState
+        from tests.qt_fakes import FakeApi, InlineRunner, memory_state
+        window = MainWindow(api=FakeApi(sites={'ok': True, 'sites': [], 'groups': []}),
+                             runner=InlineRunner(), state=memory_state())
+        self.addCleanup(window.close)
+        window._last_tick = time.monotonic() - 4.0
+        with mock.patch('desktop.main_window.runlog') as log:
+            window._auto_refresh()
+        self.assertEqual(log.call_count, 1)
+        self.assertIn('界面', log.call_args[0][0])
+        self.assertIn('4', log.call_args[0][0])
+
 
 if __name__ == '__main__':
     unittest.main()

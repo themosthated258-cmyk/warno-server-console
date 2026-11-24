@@ -1,4 +1,3 @@
-from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget)
@@ -7,6 +6,7 @@ from . import gamefields as gf
 from . import theme as th
 from .widgets import WheelSafeComboBox as QComboBox
 from .widgets import WheelSafeSpinBox as QSpinBox
+from .widgets import later
 
 
 class FieldCard(QFrame):
@@ -222,7 +222,7 @@ class SettingsPage(QScrollArea):
         if not accepted:
             card.show_error('这一项上一次应用尚未结束')
         else:
-            QTimer.singleShot(15000, lambda: self._apply_timeout(var))
+            later(self, 15000, lambda: self._apply_timeout(var))
 
     def _apply_timeout(self, var):
         card = self.cards[var]
@@ -243,7 +243,7 @@ class SettingsPage(QScrollArea):
         if result.get('message'):
             card.status.setText(result['message'])
             if result.get('ok'):
-                QTimer.singleShot(8000, lambda: self._fade_status(var))
+                later(self, 8000, lambda: self._fade_status(var))
             return
         if result.get('runtime_ok') and result.get('persist_ok') is False:
             card.status.setText('已立即生效，但重启保持失败：' + (result.get('error') or '落盘失败'))
@@ -251,7 +251,7 @@ class SettingsPage(QScrollArea):
             card.status.setText('已立即生效；纯 RCON 无法保证重启后保持')
         elif result.get('ok'):
             card.status.setText('已立即生效（重启该房后恢复默认）')
-            QTimer.singleShot(8000, lambda: self._fade_status(var))
+            later(self, 8000, lambda: self._fade_status(var))
         else:
             card.status.setText('应用失败：' + (result.get('error') or '服务器未确认'))
 

@@ -1,4 +1,5 @@
 import threading
+import time
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
 
@@ -6,6 +7,8 @@ from backend import runlog
 
 # 例行刷新（每 0.5~1 秒一次）偶尔撞车是正常的，不记；只记「点了没反应」要查的那些
 _PERIODIC_KEYS = ('snapshot:', 'console:feed:', 'dashboard')
+SLOW_CALL_S = 3.0     # 一个请求等超过这么久就往运行日志记一笔
+_last_slow = {}
 
 
 class CallSignals(QObject):
@@ -23,11 +26,19 @@ class Call(QRunnable):
 
     @Slot()
     def run(self):
+        t0 = time.monotonic()
         try:
             self.signals.done.emit(self.fn())
         except Exception as exc:
             self.signals.error.emit(str(exc))
         finally:
+            elapsed = time.monotonic() - t0
+            if elapsed > SLOW_CALL_S and elapsed - _last_slow.get(self.key, -999.0) >= 10.0:
+                # 同一个请求 10 秒内只记一次，免得刷屏
+                _last_slow[self.key] = elapsed
+                if len(_last_slow) > 500:
+                    _last_slow.clear()
+                runlog('[请求] %s 等了 %.1f 秒才返回' % (self.key, elapsed))
             self.signals.finished.emit(self.key)
 
 

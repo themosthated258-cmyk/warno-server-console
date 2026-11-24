@@ -5,6 +5,8 @@ from PySide6.QtCore import QEvent, Qt, QStringListModel, QTimer
 from PySide6.QtWidgets import (
     QCompleter, QHBoxLayout, QLineEdit, QPushButton, QTextEdit, QVBoxLayout, QWidget)
 
+from .widgets import later
+
 
 class ConsolePage(QWidget):
     def __init__(self, api, runner, room, history, on_players_refresh=None,
@@ -128,7 +130,7 @@ class ConsolePage(QWidget):
             self._refresh_after_send = False
             self.append('上一条命令尚未结束', '#c9a86a')
         else:
-            QTimer.singleShot(15000, self._send_timeout)
+            later(self, 15000, self._send_timeout)
 
     def _send_timeout(self):
         if self.send_button.isEnabled():
