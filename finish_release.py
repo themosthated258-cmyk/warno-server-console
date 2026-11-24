@@ -9,7 +9,7 @@ README、说明书、采集器、不含任何密码的示例配置；然后要�
 
 用法：python finish_release.py <发布目录>
 
-放在项目根目录而不是 packaging\ 下：packaging 是 Python 里一个常用库的名字，放那儿会撞车。
+放在项目根目录而不是 packaging/ 下：packaging 是 Python 里一个常用库的名字，放那儿会撞车。
 """
 import hashlib
 import json
