@@ -2,6 +2,11 @@ import threading
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
 
+from backend import runlog
+
+# 例行刷新（每 0.5~1 秒一次）偶尔撞车是正常的，不记；只记「点了没反应」要查的那些
+_PERIODIC_KEYS = ('snapshot:', 'console:feed:', 'dashboard')
+
 
 class CallSignals(QObject):
     done = Signal(object)
@@ -38,6 +43,8 @@ class Runner(QObject):
     def submit(self, key, fn, on_done, on_error):
         with self.lock:
             if key in self.active:
+                if not key.startswith(_PERIODIC_KEYS):
+                    runlog("[界面] 请求被忽略（同一个请求上一次还没返回）：%s" % key)
                 return False
             self.active.add(key)
         call = Call(key, fn)

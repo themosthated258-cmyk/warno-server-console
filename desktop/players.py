@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QInputDialog, QLabel, QLineEdit, QMenu, QPlainTextEdit, QPushButton, QStackedWidget,
     QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
+from backend import runlog
 from .dialogs import BAN_PRESETS, BanDialog
 from .widgets import confirm
 
@@ -482,6 +483,10 @@ class PlayersPage(QWidget):
         names = {'kick': '踢出', 'ban': '封禁', 'unban': '解封', 'rename': '改名',
                  'deck': '改卡组', 'side': '跳边', 'push_clean': '推送合规卡组'}
         label = names.get(self.pending_kind, '')
+        # 界面留痕：主人报「点了没反应」时，运行日志里能查到操作到底成没成、为什么没成
+        runlog("[操作] %s 成功 %d / %d%s" % (
+            label or self.pending_kind, success, self.pending,
+            ("；" + "；".join(failures)) if failures else ""))
         self._hold_status('%s成功 %d · 失败 %d%s' % (
             (label + '：') if label else '', success, self.pending - success,
             ('；' + '；'.join(failures)) if failures else ''))
