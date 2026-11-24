@@ -22,12 +22,13 @@ class TestDesktopRefresh(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_dashboard_polls_every_2s(self):
+    def test_dashboard_polls_every_500ms(self):
+        # 仪表盘每 2 秒才刷一次，是「人数变化上屏慢」里最大的一段等待；读的是本机内存，刷勤没有代价
         window = MainWindow(api=FakeApi(sites={'ok': True, 'sites': [], 'groups': []},
                                         dashboard={'ok': True, 'sites': []}),
                             runner=InlineRunner(), state=memory_state())
         self.addCleanup(window.close)
-        self.assertEqual(window.timer.interval(), 2000)
+        self.assertLessEqual(window.timer.interval(), 500)
 
     def test_room_players_poll_every_500ms(self):
         page = RoomPage(FakeApi(set_site={'ok': True}, maps_pool={'ok': True, 'maps': []}),

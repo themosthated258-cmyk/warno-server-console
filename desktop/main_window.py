@@ -77,7 +77,7 @@ class MainWindow(QMainWindow):
         if geometry:
             self.restoreGeometry(QByteArray.fromBase64(geometry.encode('ascii')))
         self.timer = QTimer(self)
-        self.timer.setInterval(2000)
+        self.timer.setInterval(500)   # 2026-11-25：2000 → 500 ms，仪表盘人数更快跟上（读的是本机内存）
         self.timer.timeout.connect(self._auto_refresh)
         self.timer.start()
         self.runner.submit('sites', lambda: self.api.call('sites'),
