@@ -9,4 +9,6 @@ python -m PyInstaller --noconfirm "WARNO控制器2.0桌面.spec"
 if errorlevel 1 exit /b 1
 python -c "import json,os,pathlib,shutil; p=pathlib.Path(os.environ['WARNO_RELEASE_DIR']); shutil.move(str(p/'_internal'/'data'),str(p/'data')); (p/'config.template.json').write_text(json.dumps({'groups':[]},ensure_ascii=False,indent=2),encoding='utf-8')"
 if errorlevel 1 exit /b 1
+python finish_release.py "%WARNO_RELEASE_DIR%"
+if errorlevel 1 exit /b 1
 echo DONE: %WARNO_RELEASE_DIR%\WARNO控制器2.0.exe
