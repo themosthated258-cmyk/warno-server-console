@@ -1080,7 +1080,18 @@ def docker_log_stream(container, tail=None, since=None):
 RCON_AUTH, RCON_AUTH_RESP, RCON_EXEC, RCON_RESP = 3, 2, 2, 0
 RCON_POLL_BUSY = 60.0           # T6：dis 降频——名单以日志为准，RCON 只做低频对账
 RCON_POLL_IDLE = 60.0           # T6：空房 likewise 60s（原 0.5/2s 是 dis 刷屏元凶）
-ROSTER_SOURCE = "rcon"          # T6：影子期默认 rcon 权威；24h 零漂移后 T8 切 "log"
+
+
+def roster_source_from_env(env):
+    """名单来源："rcon"（默认，60 秒一次的点名）或 "log"（日志事件，实时）。
+
+    由环境变量 WARNO_ROSTER_SOURCE 设定，这样服务器上切来源只改 systemd 配置，
+    程序文件和仓库保持一致。写了不认识的值一律回到 rcon，绝不因为拼错就乱来。"""
+    value = (env.get("WARNO_ROSTER_SOURCE") or "").strip().lower()
+    return value if value in ("rcon", "log") else "rcon"
+
+
+ROSTER_SOURCE = roster_source_from_env(os.environ)   # T6：影子期默认 rcon 权威；24h 零漂移后切 "log"
 
 
 def rcon_config(container):
