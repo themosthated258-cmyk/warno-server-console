@@ -1,0 +1,2848 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+WARNO 日志代理（本地版）—— 单文件、零依赖
+
+作用：读取 WARNO Docker 容器日志 → 解析成结构化数据 → 提供只读 HTTP 接口
+      本地 App 主动拉取即可，穿透任何 NAT。
+
+运行（推荐：自动发现所有房间）：
+    sudo python3 warno_agent.py --auto --port 27960 --token 你的口令
+
+运行（手动指定房间）：
+    sudo python3 warno_agent.py --container warno-server1 warno-server2 --port 27960 --token 口令
+
+自测（不需要服务器，直接喂日志文件）：
+    python3 warno_agent.py --replay sample.log
+
+只依赖 Python 标准库；日志读取用 docker 命令，不装任何 Python 包。
+"""
+
+import argparse
+import base64
+import json
+import os
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from collections import OrderedDict, deque
+from datetime import datetime, timezone, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "0.1.7"
+# 打包时刻：用来确认服务器上跑的到底是不是最新这一份
+BUILD = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime())
+
+# Windows 控制台默认 GBK，强制 UTF-8，避免中文乱码
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+# ============================================================
+#  日志解析规则
+#  全部来自真实 WARNO 服务器日志，逐条验证过
+# ============================================================
+
+RULES = [
+    # 玩家
+    ("player_join", re.compile(r'Client added in session \(EugNetId : (?P<id>\d+),'
+                               r'.*?IP : (?P<ip>[\d.]+):(?P<port>\d+)\)')),
+    ("player_prop", re.compile(r'Setting initial player property (?P<key>\w+) '
+                               r'with value (?P<val>.*?) \(mms id (?P<id>\d+)\)')),
+    ("client_var", re.compile(r'Client (?P<id>\d+) variable (?P<key>\w+) set to "?(?P<val>.*?)"?$')),
+    ("client_req", re.compile(r'Client (?P<id>\d+) request command : (?P<cmd>.+)$')),
+    ("player_leave", re.compile(r'Disconnecting client (?P<id>\d+) with IP (?P<ip>[\d.]+):(?P<port>\d+) '
+                                r'\(reason : (?P<reason>\d+)\)')),
+    ("player_neterr", re.compile(r'Network error with player (?P<id>\d+) at IP')),
+    ("pending_reject", re.compile(r'Rejecting pending client with IP (?P<ip>[\d.]+):(?P<port>\d+) '
+                                  r'\(reason : (?P<reason>\d+)\)')),
+    ("new_client", re.compile(r'New client trying to connect from IP (?P<ip>[\d.]+):(?P<port>\d+)')),
+    # 封禁
+    ("banned", re.compile(r'Client (?P<id>\d+) has been banned during (?P<hours>\d+) hours?')),
+    ("unbanned", re.compile(r'Client (?P<id>\d+) has been unbanned')),
+    # 服务器变量（一条覆盖：地图 / 人数 / 计时 / 阶段 / 所有设置项）
+    ("server_var", re.compile(r'^Variable (?P<key>\w+) set to "?(?P<val>.*?)"?$')),
+    ("server_var_rejected", re.compile(r'^Variable (?P<key>\w+) not set to "?(?P<val>.*?)"? '
+                                       r'\(reason : (?P<reason>.+)\)$')),
+    ("map_added", re.compile(r'^Adding map : (?P<code>.+)$')),
+    ("map_reading", re.compile(r'^Reading Map list from (?P<file>.+)$')),
+    ("server_boot", re.compile(r'^Initializing Server Properties')),
+    ("server_matchmaking", re.compile(r'^Entering in matchmaking state')),
+    ("phase_line", re.compile(r'^Entering in (?P<name>\w+) phase state')),
+    # RCON 审计
+    ("rcon_cmd", re.compile(r'^RCon request command : (?P<cmd>.+)$')),
+    ("rcon_auth", re.compile(r'New rcon connection validated -> (?P<ip>\S+) : (?P<port>\d+)')),
+    ("rcon_new", re.compile(r'^New Rcon connection in progress')),
+    # 服务器公开地址
+    ("public_addr", re.compile(r'dedicated server can be used by clients on IP '
+                               r'(?P<ip>[\d.]+):(?P<port>\d+)')),
+    # SteamID
+    ("steam64", re.compile(r'VirtualData/SteamGamerPicture/(?P<steam64>\d{17})')),
+]
+
+# 这些变量属于"玩家资料"，不进服务器设置表
+PLAYER_KEYS = {"PlayerUserId", "PlayerName", "PlayerLevel", "PlayerElo",
+               "PlayerRank", "PlayerAvatar", "PlayerDeckContent", "PlayerReady",
+               "PlayerAlliance", "PlayerIALevel"}
+
+# 这些服务器变量进设置表（其余也会收，只是这几个重点展示）
+SETTING_KEYS = {
+    "ServerName", "Password", "NbMaxPlayer", "NbMinPlayer", "MaxTeamSize",
+    "DeltaMaxTeamSize", "GameType", "CombatRule", "InitMoney", "IncomeRate",
+    "Upkeep", "TimeLimit", "ScoreLimit", "WarmupCountdown", "LoadingTimeMax",
+    "DeploiementTimeMax", "DebriefingTimeMax", "AllowObservers", "ObserverDelay",
+    "MapRotationType", "InverseSpawnPoints", "MapSelection", "CoopVsAI",
+    "MustRandomizeStartingPoints", "DivisionTagFilter", "AutoFillAI",
+    "DeltaTimeCheckAutoFillAI", "PlayerMinLevel", "PlayerMaxLevel", "Private",
+    "WithHost", "Seed", "TickRate", "NbIA", "IsNetworkMode", "EnvironmentSettings",
+    "GameMode", "DeploymentMode",
+}
+
+# 注意：玩家阵营（北约/华约）**故意不采集**。
+# 实测对账（用游戏截图当标准答案，20 人）：日志能给对的只有 14 个，
+# 6 个完全没记录（全是北约方向的），还有 1 个是过期的旧值（错的比缺的更危险）。
+# 游戏只记录部分阵营变动，根本不记录"被分配到北约"。所以这一列不做。
+# 但"跳边"这个**动作**照常支持：setpvar <ID> PlayerAlliance <0|1>
+
+# --- 比赛阶段 ---------------------------------------------------------------
+# 数字来自这个房间实跑日志，而且服务器自己会在下一行写出阶段名：
+#     Variable GameState set to "51"  ->  Entering in loading phase state
+#     Variable GameState set to "52"  ->  Entering in deploiement phase state
+#     Variable GameState set to "53"  ->  Entering in command phase state
+#     Variable GameState set to "101" ->  Entering in debriephing phase state
+# 0 是大厅（等玩家进人），它没有对应的 Entering 行。
+# 十个房间合计跑了几百场，只出现过这 5 个值。
+# 时长也自洽：52 恒定 180 秒 = DeploiementTimeMax；101 最长 131 秒 = DebriefingTimeMax。
+GAME_PHASE = {
+    0:   ("lobby",      "等待玩家"),
+    51:  ("loading",    "加载地图"),
+    52:  ("deployment", "部署阶段"),
+    53:  ("command",    "战斗中"),
+    101: ("debriefing", "结算"),
+}
+
+# 引擎自己的拼法（deploiement / debriephing 是官方原文，不是错别字）
+ENGINE_PHASE_ALIAS = {
+    "loading": 51, "deploiement": 52, "deployment": 52,
+    "command": 53, "debriephing": 101, "debriefing": 101,
+}
+
+# 断线原因码（从真实日志归纳，待后续验证补全）
+REASON_TEXT = {
+    "21": "对局结束，断开连接",   # 每场比赛结束时全体玩家都会收到这个
+    "24": "被踢出 / 被封禁",
+    "25": "连接被拒绝",
+    "26": "连接被拒绝",
+    "42": "网络掉线",
+}
+
+MAX_EVENTS = 800
+MAX_RAW_LINES = 2000
+
+# ============================================================
+#  内置网页监控面板
+#  纯内联 HTML/CSS/JS，不引用任何外部资源（服务器在境外，加载 CDN 很慢）。
+#  用途：没装本地程序时也能用浏览器看；也方便远程排障。
+# ============================================================
+DASHBOARD_HTML = r"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WARNO 服务器监控</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0d1117;color:#e6edf3;font:14px/1.55 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;padding:22px}
+header{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:16px;flex-wrap:wrap;gap:10px}
+h1{font-size:17px;font-weight:600}
+.sub{color:#7d8590;font-size:12px}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#3fb950;margin-right:6px;vertical-align:middle}
+.dot.bad{background:#f85149}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:12px}
+.card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:14px;cursor:pointer;transition:border-color .15s,transform .15s}
+.card:hover{border-color:#58a6ff;transform:translateY(-1px)}
+.card.sel{border-color:#58a6ff;box-shadow:0 0 0 1px #58a6ff}
+.card.dead{opacity:.45}
+.r{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.nm{font-weight:600;font-size:13px}
+.mp{color:#7d8590;font-size:12px;margin-top:7px;word-break:break-all;min-height:19px}
+.ft{display:flex;justify-content:space-between;align-items:center;margin-top:10px}
+.cnt{font-size:20px;font-weight:700}
+.cnt small{font-size:11px;color:#7d8590;font-weight:400}
+.b{font-size:11px;padding:2px 9px;border-radius:20px;font-weight:600;white-space:nowrap}
+.p-lobby{background:#21262d;color:#8b949e}
+.p-loading{background:#0d419d;color:#cae8ff}
+.p-deployment{background:#9e6a03;color:#fff8c5}
+.p-command{background:#1a7f37;color:#dafbe1}
+.p-debriefing{background:#6639ba;color:#fbefff}
+.p-other{background:#484f58;color:#e6edf3}
+.panel{margin-top:18px;background:#161b22;border:1px solid #30363d;border-radius:10px;padding:14px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;color:#7d8590;font-weight:500;font-size:12px;padding:4px 8px;border-bottom:1px solid #30363d}
+td{padding:5px 8px;border-bottom:1px solid #21262d}
+.nato{color:#58a6ff;font-weight:600}
+.pact{color:#f85149;font-weight:600}
+.dim{color:#7d8590}
+</style></head><body>
+<header>
+  <div><h1>WARNO 服务器监控</h1>
+  <div class="sub" id="meta">连接中…</div></div>
+  <div class="sub" id="clock"></div>
+</header>
+<div class="grid" id="rooms"></div>
+<div class="panel" id="panel"><div class="dim">点上面任意一个房间看在线玩家</div></div>
+<script>
+var TOKEN = new URLSearchParams(location.search).get('token') || '';
+var sel = null, detail = null, lastOk = 0;
+function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+function badge(k,label){
+  var cls = 'p-' + (['lobby','loading','deployment','command','debriefing'].indexOf(k)>=0 ? k : 'other');
+  return '<span class="b ' + cls + '">' + esc(label || '未知') + '</span>';
+}
+function num(n){ if(n==null) return '—'; var m=Math.floor(n/60), s=n%60; return m + ':' + (s<10?'0':'') + s; }
+function render(d){
+  lastOk = Date.now();
+  var cs = d.containers || {};
+  var names = Object.keys(cs).sort(function(a,b){
+    return (parseInt(a.replace(/\D/g,''),10)||0) - (parseInt(b.replace(/\D/g,''),10)||0); });
+  var html = '';
+  names.forEach(function(n){
+    var c = cs[n];
+    var st = c.online_count > 0 ? '在玩' : '空闲';
+    html += '<div class="card' + (n===sel?' sel':'') + (c.log_ok?'':' dead') + '" data-n="' + esc(n) + '">'
+      + '<div class="r"><span class="nm">' + esc(n) + '</span>' + badge(c.game_phase, c.game_phase_label) + '</div>'
+      + '<div class="mp">' + esc(c.map || '（还没读到地图）') + '</div>'
+      + '<div class="ft"><span class="cnt">' + c.online_count + ' <small>人在线</small>'
+      + (c.online_source === 'log' ? ' <span class="b p-deployment" style="font-size:10px">参考值</span>' : '')
+      + '</span>'
+      + '<span class="sub">' + esc(st) + (c.time_left!=null ? ' · ' + num(c.time_left) : '') + '</span></div>'
+      + '</div>';
+  });
+  document.getElementById('rooms').innerHTML = html;
+  var tot = 0; names.forEach(function(n){ tot += cs[n].online_count; });
+  document.getElementById('meta').innerHTML = '<span class="dot"></span>' + names.length
+    + ' 个房间 · 共 ' + tot + ' 人在线 · 采集器 ' + esc(d.agent_version || '') + ' · 每秒刷新';
+  // 摘要里没有玩家名单，所以详情必须单独拉一次（见 loadDetail）
+  if (sel && detail && detail.container === sel) showDetail(detail);
+  var els = document.querySelectorAll('.card');
+  for (var i=0;i<els.length;i++) els[i].onclick = function(){ selectRoom(this.getAttribute('data-n')); };
+}
+
+// 摘要只有人数，玩家名单要单独问一次这个房间的详情
+function loadDetail(n){
+  fetch('/state?container=' + encodeURIComponent(n), {headers:{'X-Agent-Token':TOKEN}})
+    .then(function(r){ return r.json(); })
+    .then(function(d){ detail = d; showDetail(d); })
+    .catch(function(){});
+}
+function selectRoom(n){
+  sel = n;
+  detail = null;
+  document.getElementById('panel').innerHTML = '<div class="dim">读取中…</div>';
+  loadDetail(n);
+}
+function showDetail(c){
+  var ps = c.online_players || [];
+  var h = '<div class="r" style="margin-bottom:10px"><b>' + esc(c.container) + '</b>'
+        + '<span class="sub">' + esc(c.public_addr || '') + '</span></div>';
+  if (!ps.length) { h += '<div class="dim">这个房间现在没有玩家在线</div>'; }
+  else {
+    h += '<table><tr><th>玩家</th><th>等级</th><th>SteamID</th></tr>';
+    ps.sort(function(a,b){ return (b.level||0)-(a.level||0); });
+    ps.forEach(function(p){
+      h += '<tr><td>' + esc(p.name || p.id) + '</td><td>' + (p.level==null?'—':p.level)
+         + '</td><td class="dim" style="font-size:12px">' + esc(p.steam64 || '—') + '</td></tr>';
+    });
+    h += '</table>';
+  }
+  document.getElementById('panel').innerHTML = h;
+}
+function tick(){
+  document.getElementById('clock').textContent = new Date().toLocaleTimeString('zh-CN');
+  fetch('/state', {headers:{'X-Agent-Token':TOKEN}})
+    .then(function(r){ return r.json(); })
+    .then(render)
+    .catch(function(){
+      document.getElementById('meta').innerHTML = '<span class="dot bad"></span>连不上采集器（' + (TOKEN?'':'没带令牌') + '）';
+    });
+  if (sel) loadDetail(sel);   // 选中的房间，详情也每秒刷新
+}
+tick();
+setInterval(tick, 1000);
+</script></body></html>
+"""
+
+# 回扫历史会把当天所有来过的人都读进来（单房间上千条）。代理是要长期常驻的，
+# 所以离线玩家必须有上限，否则跑几天后内存和回包体积都会失控。
+# 直读日志文件只能轮询（普通文件没法 select 阻塞等待）。
+# 轮询太快费 CPU，太慢又感知不到"有人进服"，所以做成自适应的：
+# 刚读到过新行就快轮询，一直没动静就逐步放慢。
+POLL_MIN = 0.20                # 有动静时
+POLL_SLOW = 0.35               # 安静 5 秒后
+POLL_MAX = 0.60                # 安静 30 秒后
+CONTAINER_CHECK_INTERVAL = 120 # 多久检查一次容器还在不在
+PLAYER_TTL = 3 * 3600          # 离线超过 3 小时就清掉
+MAX_OFFLINE_PLAYERS = 200      # 每个房间最多保留这么多离线玩家
+PRUNE_EVERY = 3000             # 每解析这么多行清理一次
+
+
+class State:
+    """全部解析结果都在这里，线程安全。"""
+
+    def __init__(self, container):
+        self.lock = threading.RLock()
+        self.container = container
+        self.started_at = time.time()
+        self.historical = False
+        self.suppress_events = False   # 回扫历史时只重建状态，不产生事件
+        self.last_line_at = None       # 断流重连时用 --since 续读，避免漏行
+        self.line_count = 0
+        self.event_seq = 0
+        self.raw_lines = deque(maxlen=MAX_RAW_LINES)
+        self.events = deque(maxlen=MAX_EVENTS)
+        self.players = OrderedDict()
+        self.server = {
+            "map": None, "game_state": None,
+            "game_phase": None, "game_phase_label": None, "game_phase_source": None,
+            "time_left": None,
+            "time_left_unlimited": None,
+            "players_count": 0, "session_id": None, "public_addr": None,
+            "version": None, "settings": {}, "rotation": [], "password_set": False,
+            "container_present": True,
+            "container_running": True,
+            "boot_count": 0, "last_event_at": None,
+        }
+        self.bans = deque(maxlen=200)      # 封禁审计
+        self.rcon_log = deque(maxlen=300)  # RCON 审计
+        self.rejected = OrderedDict()      # key -> 最近一次被拒绝的设置（同 key 只留最新）
+        self.log_ok = False                # 这个房间的日志到底读到没有
+        self.backfill_info = {}            # /debug 用：回扫命令、返回码、行数
+        self.rcon_online = None            # RCON 给的权威在线名单；None = 还没成功过
+        self.ini_settings = {}             # variables.ini 里的落盘值（日志还没回放出来时的兜底）
+        self.rcon_at = None                # 上次 RCON 成功的时刻
+        self.guard = {"enabled": False, "banned": []}  # 每房卡组保安配置；启动时从 deck_guard.json 覆盖
+        self.rcon_link = None              # 常驻 RCON 连接（rcon_poller 存入），保安回推复用
+        self.last_pushed = {}              # pid -> 上次回推的卡组码；防"回推→服务器回声→再回推"死循环
+        self.guard_stats = {"push": 0, "degrade": 0, "skip_strat": 0}  # 保安动作计数
+        self.dirty = False               # T5：封禁文件被采集器写过=待重启落盘
+        self.empty_since = None          # T5：空房计时起点
+        self.roster_mismatches = 0       # T6：日志名单与 RCON 对账差异次数
+        self.roster_seeded = False       # 首 poll 是否已用 RCON 快照播种日志名单
+
+    # ---------- 事件 ----------
+    def emit(self, kind, text, **extra):
+        if self.suppress_events:
+            return None
+        with self.lock:
+            self.event_seq += 1
+            ev = {"seq": self.event_seq, "kind": kind, "text": text,
+                  "container": self.container, "at": round(time.time(), 3),
+                  "historical": self.historical}
+            ev.update(extra)
+            self.events.append(ev)
+            self.server["last_event_at"] = ev["at"]
+            return ev
+
+    def player(self, pid):
+        pid = str(pid)
+        p = self.players.get(pid)
+        if p is None:
+            p = {"id": pid, "name": None, "level": None, "elo": None, "rank": None,
+                 "steam64": None, "deck_len": None,
+                 "ready": False, "online": False, "ip": None,
+                 "joined_at": None, "left_at": None, "last_seen": None,
+                 "identified": False,
+                 # T4：师属/阵营默认键。coalition 0=NATO 1=PACT None=未知（Mod/未知师不猜）；
+                 # deck_at 预留单调时间戳位（0=尚无卡组，任何真实时间戳都 >= 0）。
+                 "division": None, "coalition": None, "deck": "", "deck_at": 0}
+            self.players[pid] = p
+        return p
+
+    # ---------- 比赛阶段 ----------
+    def set_phase(self, code, engine_name=None, source="GameState"):
+        """记录比赛阶段。数字来自 GameState，名字优先用引擎自己打的那行
+        "Entering in xxx phase state"（那是权威来源），其次才用内置对照表。"""
+        with self.lock:
+            info = GAME_PHASE.get(code)
+            s = self.server
+            label = (info[1] if info else None) or engine_name or ("状态 %s" % code)
+            changed = s["game_phase_label"] != label
+            s["game_state"] = code
+            s["game_phase"] = (info[0] if info else None) or                               ((engine_name or "").lower() or None)
+            s["game_phase_label"] = label
+            s["game_phase_source"] = source
+            if changed:
+                self.emit("phase", "比赛阶段 → %s" % label, game_state=code,
+                          phase=s["game_phase"])
+
+    # ---------- 被拒绝的设置 ----------
+    def reject(self, key, value, reason):
+        """服务器拒了某个设置。同一个 key 只保留最新一条，避免刷屏。"""
+        with self.lock:
+            self.rejected[key] = {"key": key, "value": value, "reason": reason,
+                                  "at": round(time.time(), 3)}
+
+    def accept(self, key, value):
+        """同一个 key 后来又被服务器接受了（真实日志里 LoadingTimeMax 就会先拒后收），
+        说明那条"拒绝"只是启动阶段的钳制，不是配置错误，撤销告警。"""
+        with self.lock:
+            rec = self.rejected.get(key)
+            if rec is not None and str(rec.get("value")) == str(value):
+                self.rejected.pop(key, None)
+
+    def drop_online(self, reason=""):
+        """清空日志跟踪的在线状态。**只在服务器真的重启时用**
+        （Initializing Server Properties）—— 那一刻之前的连接确实全没了。
+
+        不要用在 UniqueSessionId 变化上：实测它每开一局都会变，而玩家连着不动。
+        在线名单现在以 RCON 为准，这个日志跟踪只是 RCON 不可用时的兜底。"""
+        with self.lock:
+            n = 0
+            for p in self.players.values():
+                if p["online"]:
+                    p["online"] = False
+                    if not self.suppress_events:
+                        p["left_at"] = time.time()
+                    n += 1
+            return n
+
+    # ---------- 清理 ----------
+    def prune(self, now=None):
+        """丢掉过期的离线玩家，保留在线的人和最近的离线记录。"""
+        now = now or time.time()
+        with self.lock:
+            offline = [(pid, p) for pid, p in self.players.items() if not p["online"]]
+            if not offline:
+                return 0
+            offline.sort(key=lambda kv: (kv[1].get("last_seen")
+                                         or kv[1].get("left_at") or 0), reverse=True)
+            drop = []
+            for i, (pid, p) in enumerate(offline):
+                seen = p.get("last_seen") or p.get("left_at") or 0
+                if i >= MAX_OFFLINE_PLAYERS or (seen and now - seen > PLAYER_TTL):
+                    drop.append(pid)
+            for pid in drop:
+                self.players.pop(pid, None)
+            return len(drop)
+
+    # ---------- 在线名单 ----------
+    def online_view(self):
+        """谁在线。ROSTER_SOURCE=log 时以日志事件为准（实时）；默认 rcon 权威（影子期）。"""
+        with self.lock:
+            if ROSTER_SOURCE == "log":
+                return [p for p in self.players.values() if p["online"]], "log"
+            if self.rcon_online is not None:
+                out = []
+                for pid, nm in self.rcon_online:
+                    p = self.player(pid)
+                    if nm and not p["name"]:
+                        p["name"] = nm          # 日志还没读到名字时先用 RCON 的
+                    out.append(p)
+                return out, "rcon"
+            return [p for p in self.players.values() if p["online"]], "log"
+
+    # ---------- 快照 ----------
+    def summary(self):
+        """轻量摘要：标签页列表轮询用这一份，体积只有几 KB。"""
+        with self.lock:
+            s = self.server
+            on, _src = self.online_view()
+            return {
+                "container": self.container,
+                "agent_version": VERSION,
+                "build": BUILD,
+                "uptime_s": int(time.time() - self.started_at),
+                "lines_parsed": self.line_count,
+                "log_ok": self.log_ok,
+                "map": s["map"],
+                "game_state": s["game_state"],
+                "game_phase": s["game_phase"],
+                "game_phase_label": s["game_phase_label"],
+                "time_left": s["time_left"],
+                "time_left_unlimited": s["time_left_unlimited"],
+                "players_count": s["players_count"],
+                "online_count": len(on),
+                "online_human_count": len([p for p in on if p["identified"]]),
+                "online_source": "rcon" if self.rcon_online is not None else "log",
+                "container_running": s.get("container_running", True),
+                "server_name": s["settings"].get("ServerName"),
+                "settings_count": len(s["settings"]),
+                "rotation_count": len(s["rotation"]),
+                "public_addr": s["public_addr"],
+                "session_id": s["session_id"],
+                "password_set": s["password_set"],
+                "container_present": s["container_present"],
+                "last_event_at": s["last_event_at"],
+                "warning_count": len(self.rejected),
+            }
+
+    def snapshot(self, full=False):
+        """单房间详情。默认只带在线玩家：回扫出来的历史玩家可能有上千条，
+        每次轮询都全量回传，本地 App 要白白解析好几 MB。要全量就加 ?full=1。"""
+        with self.lock:
+            on, src = self.online_view()
+            humans = [p for p in on if p["identified"]]
+            out = {
+                "agent_version": VERSION,
+                "build": BUILD,
+                "container": self.container,
+                "uptime_s": int(time.time() - self.started_at),
+                "lines_parsed": self.line_count,
+                "log_ok": self.log_ok,
+                "server": dict(self.server),
+                "online_players": on,
+                "online_count": len(on),
+                "online_source": src,          # rcon = 权威；log = 参考（会漂）
+                "container_running": self.server.get("container_running", True),
+                "roster_mismatches": self.roster_mismatches,   # T6
+                "rcon_at": self.rcon_at,
+                "online_human_count": len(humans),
+                "players_known": len(self.players),
+                "bans": list(self.bans),
+                "warnings": list(self.rejected.values()),
+            }
+            if full:
+                out["players"] = list(self.players.values())
+            return out
+
+
+def parse_line(st, line, ts=None):
+    """解析一行日志，返回事件类型（或 None）。
+    ts 是 docker 给的纳秒级时间戳（ISO 字符串）；直读日志文件时能拿到，
+    回退到 docker logs 时拿不到，就只能用代理自己的墙钟时间。"""
+    line = line.rstrip("\r\n")
+    if not line.strip():
+        return None
+    st.line_count += 1
+    at = iso_to_epoch(ts) or round(time.time(), 3)
+    st.raw_lines.append({"at": at, "line": line,
+                         "backfill": st.suppress_events})
+    if st.line_count % PRUNE_EVERY == 0:
+        st.prune()
+
+    for kind, rx in RULES:
+        m = rx.search(line)
+        if not m:
+            continue
+        g = m.groupdict()
+
+        # ---- 玩家加入 ----
+        if kind == "player_join":
+            p = st.player(g["id"])
+            if g.get("ip"):
+                p["ip"] = g["ip"]
+            if not p["online"]:
+                p["online"] = True
+                if not st.suppress_events:      # 回扫时是历史重放，墙钟时间无意义
+                    p["joined_at"] = time.time()
+                st.emit("join", "玩家 %s 加入" % (p["name"] or g["id"]), player_id=g["id"])
+            return kind
+
+        # ---- 玩家资料 ----
+        if kind == "player_prop":
+            pid, key, val = g["id"], g["key"], g["val"]
+            p = st.player(pid)
+            if key == "PlayerName":
+                p["name"] = val
+            elif key == "PlayerLevel":
+                p["level"] = _int(val)
+            elif key == "PlayerElo":
+                p["elo"] = _int(val)
+            elif key == "PlayerRank":
+                p["rank"] = _int(val)
+            elif key == "PlayerAvatar":
+                m2 = re.search(r'SteamGamerPicture/(\d{17})', val or "")
+                if m2:
+                    p["steam64"] = m2.group(1)
+            p["identified"] = True
+            p["last_seen"] = time.time()
+            return kind
+
+        # ---- 服务器确认的玩家变量（权威状态）----
+        if kind == "client_var":
+            pid, key, val = g["id"], g["key"], g["val"]
+            p = st.player(pid)
+            p["last_seen"] = time.time()
+            if key == "PlayerName":
+                if p["name"] and p["name"] != val:
+                    st.emit("rename", "玩家 %s 改名为 %s" % (p["name"], val), player_id=pid)
+                p["name"] = val
+            elif key == "PlayerReady":
+                p["ready"] = (val == "1")
+            elif key == "PlayerDeckContent":
+                p["deck_len"] = len(val or "")
+                p["deck"] = val or ""
+                p["deck_at"] = at   # T4-fix1：最新 deck 事件时间戳，供 2.0 消费侧单调锁比较
+                try:
+                    d = parse_deck(val) if val else None
+                    p["division"] = d['division'] if d else None   # T4：审计/投影用真实师号
+                    # T4-fix1：Mod 师号即便与原版可玩师碰撞也不猜阵营（modded=1 → null）；division 照实记录
+                    m = DIV_META.get(d['division']) if (d and not d['modded']) else None
+                    p["coalition"] = m['coal'] if m else None
+                except Exception:
+                    # 坏码只记 skip_invalid（下方 maybe_guard 会给出该态），不拖垮解析
+                    p["division"] = None
+                    p["coalition"] = None
+                act, nc = maybe_guard(st, pid, val, DIV_META, UNIT_NAMES)
+                if act == 'push' and st.rcon_link is not None:
+                    resp = st.rcon_link.command('setpvar %s PlayerDeckContent %s' % (pid, nc))
+                    st.last_pushed[pid] = nc
+                    audit('guard_push', {'room': st.container, 'player': pid,
+                                         'removed': guard_filter(val, {b['id'] for b in st.guard['banned']},
+                                                                 banned_names=UNIT_NAMES)['removed'],
+                                         'resp': resp})
+                elif act in ('degrade_complex', 'degrade_emptied', 'skip_strat', 'skip_invalid'):
+                    audit('guard_' + act, {'room': st.container, 'player': pid, 'division': p.get('division')})
+            return kind
+
+        # ---- 玩家离开 ----
+        if kind == "player_leave":
+            pid, reason = g["id"], g["reason"]
+            p = st.player(pid)
+            p["ip"] = g["ip"]
+            if p["online"]:
+                p["online"] = False
+                if not st.suppress_events:
+                    p["left_at"] = time.time()
+            st.emit("leave", "玩家 %s 离开（%s）" % (p["name"] or pid,
+                                                   REASON_TEXT.get(reason, "原因码 " + reason)),
+                    player_id=pid, reason=reason)
+            return kind
+
+        # ---- 封禁 / 解封 ----
+        if kind == "banned":
+            pid, hours = g["id"], g["hours"]
+            p = st.player(pid)
+            rec = {"at": time.time(), "player_id": pid, "name": p["name"], "hours": hours,
+                   "action": "ban"}
+            st.bans.append(rec)
+            st.emit("ban", "玩家 %s 被封禁 %s 小时" % (p["name"] or pid, hours),
+                    player_id=pid, hours=hours)
+            return kind
+        if kind == "unbanned":
+            pid = g["id"]
+            p = st.player(pid)
+            st.bans.append({"at": time.time(), "player_id": pid, "name": p["name"],
+                            "hours": None, "action": "unban"})
+            st.emit("unban", "玩家 %s 已被解封" % (p["name"] or pid), player_id=pid)
+            return kind
+
+        # ---- 服务器变量 ----
+        if kind == "server_var":
+            key, val = g["key"], g["val"]
+            if key in PLAYER_KEYS:
+                return None
+            s = st.server
+            if key == "Map" and val != s["map"]:
+                s["map"] = val
+                st.emit("map", "切换地图 → %s" % val, map=val)
+            elif key == "GameState":
+                nv = _int(val)
+                if nv is not None:
+                    st.set_phase(nv)
+            elif key == "TimeLeft":
+                n = _int(val)
+                # 4294967295 = 0xFFFFFFFF，是"无限时间"的哨兵值。
+                # 必须和"日志里根本没这行"区分开，否则界面分不清无限时间和没数据。
+                if n is None:
+                    pass
+                elif n == 4294967295:
+                    s["time_left"] = None
+                    s["time_left_unlimited"] = True
+                else:
+                    s["time_left"] = n
+                    s["time_left_unlimited"] = False
+            elif key == "NbPlayersAndIA":
+                s["players_count"] = _int(val)
+            elif key == "UniqueSessionId":
+                # 注意：实测这个值**每开一局都会变**，而玩家是连着不动的，
+                # 不会再发一次"加入"。所以这里绝对不能清空在线状态，
+                # 否则一局打完人数就会从 20 掉到 5。只记下来当会话标识。
+                s["session_id"] = val
+                st.emit("boot", "服务器会话开始 (%s)" % val)
+            elif key == "Version":
+                # 换图时服务器会把 Version 复位成 "0"，只认非 0 的版本号
+                if val and val.strip() not in ("0", ""):
+                    s["version"] = val.strip()
+            else:
+                # RCON 多词值会被原样回显成 "[Hanover 5 ...]"（方括号是 RCON 的引用语法）。
+                # 只要和 variables.ini 的落盘值对得上，就用 ini 里那个干净的。
+                ini_val = st.ini_settings.get(key)
+                if (isinstance(ini_val, str) and val and ("[" in val or "]" in val)
+                        and ini_val != val
+                        and val.replace("[", "").replace("]", "") == ini_val):
+                    val = ini_val
+                # 密码不回传明文，只回传"是否设置了密码"
+                if key == "Password":
+                    s["settings"]["Password"] = "已设置" if val else ""
+                    s["password_set"] = bool(val)
+                    return kind
+                st.accept(key, val)
+                old = s["settings"].get(key)
+                s["settings"][key] = val
+                if old is not None and old != val:
+                    st.emit("setting", "设置 %s: %s → %s" % (key, old, val), key=key, value=val)
+            return kind
+
+        # ---- 被服务器拒绝的设置 ----
+        if kind == "server_var_rejected":
+            key, val, reason = g["key"], g["val"], g["reason"]
+            if key in PLAYER_KEYS:
+                return None
+            fresh = key not in st.rejected
+            st.reject(key, val, reason)
+            if fresh:
+                st.emit("warning", "设置 %s = %s 被拒绝（%s）" % (key, val, reason))
+            return kind
+
+        # ---- 地图轮换表 ----
+        if kind == "map_added":
+            if g["code"] not in st.server["rotation"]:
+                st.server["rotation"].append(g["code"])
+            return kind
+
+        if kind == "map_reading":
+            st.server["rotation"] = []
+            st.emit("rotation", "读取服务器地图轮换表")
+            return kind
+
+        if kind == "server_boot":
+            st.server["boot_count"] += 1
+            st.drop_online()          # 重启 = 之前的连接全没了
+            st.emit("boot", "服务器正在启动")
+            return kind
+
+        # ---- 引擎自己打的阶段名（比数字对照表更权威）----
+        if kind == "phase_line":
+            name = g["name"].lower()
+            cur = st.server["game_state"]
+            if cur is None or cur not in GAME_PHASE:
+                cur = ENGINE_PHASE_ALIAS.get(name, cur)
+            if cur is not None:
+                st.set_phase(cur, engine_name=name, source="phase-line")
+            return kind
+
+        # ---- RCON 审计 ----
+        if kind == "rcon_cmd":
+            st.rcon_log.append({"at": time.time(), "cmd": g["cmd"]})
+            st.emit("rcon", "RCON 指令：%s" % g["cmd"], cmd=g["cmd"])
+            return kind
+
+        if kind == "public_addr":
+            st.server["public_addr"] = "%s:%s" % (g["ip"], g["port"])
+            return kind
+
+        if kind in ("rcon_auth", "rcon_new", "new_client", "player_neterr",
+                    "pending_reject", "steam64", "server_matchmaking"):
+            return kind
+
+        return kind
+    return None
+
+
+def _int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+# ============================================================
+#  日志来源
+# ============================================================
+
+def _shift_iso(iso, seconds):
+    """把 ISO 时间戳平移若干秒（--since 前后留点余量，避免边界丢行）。"""
+    try:
+        s = iso.strip().replace("Z", "+00:00")
+        if "." in s:
+            head, rest = s.split(".", 1)
+            tz = "+" + rest.split("+", 1)[1] if "+" in rest else ""
+            s = head + tz
+        dt = datetime.fromisoformat(s)
+        dt = dt.replace(tzinfo=dt.tzinfo or timezone.utc)
+        return (dt + timedelta(seconds=seconds)).isoformat()
+    except Exception:
+        return iso
+
+
+def mark_container_down(st):
+    """容器没在跑：清掉 RCON 缓存的在线名单，把所有人置离线、人数清零。
+
+    不清的话房间崩了以后界面会一直显示"2 人在线"——那是死亡瞬间的残影，
+    管理员看到的是一间根本不存在的房间还活着。
+    """
+    with st.lock:
+        st.server["container_present"] = False
+        st.server["container_running"] = False
+        st.server["players_count"] = 0
+        st.rcon_online = None
+        for p in st.players.values():
+            p["online"] = False
+
+
+def refresh_container_state(container, st):
+    """定期问 docker 一次容器还在不在跑（自节流，默认 120 秒一次）。
+
+    以前只在"日志安静"时才检查，容器反复崩溃重启会不停产生日志，那条路
+    永远走不到 —— 3 号房 crash 循环 8 小时，界面还显示在线。
+    """
+    now = time.time()
+    if now - getattr(st, "last_container_check", 0) < CONTAINER_CHECK_INTERVAL:
+        return
+    st.last_container_check = now
+    info = container_info(container)
+    if not info:
+        return
+    running = bool(info.get("running", True))
+    with st.lock:
+        st.server["container_running"] = running
+        if running:
+            st.server["container_present"] = True
+    if not running:
+        mark_container_down(st)
+    else:
+        load_settings_ini(st)          # 别人手改了 variables.ini 也能跟上（日志值优先）
+
+
+def container_info(container):
+    """一次 docker inspect 拿齐：日志文件路径 / 启动时刻 / 是否在运行。
+    StartedAt 用来定位"服务器启动块"（设置和地图轮换表只在这时写一次）。"""
+    try:
+        out = subprocess.run(
+            ["docker", "inspect", "--format",
+             "{{.LogPath}}|{{.State.StartedAt}}|{{.State.Running}}", container],
+            capture_output=True, text=True, timeout=20)
+        parts = (out.stdout or "").strip().split("|")
+        if len(parts) >= 3:
+            return {"log_path": parts[0], "started_at": parts[1],
+                    "running": parts[2].strip().lower() == "true"}
+    except Exception:
+        pass
+    return {}
+
+
+# ============================================================
+#  日志读取：直接读 docker 的 json 日志文件
+#
+#  为什么不直接跑 docker logs -f（实测数据，10 个房间）：
+#    1. 每个房间要起一个 docker 子进程，10 个加起来吃掉 350 MB 内存；
+#       直接读文件只要 12 MB。这是合租服务器上最要命的一条。
+#    2. 有个房间的日志长到 3 GB，用 --since 得从头扫，直接超时读不到数据；
+#       直接读文件可以二分定位，毫秒级。
+#    3. 日志正文本身没有时间，而 json 文件里 docker 帮我们存了纳秒级时间戳。
+#  读不到文件时（非 docker 部署、日志驱动不同）自动退回 docker logs。
+# ============================================================
+
+def decode_log_line(raw):
+    """把 docker json 日志的一行拆成 (正文, 时间)。不是 json 就原样当正文。"""
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and obj.get("log") is not None:
+            return obj["log"].rstrip("\n"), obj.get("time")
+    except Exception:
+        pass
+    return raw.decode("utf-8", "replace").rstrip("\n"), None
+
+
+def iso_to_epoch(iso):
+    if not iso:
+        return None
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def seek_to_time(f, size, iso):
+    """二分查找第一条时间 >= iso 的记录。3 GB 的文件也不用从头读完。"""
+    def probe(pos):
+        f.seek(pos)
+        f.readline()                    # 对齐到下一行开头
+        raw = f.readline()
+        if not raw:
+            return None
+        try:
+            return json.loads(raw).get("time")
+        except Exception:
+            return None
+
+    lo, hi = 0, size
+    while hi - lo > 64 * 1024:
+        mid = (lo + hi) // 2
+        t = probe(mid)
+        if not isinstance(t, str) or t < iso:
+            lo = mid
+        else:
+            hi = mid
+    f.seek(lo)
+    f.readline()
+    return lo
+
+
+def read_log_file(path, since_iso=None, tail_lines=None):
+    """从 json 日志文件读出 [(时间, 正文), ...]。"""
+    out = []
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        if since_iso:
+            seek_to_time(f, size, since_iso)
+            raws = f.read().split(b"\n")
+        elif tail_lines:
+            block, data, pos = 1 << 20, b"", size
+            while pos > 0 and data.count(b"\n") <= tail_lines:
+                step = min(block, pos)
+                pos -= step
+                f.seek(pos)
+                data = f.read(step) + data
+            raws = data.split(b"\n")[-(tail_lines + 1):]
+        else:
+            raws = f.read().split(b"\n")
+    for raw in raws:
+        if not raw.strip():
+            continue
+        txt, ts = decode_log_line(raw)
+        if txt is None:
+            continue
+        if since_iso and ts and ts < since_iso:
+            continue
+        out.append((ts, txt))
+    return out
+
+
+class LogTail:
+    """跟随一个 docker json 日志文件（不起任何子进程）。"""
+
+    def __init__(self, path):
+        self.path = path
+        self.fh = None
+        self.ino = None
+        self.pos = -1
+        self.buf = b""
+
+    def open_at_end(self):
+        self.close()
+        self.fh = open(self.path, "rb")
+        st = os.fstat(self.fh.fileno())
+        self.ino = st.st_ino
+        self.fh.seek(st.st_size)
+        self.pos = st.st_size
+        self.buf = b""
+
+    def rotated(self):
+        """文件被轮转 / 容器被重建了吗。"""
+        try:
+            return os.stat(self.path).st_ino != self.ino
+        except OSError:
+            return True
+
+    def close(self):
+        if self.fh:
+            try:
+                self.fh.close()
+            except Exception:
+                pass
+            self.fh = None
+
+    def read_available(self):
+        """取走当前能读到的完整行，返回 [(时间, 正文), ...]。"""
+        out = []
+        if self.fh is None:
+            return out
+        try:
+            size = os.fstat(self.fh.fileno()).st_size
+        except OSError:
+            return out
+        # 文件没变长就一次 readline 都不用做
+        if size == self.pos and not self.buf:
+            return out
+        self.pos = size
+        while True:
+            raw = self.fh.readline()
+            if not raw:
+                break
+            if not raw.endswith(b"\n"):
+                self.fh.seek(-len(raw), os.SEEK_CUR)   # 半行，等写完再读
+                break
+            txt, ts = decode_log_line(raw)
+            if txt is not None:
+                out.append((ts, txt))
+        return out
+
+
+def _run(cmd, timeout=300):
+    """跑一条 docker 命令并把 stdout/stderr 一起收回来。"""
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=timeout)
+
+
+BIG_LOG_BYTES = 200 * 1024 * 1024   # docker logs 回退路径下，超过这个大小就跳过 --since
+
+
+def backfill(container, tail, st):
+    """回扫历史重建状态：服务器启动块（设置 / 地图轮换表 / 玩家资料）只写一次，
+    必须回扫才拿得到。默认直接读日志文件，读不到才退回 docker logs。"""
+    info = container_info(container)
+    path = info.get("log_path")
+    started = info.get("started_at")
+    since = _shift_iso(started, -5) if started else None
+    rows, how, err, fallback = [], "", "", False
+    parsed = 0
+
+    if path and os.path.exists(path):
+        try:
+            rows = read_log_file(path, since_iso=since, tail_lines=None if since else tail)
+            how = "自容器启动（直接读文件）" if since else "最近 %d 行（直接读文件）" % tail
+        except Exception as e:
+            err = str(e)
+            print("[agent] 直读日志失败 %s: %s" % (container, e), flush=True)
+
+    if not rows:
+        cmd = ["docker", "logs"]
+        size = os.path.getsize(path) if path and os.path.exists(path) else 0
+        use_since = bool(started) and size < BIG_LOG_BYTES
+        if use_since:
+            cmd += ["--since", since]
+            how = "自容器启动（docker logs 回退）"
+        else:
+            cmd += ["--tail", str(tail)]
+            how = "最近 %d 行（docker logs 回退）" % tail
+        cmd.append(container)
+        try:
+            out = _run(cmd)
+            if not (out.stdout or "").strip() and use_since:
+                cmd = ["docker", "logs", "--tail", str(tail), container]
+                out = _run(cmd)
+                how = "最近 %d 行（docker logs 回退）" % tail
+            fallback = True
+            rows = [(None, ln) for ln in (out.stdout or "").splitlines()]
+            err = (out.stderr or "")[-400:]
+        except Exception as e:
+            err = str(e)
+            print("[agent] 回扫 %s 失败: %s" % (container, e), flush=True)
+
+    st.suppress_events = True
+    try:
+        for ts, txt in rows:
+            if parse_line(st, txt, ts=ts):
+                parsed += 1
+    finally:
+        st.suppress_events = False
+
+    st.prune()
+    st.log_ok = st.line_count > 0
+    st.backfill_info = {
+        "how": how, "from_file": not fallback, "fallback": fallback,
+        "log_path": path, "started_at": started,
+        "rows": len(rows), "parsed": parsed, "error": err,
+        "at": round(time.time(), 3),
+    }
+    if not st.log_ok:
+        print("[agent] ✗ %s 没读到任何日志：%s" % (container, err or "空"), flush=True)
+    print("[agent] 回扫 %s（%s）：%d 行 → %d 名玩家 / %d 项设置 / %d 张轮换图"
+          % (container, how, len(rows), len(st.players),
+             len(st.server["settings"]), len(st.server["rotation"])), flush=True)
+
+
+def docker_log_stream(container, tail=None, since=None):
+    """用 docker 命令读日志流（不依赖 docker Python SDK）。"""
+    cmd = ["docker", "logs", "-f"]
+    if since:
+        cmd += ["--since", since]
+    else:
+        cmd += ["--tail", str(tail if tail is not None else 0)]
+    cmd.append(container)
+    kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                  text=True, encoding="utf-8", errors="replace", bufsize=1)
+    if sys.platform != "win32":
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(cmd, **kwargs)
+
+
+# ============================================================
+#  RCON 只读查询 —— 问服务器"现在到底谁在线"
+#
+#  为什么必须有它：光靠日志里的"加入/离开"事件数人数一定会漂。
+#  实测 server4：日志自己报 20 人，RCON 报 20 人，按事件数出来只有 5 人。
+#  原因是每次开新局 UniqueSessionId 都会变，而玩家其实连着不动、
+#  不会再发一次"加入"，于是被误判成离线。
+#
+#  display_all_clients 是**只读**命令，不改变服务器任何状态。
+#  采集器就跑在服务器上，问 127.0.0.1 是零延迟，不需要经过公网。
+# ============================================================
+
+RCON_AUTH, RCON_AUTH_RESP, RCON_EXEC, RCON_RESP = 3, 2, 2, 0
+RCON_POLL_BUSY = 60.0           # T6：dis 降频——名单以日志为准，RCON 只做低频对账
+RCON_POLL_IDLE = 60.0           # T6：空房 likewise 60s（原 0.5/2s 是 dis 刷屏元凶）
+ROSTER_SOURCE = "rcon"          # T6：影子期默认 rcon 权威；24h 零漂移后 T8 切 "log"
+
+
+def rcon_config(container):
+    """从容器启动参数里取 RCON 端口和密码（只读 inspect，不改任何东西）。"""
+    try:
+        out = _run(["docker", "inspect", "--format",
+                    "{{json .Config.Cmd}}", container], timeout=20).stdout.strip()
+        args = json.loads(out)
+    except Exception:
+        return None
+    if not isinstance(args, list):
+        return None
+    port = pwd = None
+    for i, a in enumerate(args):
+        if i + 1 >= len(args):
+            break
+        if a == "-rcon_port":
+            port = str(args[i + 1]).strip()
+        elif a == "-rcon_password":
+            pwd = str(args[i + 1])
+    if port and pwd:
+        return port, pwd
+    return None
+
+
+def _rcon_pack(pid, ptype, payload):
+    # 包尾只发 1 个 NUL：新镜像只认 1 个 NUL；老镜像也接受 1 个。
+    # （2026-11-12 起线上镜像实测 2-NUL 直接被关连接 —— 控制器裁决 Ruling-NUL）
+    data = payload.encode("utf-8") + b"\x00"
+    return (struct.pack("<I", 8 + len(data)) + struct.pack("<I", pid)
+            + struct.pack("<I", ptype) + data)
+
+
+def _rcon_read(sock, n):
+    buf = b""
+    while len(buf) < n:
+        try:
+            chunk = sock.recv(n - len(buf))
+        except Exception:
+            return None
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def _rcon_recv(sock, timeout):
+    if not select.select([sock], [], [], timeout)[0]:
+        return None
+    head = _rcon_read(sock, 4)
+    if head is None:
+        return None
+    blen = struct.unpack("<I", head)[0]
+    if blen < 8 or blen > (1 << 20):
+        return None
+    body = _rcon_read(sock, blen)
+    if body is None:
+        return None
+    return (struct.unpack("<I", body[:4])[0], struct.unpack("<I", body[4:8])[0],
+            body[8:].rstrip(b"\x00").decode("utf-8", "replace"))
+
+
+def rcon_command(port, password, command, timeout=3.0):
+    """连一次、认证、发一条命令、把结果收全。失败返回 None。"""
+    try:
+        sock = socket.create_connection(("127.0.0.1", int(port)), timeout=timeout)
+    except Exception:
+        return None
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.sendall(_rcon_pack(1, RCON_AUTH, password))
+        deadline = time.time() + timeout
+        authed = False
+        while time.time() < deadline:
+            pkt = _rcon_recv(sock, 0.5)
+            if pkt is None:
+                continue
+            if pkt[1] == RCON_AUTH_RESP:
+                if pkt[0] == 0xFFFFFFFF:
+                    return None                     # 密码不对
+                authed = True
+                break
+        if not authed:
+            return None
+        sock.sendall(_rcon_pack(7, RCON_EXEC, command))
+        # ⚠ 实测 WARNO **只回一个包，永远不发"结束空包"**。
+        #   原来这里死等那个空包，结果每条命令都白等满超时 ——
+        #   客户端那边我修过同一个毛病，采集器这边漏了（实测 3.25 秒）。
+        #   正确做法：拿到第一个包就基本完事，只留一点点时间兜 TCP 分片。
+        parts = []
+        pkt = _rcon_recv(sock, timeout)
+        if pkt is not None and pkt[0] == 7 and pkt[1] == RCON_RESP:
+            parts.append(pkt[2])
+        while True:
+            nxt = _rcon_recv(sock, 0.05)
+            if nxt is None:
+                break
+            if nxt[0] == 7 and nxt[1] == RCON_RESP and nxt[2]:
+                parts.append(nxt[2])
+        return "".join(parts)
+    except Exception:
+        return None
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def parse_client_list(text):
+    """把 display_all_clients 的返回拆成 [(id, 名字), ...]。"""
+    out = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith("client list"):
+            continue
+        if low.startswith("server is empty"):
+            return []
+        bits = line.split(" ", 1)
+        if bits[0].isdigit():
+            out.append((bits[0], bits[1].strip() if len(bits) > 1 else ""))
+    return out
+
+
+class RconLink:
+    """一条常驻的 RCON 连接。
+
+    每次都重连的话，光是 TCP 握手 + 认证就够呛：实测 10 个房间每秒各连一次，
+    采集器空闲 CPU 从 0.67% 涨到 2.67%。连接保持住，每条命令只剩一次收发。
+    """
+
+    def __init__(self, port, password):
+        self.port = port
+        self.password = password
+        self.sock = None
+        self.rid = 1
+        # 这条连接被 rcon_poller(T_poll) 与日志挂钩回推(T_follow) 两线程共享，
+        # sock/rid 无锁会交错 recv 偷包/拆包，超时 close 还会毁掉对方的连接。
+        # 整个 send+recv 事务用命令锁串行化（审查 Important-1 修复）。
+        self._cmd_lock = threading.Lock()
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
+
+    def _connect(self):
+        self.close()
+        s = socket.create_connection(("127.0.0.1", int(self.port)), timeout=3.0)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.sendall(_rcon_pack(1, RCON_AUTH, self.password))
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            pkt = _rcon_recv(s, 0.5)
+            if pkt is None:
+                continue
+            if pkt[1] == RCON_AUTH_RESP:
+                if pkt[0] == 0xFFFFFFFF:
+                    s.close()
+                    raise RuntimeError("RCON 密码不对")
+                self.sock = s
+                return
+        s.close()
+        raise RuntimeError("RCON 认证超时")
+
+    def command(self, cmd, timeout=2.0):
+        """发一条命令并取回结果。连接断了会自动重连一次。
+
+        整个事务（rid 自增、send、recv、失败重连重试）都在 _cmd_lock 内串行，
+        防止两线程交错收发偷包。锁内不取 st.lock（调用点也均在 st.lock 之外），
+        无嵌套死锁。"""
+        with self._cmd_lock:
+            for attempt in (1, 2):
+                try:
+                    if self.sock is None:
+                        self._connect()
+                    self.rid += 1
+                    rid = self.rid
+                    self.sock.sendall(_rcon_pack(rid, RCON_EXEC, cmd))
+                    # 实测 WARNO 的 RCON 只回一个包，而且**不发结束包**。
+                    # 所以不能傻等整个 timeout 找结束包 —— 那样每条命令空转 2 秒，
+                    # 10 个房间每秒一轮，空闲 CPU 直接烧到 2.4%。
+                    # 拿到第一个包之后再飞快看一眼就够了。
+                    pkt = _rcon_recv(self.sock, timeout)
+                    if pkt is None:
+                        raise RuntimeError("RCON 无响应")
+                    parts = []
+                    while pkt is not None:
+                        if pkt[0] == rid and pkt[1] == RCON_RESP and pkt[2] != "":
+                            parts.append(pkt[2])
+                        pkt = _rcon_recv(self.sock, 0.05)
+                    return "".join(parts)
+                except Exception:
+                    self.close()
+                    if attempt == 2:
+                        return None
+            return None
+
+
+def rcon_poller(container, st):
+    """每秒问一次服务器在线名单。RCON 走本地环回，和公网延迟无关。"""
+    cfg = rcon_config(container)
+    if not cfg:
+        print("[agent] %s 没读到 RCON 配置，只能退回按日志数人（会漂）" % container,
+              flush=True)
+        return
+    link = RconLink(cfg[0], cfg[1])
+    st.rcon_link = link    # 保安回推复用这条常驻连接（T3）
+    fails = 0
+    while True:
+        txt = link.command("display_all_clients")
+        if txt is None:
+            fails += 1
+            if fails == 3:
+                print("[agent] %s RCON 查询连续失败（端口 %s），继续重试" % (container, cfg[0]),
+                      flush=True)
+            time.sleep(1.0 if fails < 3 else 3.0)
+            continue
+        if fails >= 3:
+            print("[agent] %s RCON 恢复正常" % container, flush=True)
+        fails = 0
+        # 服务器在打比赛时问勤一点，空闲时问慢一点，省 CPU
+        with st.lock:
+            st.rcon_online = parse_client_list(txt)
+            st.rcon_at = round(time.time(), 3)
+            busy = st.server["players_count"] > 0
+        check_empty_restart(st, time.time(), container_uptime(container),
+                            lambda r: op_restart([r], {}))   # T5：脏+空房5分钟→重启落盘
+        seed_roster(st)   # 首 poll 播种：长局快照同步，之后漂移只反映事件跟踪
+        reconcile(st)   # T6：日志名单 vs RCON 影子对账，差异入审计
+        time.sleep(RCON_POLL_BUSY if busy else RCON_POLL_IDLE)
+
+
+def discover_containers(image_filter):
+    """列出宿主机上所有 WARNO 容器（房间）。"""
+    try:
+        out = subprocess.run(["docker", "ps", "--format", "{{.Names}}	{{.Image}}"],
+                             capture_output=True, text=True, timeout=20)
+    except FileNotFoundError:
+        print("[agent] 找不到 docker 命令", flush=True)
+        return []
+    except Exception as e:
+        print("[agent] 查询容器失败: %s" % e, flush=True)
+        return []
+    names = []
+    for line in (out.stdout or "").splitlines():
+        parts = line.split("	")
+        if len(parts) >= 2 and image_filter.lower() in parts[1].lower():
+            names.append(parts[0].strip())
+        elif len(parts) == 1 and parts[0].strip() and not image_filter:
+            names.append(parts[0].strip())
+    return names
+
+
+def supervise(states, image_filter, tail, interval=15):
+    """每隔一会儿扫一次容器：新房间自动挂上，消失的标记离线。"""
+    missing_reported = False
+    while True:
+        found = discover_containers(image_filter)
+        if not found and not states and not missing_reported:
+            print("[agent] 暂时没发现匹配的容器（镜像过滤: %s），继续等待…" % image_filter,
+                  flush=True)
+            missing_reported = True
+        for name in found:
+            if name not in states:
+                st = State(name)
+                states[name] = st
+                # 新房也要吃磁盘上的卡组保安配置，否则 --auto 下静默丢配置
+                # （磁盘明明开着保安，GET 却显示关闭）。与启动加载同一套
+                # fail-closed 语义：校验通过才覆盖 + 元表缺失强制关闭。
+                apply_guard_cfg({name: st})
+                load_settings_ini(st)      # 日志还没回放时先用 variables.ini 兜底（房间名不再显示"房间 6"）
+                threading.Thread(target=follow, args=(name, tail, st), daemon=True).start()
+                print("[agent] 发现房间并开始监听: %s" % name, flush=True)
+                missing_reported = False
+        for name, st in list(states.items()):
+            st.server["container_present"] = name in found
+        time.sleep(interval)
+
+
+def follow(container, tail, st, on_line=None):
+    """回扫历史重建状态，然后实时跟随。优先直读文件，不行才起 docker 子进程。"""
+    # 在线名单以 RCON 为准，日志只负责地图/阶段/阵营/等级这些 RCON 拿不到的东西
+    threading.Thread(target=rcon_poller, args=(container, st), daemon=True).start()
+    backfill(container, tail, st)
+    info = container_info(container)
+    path = info.get("log_path")
+    if path and os.path.exists(path):
+        _follow_file(container, path, st, on_line)
+    else:
+        _follow_docker(container, st, on_line)
+
+
+def _follow_file(container, path, st, on_line):
+    """直读日志文件跟流：没有子进程，内存几乎为零，还自带 docker 的时间戳。"""
+    print("[agent] 已连接容器日志（直读文件）: %s" % container, flush=True)
+    tailer = LogTail(path)
+    try:
+        tailer.open_at_end()
+    except Exception as e:
+        print("[agent] 打开日志文件失败，改用 docker 子进程: %s" % e, flush=True)
+        return _follow_docker(container, st, on_line)
+
+    quiet_since = time.time()
+    while True:
+        try:
+            if tailer.rotated():
+                info = container_info(container)
+                newpath = info.get("log_path")
+                print("[agent] 日志文件已切换，重新挂载: %s" % container, flush=True)
+                if newpath and os.path.exists(newpath):
+                    if newpath != tailer.path:
+                        tailer.close()
+                        tailer = LogTail(newpath)
+                    backfill(container, 20000, st)
+                    tailer.open_at_end()
+                else:
+                    time.sleep(2)
+                quiet_since = time.time()
+                continue
+
+            refresh_container_state(container, st)   # 每 120 秒问一次 docker，崩溃循环也拦得住
+            rows = tailer.read_available()
+            if not rows:
+                idle = time.time() - quiet_since
+                time.sleep(POLL_MIN if idle < 5 else
+                           (POLL_SLOW if idle < 30 else POLL_MAX))
+                continue
+
+            quiet_since = time.time()
+            for ts, txt in rows:
+                st.last_line_at = ts or datetime.now(timezone.utc).isoformat()
+                st.log_ok = True
+                kind = parse_line(st, txt, ts=ts)
+                if on_line:
+                    on_line(kind, txt)
+        except Exception as e:
+            print("[agent] 读日志出错 %s: %s" % (container, e), flush=True)
+            time.sleep(2)
+            try:
+                tailer.open_at_end()
+            except Exception:
+                pass
+
+
+def _follow_docker(container, st, on_line):
+    """回退方案：起 docker 子进程跟流（非 docker 部署 / 日志驱动不同时用）。"""
+    since = None
+    while True:
+        try:
+            proc = docker_log_stream(container, since=since)
+        except FileNotFoundError:
+            print("[agent] 找不到 docker 命令，请确认服务器已安装 Docker", flush=True)
+            time.sleep(10)
+            continue
+        except Exception as e:
+            print("[agent] 启动日志流失败: %s" % e, flush=True)
+            time.sleep(5)
+            continue
+
+        print("[agent] 已连接容器日志（docker 子进程）: %s" % container, flush=True)
+        try:
+            for line in proc.stdout:
+                refresh_container_state(container, st)   # 自节流 120 秒；容器死了要立刻清零
+                st.last_line_at = datetime.now(timezone.utc).isoformat()
+                st.log_ok = True
+                kind = parse_line(st, line)
+                if on_line:
+                    on_line(kind, line.rstrip("\r\n"))
+            since = st.last_line_at
+            refresh_container_state(container, st)
+        except Exception as e:
+            print("[agent] 日志流中断: %s" % e, flush=True)
+        finally:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        print("[agent] 5 秒后重连日志流…", flush=True)
+        time.sleep(5)
+
+
+# ============================================================
+#  写操作（默认关闭，启动加 --allow-write 才开）
+#
+#  设计原则（这是安全底线，别改）：
+#    1. 只做 5 个固定动作 —— 封禁 / 解封 / 改管理员 / 改地图轮换 / 重启房间。
+#       不接受任意路径、不接受任意命令、不接受任意 shell。
+#    2. 文件路径从 docker inspect 的挂载表推出来，不猜、也不接受外部传入。
+#    3. 每个参数都严格校验（房间必须在已知列表里、ID 必须是数字、地图代号
+#       必须符合格式）。宁可拒绝，也不写脏数据。
+#    4. 写之前先备份成 .bak，再用"临时文件 + rename"原子替换，写坏概率压到最低。
+#    5. 每一次操作都记审计日志（文件 + stdout）。
+# ============================================================
+
+WRITE_ENABLED = False          # 由 --allow-write 打开
+AUDIT_PATH = os.environ.get("WARNO_AGENT_AUDIT", "/var/log/warno-agent-audit.log")
+AUDIT_LOCK = threading.Lock()
+VALID_ROOM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+VALID_MAP = re.compile(r"^_[A-Za-z0-9_]{3,80}$")
+VALID_ID = re.compile(r"^[0-9]{1,12}$")
+VALID_RIGHTS = re.compile(r"^[spkbu]{1,5}$")
+
+
+def audit(action, detail):
+    """记一条审计。写不进文件也不影响主流程（只打印）。"""
+    rec = {"at": datetime.now(timezone.utc).isoformat(), "action": action}
+    rec.update(detail)
+    line = json.dumps(rec, ensure_ascii=False, default=str)
+    print("[audit] " + line, flush=True)
+    with AUDIT_LOCK:
+        try:
+            with open(AUDIT_PATH, "a", encoding="utf-8") as f:
+                f.write(line + chr(10))
+        except Exception:
+            pass
+
+
+def read_variables_ini(container):
+    """读 settings/variables.ini 成 dict（读不到就空 dict）。
+
+    日志只在服务器启动时回放一遍 "Variable X set to ..."。采集器重启后如果
+    还没等到那几行，ServerName 等字段就是空的 —— 界面于是显示"房间 6"。
+    直接读落盘文件补上，顺带把 RCON 回显的方括号还原。
+    """
+    d = settings_dir(container)
+    if not d:
+        return {}
+    out = {}
+    try:
+        with open(os.path.join(d, "variables.ini"), "r",
+                  encoding="utf-8-sig", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s[0] in "#;" or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                k, v = k.strip(), v.strip()
+                if k:
+                    out[k] = v
+    except Exception:
+        return {}
+    return out
+
+
+def load_settings_ini(st, only_missing=True):
+    """把 variables.ini 的落盘值补进 st.server["settings"]（日志值优先）。"""
+    ini = read_variables_ini(st.container)
+    if not ini:
+        return
+    with st.lock:
+        st.ini_settings = ini
+        settings = st.server["settings"]
+        for k, v in ini.items():
+            if k == "Password":
+                if not only_missing or not settings.get("Password"):
+                    settings["Password"] = "已设置" if v else ""
+                    st.server["password_set"] = bool(v)
+                continue
+            cur = settings.get(k)
+            # RCON 回显会给值包上方括号（"[Hanover 5 ...] - 10vs10 All Maps"），
+            # ini 里是去掉方括号的同一个值 → 以 ini 为准；只差方括号时才覆盖。
+            if (isinstance(cur, str) and v and ("[" in cur or "]" in cur)
+                    and cur != v and cur.replace("[", "").replace("]", "") == v):
+                settings[k] = v
+                continue
+            if only_missing and k in settings:
+                continue
+            settings[k] = v
+
+
+def settings_dir(container):
+    """这个容器的 settings 目录在宿主机上的真实路径。
+    从挂载表里取，不猜路径 —— 别人把目录换到别处也能用。"""
+    try:
+        out = _run(["docker", "inspect", "--format", "{{json .Mounts}}", container],
+                   timeout=20).stdout.strip()
+        for m in json.loads(out):
+            if m.get("Destination") == "/server/settings":
+                return m.get("Source")
+    except Exception:
+        pass
+    return None
+
+
+def write_text_atomic(path, text):
+    """先备份成 .bak，再原子替换。"""
+    try:
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                old = f.read()
+            with open(path + ".bak", "wb") as f:
+                f.write(old)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline=chr(10)) as f:
+            f.write(text)
+        os.replace(tmp, path)
+        return True, ""
+    except Exception as e:
+        return False, str(e)
+
+
+# ============================================================
+#  卡组保安核心（移植自 warno_deck_guard.py，编解码逐字节等价）
+#  parse_deck / serialize_deck / validate_banned 原名移植；
+#  filter_deck 改名 guard_filter，内部逻辑一字不改。
+# ============================================================
+
+def _bits(code):
+    raw = base64.b64decode(code.strip())
+    return ''.join(format(b, '08b') for b in raw)
+
+
+def parse_deck(code):
+    bits = _bits(code)
+    p = 0
+
+    def read(n):
+        nonlocal p
+        if p + n > len(bits):
+            raise ValueError('卡组码数据不完整。')
+        v = int(bits[p:p + n], 2) if n else 0
+        p += n
+        return v
+
+    def field():
+        return read(read(5))
+
+    hstart = p
+    version, modded, division = field(), field(), field()
+    header_raw = bits[hstart:p]
+    ncards = field()
+    xpw, unitw = read(5), read(5)
+    if ncards and not unitw:
+        raise ValueError('卡组码的单位字段宽度无效。')
+    cards = [{'xp': read(xpw), 'uid': read(unitw), 'tid': read(unitw)} for _ in range(ncards)]
+    return {'version': version, 'modded': modded, 'division': division, 'cards': cards,
+            'xpW': xpw, 'unitW': unitw, 'headerRaw': header_raw, 'tail': bits[p:]}
+
+
+def serialize_deck(d):
+    def field(v):
+        n = len(bin(v)) - 2 if v else 0
+        return format(n, '05b') + (format(v, '0{}b'.format(n)) if n else '')
+
+    if 'headerRaw' in d:
+        bits = d['headerRaw']
+    else:
+        bits = field(d['version']) + field(d['modded']) + field(d['division'])
+    bits += field(len(d['cards']))
+    bits += format(d['xpW'], '05b') + format(d['unitW'], '05b')
+    for c in d['cards']:
+        if d['xpW']:
+            bits += format(c['xp'], '0{}b'.format(d['xpW']))
+        bits += format(c['uid'], '0{}b'.format(d['unitW']))
+        bits += format(c['tid'], '0{}b'.format(d['unitW']))
+    bits += d.get('tail', '000010')
+    bits += '0' * ((8 - len(bits) % 8) % 8)
+    raw = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+    return base64.b64encode(raw).decode()
+
+
+def validate_banned(lst, units):
+    if not isinstance(lst, list) or not lst:
+        raise ValueError('黑名单为空')
+    ids = set()
+    for b in lst:
+        if not isinstance(b.get('id'), int) or not isinstance(b.get('name'), str):
+            raise ValueError('黑名单条目格式错误: %r' % b)
+        if b['id'] in ids:
+            raise ValueError('黑名单重复 id: %s' % b['id'])
+        ids.add(b['id'])
+        if units is not None:
+            u = units.get(b['id'])
+            if u is None:
+                raise ValueError('黑名单 id 在 units.json 中不存在: %s' % b['id'])
+            if u['name'] != b['name']:
+                raise ValueError('黑名单名字与 units.json 不一致: id %s' % b['id'])
+    return lst
+
+
+def guard_filter(code, banned_ids, units=None, banned_names=None):
+    try:
+        deck = parse_deck(code)
+    except Exception as e:
+        return {'ok': False, 'error': str(e), 'originalCode': code}
+
+    def name_of(uid):
+        if units and uid in units:
+            return units[uid]['name']
+        if banned_names and uid in banned_names:
+            return banned_names[uid]
+        return '未知单位#%d' % uid
+
+    removed, kept, unknown = [], [], set()
+    for c in deck['cards']:
+        if units is not None:
+            if c['uid'] not in units:
+                unknown.add(c['uid'])
+            if c['tid'] and c['tid'] not in units:
+                unknown.add(c['tid'])
+        hit_main = c['uid'] in banned_ids
+        hit_trans = c['tid'] in banned_ids
+        if hit_main or hit_trans:
+            removed.append({'uid': c['uid'], 'name': name_of(c['uid']), 'xp': c['xp'],
+                            'tid': c['tid'], 'transportName': name_of(c['tid']) if c['tid'] else None,
+                            'reason': '主单位被禁' if hit_main else '捆绑载具被禁'})
+        else:
+            kept.append(c)
+    tail_data = deck['tail'].rstrip('0')
+    result = {'ok': True, 'originalCode': code, 'version': deck['version'], 'modded': deck['modded'],
+              'division': deck['division'], 'originalCount': len(deck['cards']), 'keptCount': len(kept),
+              'removedCount': len(removed), 'removed': removed, 'unknownUnits': sorted(unknown),
+              'emptied': not kept, 'complexTail': tail_data not in ('', '00001'), 'newCode': None}
+    if kept:
+        nd = dict(deck)
+        nd['cards'] = kept
+        result['newCode'] = serialize_deck(nd)
+    return result
+
+
+def load_meta(path):
+    with open(path, encoding='utf-8') as f:
+        return {int(k): v for k, v in json.load(f).items()}
+
+def load_unit_names(path):
+    with open(path, encoding='utf-8') as f:
+        return {int(k): v for k, v in json.load(f).items()}
+
+def guard_decision(r, meta):
+    if not r.get('ok'):
+        return 'skip_invalid'
+    if r['removedCount'] == 0:
+        return 'noop'
+    m = meta.get(r['division'])
+    if not m or not m.get('playable'):
+        return 'skip_strat'
+    if r['complexTail']:
+        return 'degrade_complex'
+    if r['emptied']:
+        return 'degrade_emptied'
+    return 'push'
+
+
+# 元表随本文件相邻分发；缺失/损坏时置空并告警，绝不让 import warno_agent 抛异常。
+_META_DIR = os.path.dirname(os.path.abspath(__file__))
+try:
+    DIV_META = load_meta(os.path.join(_META_DIR, 'divisions_meta.json'))
+except Exception as e:
+    DIV_META = {}
+    print('[agent] 警告: divisions_meta.json 加载失败(%s), DIV_META 置空' % e, flush=True)
+try:
+    UNIT_NAMES = load_unit_names(os.path.join(_META_DIR, 'unit_names.json'))
+except Exception as e:
+    UNIT_NAMES = {}
+    print('[agent] 警告: unit_names.json 加载失败(%s), UNIT_NAMES 置空' % e, flush=True)
+
+
+def maybe_guard(st, pid, code, meta, names):
+    """日志流挂钩的纯逻辑：这张卡组码该不该回推。返回 (action, newCode)。
+    回扫(suppress_events/historical)期间绝不回推；last_pushed 防回声死循环。
+    names 是 id→str，只能走 guard_filter 第4参 banned_names（T1 裁决）。"""
+    with st.lock:
+        if st.suppress_events or st.historical:
+            return 'backfill', None
+        if not st.guard.get('enabled'):
+            return 'off', None
+        if st.last_pushed.get(pid) == code:
+            return 'loop', None
+        banned = {b['id'] for b in st.guard.get('banned', [])}
+        r = guard_filter(code, banned, None, names)
+        # STRAT 红线先于 noop 判定：guard_decision 的 noop 分支在 removedCount==0 时
+        # 提前返回，但不可玩师（或元表缺失/加载失败置空）即使零删除也必须 skip_strat。
+        # T4-fix1：modded=1 同样绝不回推（Mod 码回推有崩客户端风险），复用 skip_strat 路径。
+        if r.get('ok'):
+            m = meta.get(r['division'])
+            if not m or not m.get('playable') or r.get('modded'):
+                st.guard_stats['skip_strat'] += 1
+                return 'skip_strat', None
+        act = guard_decision(r, meta)
+        if act == 'push':
+            st.guard_stats['push'] += 1
+            return 'push', r['newCode']
+        if act in ('degrade_complex', 'degrade_emptied'):
+            st.guard_stats['degrade'] += 1
+        elif act == 'skip_strat':
+            st.guard_stats['skip_strat'] += 1
+        return act, None
+
+
+# ============================================================
+#  每房卡组保安配置（deck_guard.json，与本文件相邻）
+#  load / validate / save 三件套；启动加载与 HTTP /deckguard 共用。
+#  names 是 id→str（load_unit_names 的结果），校验 names.get(id)==name。
+# ============================================================
+
+GUARD_CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'deck_guard.json')
+
+
+def load_guard_cfg():
+    try:
+        with open(GUARD_CFG_PATH, encoding='utf-8') as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        # OSError 覆盖面比 FileNotFoundError 宽：权限不足、路径是目录、盘掉了
+        # 都只该让保安回默认，不该把调用方（POST /deckguard）炸成断连。
+        return {}
+    # 顶层必须是对象。[] / null / "x" / 5 都是合法 JSON 但不是配置，
+    # 一律当空配置 —— 否则 POST 合并时 cfg[room] = entry 抛 TypeError，
+    # 客户端拿到的是被关掉的连接而不是 JSON 错误。
+    if not isinstance(cfg, dict):
+        cfg = {}
+    return cfg
+
+
+def validate_guard_entry(entry, names):
+    if not isinstance(entry, dict) or not isinstance(entry.get('enabled'), bool):
+        return False, 'enabled 必须是布尔'
+    banned = entry.get('banned')
+    if not isinstance(banned, list):
+        return False, 'banned 必须是数组'
+    seen = set()
+    for b in banned:
+        if not isinstance(b, dict) or not isinstance(b.get('id'), int) or not isinstance(b.get('name'), str):
+            return False, '条目格式错误'
+        if b['id'] in seen:
+            return False, '重复 id'
+        seen.add(b['id'])
+        if names.get(b['id']) != b['name']:
+            return False, 'id 与 name 不匹配或不存在: %s' % b['id']
+    return True, ''
+
+
+def save_guard_cfg(cfg):
+    ok, err = write_text_atomic(GUARD_CFG_PATH, json.dumps(cfg, ensure_ascii=False, indent=1) + '\n')
+    return ok, err
+
+
+# ============================================================
+#  空房自动重启总开关（empty_restart.json，与本文件相邻）
+#  只管"封禁落盘后要不要自动重启"，与保安名单本身无关。
+#  缺文件 / 文件损坏 = 开启 —— 升级不改运行语义。
+# ============================================================
+
+EMPTY_RESTART_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'empty_restart.json')
+EMPTY_RESTART_ENABLED = True
+
+
+def load_empty_restart_cfg():
+    """读开关；文件缺失或损坏一律回 True，绝不因读盘失败悄悄改行为。"""
+    try:
+        with open(EMPTY_RESTART_PATH, encoding='utf-8') as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return True
+    if not isinstance(cfg, dict) or not isinstance(cfg.get('enabled'), bool):
+        return True
+    return cfg['enabled']
+
+
+def save_empty_restart_cfg(enabled):
+    return write_text_atomic(EMPTY_RESTART_PATH,
+                             json.dumps({'enabled': bool(enabled)}, ensure_ascii=False) + '\n')
+
+
+def apply_guard_cfg(states):
+    """把 deck_guard.json 逐房套进 states。启动加载与 supervise 发现新房共用这一份语义。
+
+    fail-closed 两道闸，缺一不可：
+      1) 条目必须通过 validate_guard_entry（enabled 是 bool、banned 是 list、
+         每个 id/name 与元表对得上）才覆盖默认值；畸形条目保持
+         {"enabled": False, "banned": []}，绝不把破契约的 dict 塞给 T3。
+      2) 元表/单位名缺失时无法校验黑名单，全部强制 enabled=False 并告警 ——
+         宁可保安不生效，也不放未经校验的黑名单进来。
+    """
+    cfg = load_guard_cfg()
+    meta_ok = bool(DIV_META) and bool(UNIT_NAMES)
+    if not meta_ok:
+        print("[agent] 警告: 元表或单位名缺失，卡组保安全部强制关闭(enabled=False)", flush=True)
+    for name, st in states.items():
+        entry = cfg.get(name)
+        ok, _err = validate_guard_entry(entry, UNIT_NAMES)
+        if ok:
+            st.guard = entry
+        if not meta_ok:
+            st.guard["enabled"] = False
+
+
+def parse_ban_file(text):
+    """banned_clients.ini 拆成 (字典, 注释行)。
+
+    游戏自己的格式是 BOM + "[bans]" + 每行 "\tID = 到期时间戳"。
+    **注释行在这里不再保留**：服务器解析时任何非 key=value 的行都会
+    直接 Fatal error（"Invalid key name: '# ...'"）——2026-11-21 3 号房
+    就这么 crash 了 43 次。所以注释一律丢掉，不写回文件。
+    """
+    bans = {}
+    comments = []
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s[0] in "#;":
+            comments.append(line)      # 只用于读，不参与写回
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            continue                    # [bans] 段名，不是数据
+        if "=" in s:
+            k, v = s.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k:
+                bans[k] = v
+    return bans, comments
+
+
+def render_ban_file(bans, comments=None):
+    """按游戏能解析的格式重写：BOM + [bans] + 每行 "\tID = 时间戳"。
+
+    顺序保持插入顺序（不排序）——功能等价，但出问题时能一眼看出改了哪行。
+    comments 参数只为兼容旧调用保留，内容一律丢弃：注释会让服务器起不来。
+    """
+    out = ["[bans]"]
+    for k, v in bans.items():
+        out.append("\t%s = %s" % (k, v))
+    return "\ufeff" + chr(10).join(out) + chr(10)   # 保留 BOM（游戏原文件带 BOM）
+
+
+def check_rooms(rooms, states):
+    if not isinstance(rooms, list) or not rooms:
+        return None, "rooms 必须是非空数组"
+    bad = [r for r in rooms if not isinstance(r, str) or not VALID_ROOM.match(r)]
+    if bad:
+        return None, "房间名不合法: %s" % bad[:3]
+    unknown = [r for r in rooms if r not in states]
+    if unknown:
+        return None, "未知房间: %s" % unknown[:3]
+    return rooms, ""
+
+
+def check_ids(ids):
+    if not isinstance(ids, list) or not ids:
+        return None, "ids 必须是非空数组"
+    out = [str(i).strip() for i in ids]
+    bad = [i for i in out if not VALID_ID.match(i)]
+    if bad:
+        return None, "玩家 ID 不合法: %s" % bad[:3]
+    return out, ""
+
+
+def op_ban(rooms, ids, hours, states):
+    """把封禁写进每个房间的 banned_clients.ini。
+    注意：这一步只负责"落盘"（重启后依然生效）。要"立刻生效"得另外发 RCON
+    ban 命令 —— 客户端会两个一起做。"""
+    now = int(time.time())
+    end = now + int(round(float(hours) * 3600))
+    results = {}
+    for room in rooms:
+        d = settings_dir(room)
+        if not d:
+            results[room] = "找不到 settings 目录"
+            continue
+        path = os.path.join(d, "banned_clients.ini")
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+                text = f.read()
+        except FileNotFoundError:
+            text = ""
+        except Exception as e:
+            results[room] = "读取失败: %s" % e
+            continue
+        bans, comments = parse_ban_file(text)
+        for i in ids:
+            bans[i] = str(end)
+        ok, err = write_text_atomic(path, render_ban_file(bans, comments))
+        results[room] = "ok" if ok else ("写入失败: " + err)
+        if ok and room in states:
+            states[room].dirty = True   # T5：写盘成功记脏，空房5分钟自动重启落盘
+    return results, end
+
+
+def op_unban(rooms, ids, states):
+    results = {}
+    for room in rooms:
+        d = settings_dir(room)
+        if not d:
+            results[room] = "找不到 settings 目录"
+            continue
+        path = os.path.join(d, "banned_clients.ini")
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+                text = f.read()
+        except FileNotFoundError:
+            results[room] = "没有封禁文件"
+            continue
+        except Exception as e:
+            results[room] = "读取失败: %s" % e
+            continue
+        bans, comments = parse_ban_file(text)
+        hit = 0
+        for i in ids:
+            if i in bans:
+                del bans[i]
+                hit += 1
+        if not hit:
+            results[room] = "名单里没有这几个 ID"
+            continue
+        ok, err = write_text_atomic(path, render_ban_file(bans, comments))
+        results[room] = "ok（删了 %d 条）" % hit if ok else ("写入失败: " + err)
+        if ok and room in states:
+            states[room].dirty = True   # T5：解封写盘同样记脏
+    return results
+
+
+def op_admins(room, entries, states):
+    """整份替换 admins.ini。entries 形如 {"2249723": "spkbu"}。"""
+    d = settings_dir(room)
+    if not d:
+        return {"ok": False, "error": "找不到 settings 目录"}
+    lines = ["# WARNO 管理员权限说明",
+             "# s = 更改服务器变量 | p = 更改玩家变量 | b = 封禁",
+             "# k = 踢出 | u = 解封",
+             "# 格式：玩家ID = 权限字母组合"]
+    for pid in sorted(entries, key=lambda x: (len(str(x)), str(x))):
+        rights = str(entries[pid]).strip()
+        if not VALID_ID.match(str(pid)):
+            return {"ok": False, "error": "玩家 ID 不合法: %s" % pid}
+        if not VALID_RIGHTS.match(rights):
+            return {"ok": False, "error": "权限字母不合法: %s（只能是 s p k b u 的组合）" % rights}
+        lines.append("%s =%s" % (pid, rights))
+    ok, err = write_text_atomic(os.path.join(d, "admins.ini"), chr(10).join(lines) + chr(10))
+    return {"ok": ok, "error": err, "count": len(entries)}
+
+
+def op_maps(room, codes, states):
+    """整份替换 maps.ini。改完必须重启房间才生效。"""
+    d = settings_dir(room)
+    if not d:
+        return {"ok": False, "error": "找不到 settings 目录"}
+    if not isinstance(codes, list) or not codes:
+        return {"ok": False, "error": "地图列表不能为空"}
+    bad = [c for c in codes if not isinstance(c, str) or not VALID_MAP.match(c)]
+    if bad:
+        return {"ok": False, "error": "地图代号不合法: %s" % bad[:3]}
+    text = "".join("map = %s%s" % (c, chr(10)) for c in codes)
+    ok, err = write_text_atomic(os.path.join(d, "maps.ini"), text)
+    return {"ok": ok, "error": err, "count": len(codes)}
+
+
+VALID_VAR = re.compile(r"^[A-Za-z][A-Za-z0-9_]{1,40}$")
+
+# 只读的 RCON 命令白名单 —— 这些不需要开 --allow-write 就能转发。
+# 其它命令（kick / ban / setsvar ...）都必须显式开写模式，否则一律拒绝。
+RCON_READONLY = ("display_all_clients",)
+
+
+# 注：端口和口令用已有的 rcon_config(container) 取，不要另造一个。
+
+
+def op_vars(room, entries, states):
+    """把设置写回 variables.ini —— 让改动在服务器重启后依然有效。
+
+    setsvar 只改运行时内存，重启就变回文件里的值。所以要让设置"永久生效"，
+    必须把新值写进这个文件。
+
+    ⚠ 值里绝对不能有换行 —— 否则就能往配置文件里注入任意行。这里直接拒绝。
+    """
+    d = settings_dir(room)
+    if not d:
+        return {"ok": False, "error": "找不到 settings 目录"}
+    if not isinstance(entries, dict) or not entries:
+        return {"ok": False, "error": "entries 不能为空"}
+    clean = {}
+    for k, v in entries.items():
+        k = str(k).strip()
+        v = str(v)
+        if not VALID_VAR.match(k):
+            return {"ok": False, "error": "变量名不合法: %s" % k}
+        if ("\n" in v) or ("\r" in v):
+            return {"ok": False, "error": "值里不能有换行: %s" % k}
+        clean[k] = v.strip()
+
+    path = os.path.join(d, "variables.ini")
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    except Exception as e:
+        return {"ok": False, "error": "读取失败: %s" % e}
+
+    done = set()
+    out = []
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith(("#", ";")) and "=" in s:
+            key = s.split("=", 1)[0].strip()
+            if key in clean:
+                out.append("%s = %s" % (key, clean[key]))
+                done.add(key)
+                continue
+        out.append(line)
+    for k, v in clean.items():
+        if k not in done:
+            out.append("%s = %s" % (k, v))
+    ok, err = write_text_atomic(path, chr(10).join(out) + chr(10))
+    return {"ok": ok, "error": err, "count": len(clean),
+            "keys": sorted(clean.keys())}
+
+
+def op_bans(room):
+    """读一个房间的封禁名单。"""
+    d = settings_dir(room)
+    if not d:
+        return {"ok": False, "error": "找不到 settings 目录"}
+    path = os.path.join(d, "banned_clients.ini")
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return {"ok": True, "bans": {}, "path": path}
+    except Exception as e:
+        return {"ok": False, "error": "读取失败: %s" % e}
+    bans, _comments = parse_ban_file(text)
+    return {"ok": True, "bans": bans, "path": path}
+
+
+_UPTIME_CACHE = {}
+
+
+def read_rss_mb():
+    """本进程 RSS（MB）；非 Linux 返回 -1.0。"""
+    try:
+        with open("/proc/self/status", encoding="utf-8") as f:
+            for ln in f:
+                if ln.startswith("VmRSS:"):
+                    return int(ln.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return -1.0
+
+
+def mem_selfcheck(states):
+    """T7：RSS>120MB 主动 gc + 离线玩家裁剪到 100/房 + 记日志。"""
+    rss = read_rss_mb()
+    if rss < 0 or rss <= 120:
+        return rss
+    import gc
+    gc.collect()
+    for st in states.values():
+        with st.lock:
+            off = [pid for pid, pp in st.players.items() if not pp.get("online")]
+            for pid in off[:max(0, len(off) - 100)]:
+                st.players.pop(pid, None)
+    print("[agent] mem_selfcheck RSS=%.0fMB 超阈值，已 gc+裁剪离线玩家" % rss, flush=True)
+    return read_rss_mb()
+
+
+def start_mem_thread(states):
+    def loop():
+        while True:
+            time.sleep(60)
+            try:
+                mem_selfcheck(states)
+            except Exception as e:
+                print("[agent] mem_selfcheck 异常: %r" % e, flush=True)
+    threading.Thread(target=loop, daemon=True).start()
+
+
+_RESTART_HISTORY = []
+HEALTH = {"selfprobe_ok": True, "selfprobe_fails": 0}
+
+
+def restart_allowed(now):
+    """T7/自愈：每小时最多自愈重启 3 次，超了只告警不再重启。"""
+    while _RESTART_HISTORY and now - _RESTART_HISTORY[0] > 3600:
+        _RESTART_HISTORY.pop(0)
+    if len(_RESTART_HISTORY) >= 3:
+        return False
+    _RESTART_HISTORY.append(now)
+    return True
+
+
+def start_health_thread(bind, port, states):
+    """T7/自愈：30s 自连自身端口做完整 TLS 握手+GET /health（抓 accept 卡死）；
+    连续 2 次失败→审计+自杀交 systemd 拉起；每小时≤3 次。"""
+    import ssl as _ssl
+    probe_host = "127.0.0.1" if bind in ("0.0.0.0", "", "::") else bind
+
+    def loop():
+        while True:
+            time.sleep(30)
+            ok = False
+            try:
+                ctx = _ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = _ssl.CERT_NONE
+                with socket.create_connection((probe_host, port), timeout=5) as raw:
+                    raw.settimeout(5)
+                    with ctx.wrap_socket(raw, server_hostname=probe_host) as tls:
+                        tls.sendall(("GET /health HTTP/1.0" + chr(13) + chr(10) + "Host: warno" + chr(13) + chr(10) + chr(13) + chr(10)).encode())
+                        ok = b"200" in tls.recv(400)
+            except Exception:
+                ok = False
+            HEALTH["selfprobe_ok"] = ok
+            if ok:
+                HEALTH["selfprobe_fails"] = 0
+                continue
+            HEALTH["selfprobe_fails"] += 1
+            if HEALTH["selfprobe_fails"] >= 2:
+                audit("selfprobe_fail", {"fails": HEALTH["selfprobe_fails"], "port": port})
+                if restart_allowed(time.time()):
+                    print("[agent] 活体自检连续失败，自杀交 systemd 重启", flush=True)
+                    os._exit(1)
+                print("[agent] 活体自检失败但本小时自愈次数已达上限，仅告警", flush=True)
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def log_online(st):
+    """T6：日志事件驱动的在线集合（join/leave 配对）。"""
+    return {pid for pid, p in st.players.items() if p.get("online")}
+
+
+def reconcile(st):
+    """T6：日志名单与 RCON 名单对账；差异写审计并计数，返回差异 pid 列表。"""
+    if st.rcon_online is None:
+        return []
+    lo = log_online(st)
+    ro = {str(i) for i, _ in st.rcon_online}
+    if lo == ro:
+        return []
+    st.roster_mismatches += 1
+    audit('roster_mismatch', {'room': st.container,
+                              'log_only': sorted(lo - ro), 'rcon_only': sorted(ro - lo)})
+    return sorted(lo ^ ro)
+
+
+def seed_roster(st):
+    """首 poll 用 RCON 快照给日志名单播种，只跑一次。
+
+    回扫窗口覆盖不到长局的 join/leave 事件，导致日志名单与 RCON 长期漂移。
+    播种把日志名单同步到 RCON 快照；之后的漂移只反映事件跟踪本身。"""
+    with st.lock:
+        if st.roster_seeded or st.rcon_online is None:
+            return False
+        ro = {str(i): nm for i, nm in st.rcon_online}
+        for pid, p in st.players.items():
+            if pid in ro:
+                p["online"] = True
+                if ro[pid] and not p.get("name"):
+                    p["name"] = ro[pid]
+            elif p.get("online"):
+                p["online"] = False
+        for pid, nm in ro.items():
+            if pid not in st.players:
+                p = st.player(pid)
+                p["online"] = True
+                if nm:
+                    p["name"] = nm
+        st.roster_seeded = True
+        return True
+
+
+def container_uptime(container):
+    """容器已运行秒数；docker inspect 结果缓存 30s，避免每秒 inspect。"""
+    now = time.time()
+    hit = _UPTIME_CACHE.get(container)
+    if hit and now - hit[0] < 30:
+        return hit[1]
+    started = iso_to_epoch(container_info(container).get("started_at") or "")
+    up = (now - started) if started else 0
+    _UPTIME_CACHE[container] = (now, up)
+    return up
+
+
+def check_empty_restart(st, now, uptime_s, restart_fn):
+    """T5：脏(封禁写盘待落盘)+空房满5分钟+容器启动>60s 才重启；有人绝不重启。
+
+    总开关（POST /emptyrestart）关闭时只清计时，绝不重启。
+    """
+    if not EMPTY_RESTART_ENABLED:
+        with st.lock:
+            st.empty_since = None
+        return False
+    with st.lock:
+        if not st.dirty:
+            st.empty_since = None
+            return False
+        online = st.rcon_online or []
+        if online:
+            st.empty_since = None
+            return False
+        if st.empty_since is None:
+            st.empty_since = now
+            return False
+        if now - st.empty_since < 300 or uptime_s < 60:
+            return False
+        st.dirty = False
+        st.empty_since = None
+    restart_fn(st.container)
+    audit('empty_restart', {'room': st.container, 'empty_seconds': 300})
+    return True
+
+
+def op_restart(rooms, states):
+    results = {}
+    seen = set()
+    for room in rooms:
+        if room in seen:
+            continue
+        seen.add(room)
+        try:
+            out = _run(["docker", "restart", room], timeout=180)
+            results[room] = "ok" if out.returncode == 0 else ("失败: " + (out.stderr or "")[-200:])
+        except Exception as e:
+            results[room] = "异常: %s" % e
+    return results
+
+
+# ============================================================
+#  HTTP 接口
+# ============================================================
+
+class Handler(BaseHTTPRequestHandler):
+    states = {}
+    token = None
+    server_version = "WarnoAgent/" + VERSION
+    protocol_version = "HTTP/1.1"
+    # 关键：默认 wbufsize=0 时每个响应头发一次 TCP 包，会触发延迟确认，
+    # 一次请求白白多花一个 RTT（实测从中国访问多 200ms）。缓冲起来一起发。
+    wbufsize = 64 * 1024
+
+    def log_message(self, fmt, *args):
+        # 打印每条请求：如果从自己电脑访问时这里没动静，就是防火墙没放行
+        try:
+            print("[http] %s  %s" % (self.address_string(), fmt % args), flush=True)
+        except Exception:
+            pass
+
+    _docker_cache = [0.0, None]
+
+    @classmethod
+    def _docker_ok(cls):
+        """缓存 30 秒：健康检查要能一眼看出是不是 docker 本身不可用。"""
+        now = time.time()
+        if cls._docker_cache[1] is not None and now - cls._docker_cache[0] < 30:
+            return cls._docker_cache[1]
+        try:
+            out = _run(["docker", "version", "--format", "{{.Server.Version}}"], timeout=10)
+            val = (out.stdout or "").strip() or None
+        except Exception:
+            val = None
+        cls._docker_cache = [now, val]
+        return val
+
+    def _auth(self):
+        if not self.token:
+            return True
+        given = self.headers.get("X-Agent-Token")
+        if given == self.token:
+            return True
+        if "token=" in (self.path or ""):
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            return q.get("token", [""])[0] == self.token
+        return False
+
+    def _send(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        from urllib.parse import urlparse, parse_qs
+        u = urlparse(self.path)
+        path = u.path.rstrip("/") or "/"
+        q = parse_qs(u.query)
+
+        if path == "/health":
+            self._send({"ok": True, "agent": VERSION, "build": BUILD,
+                        "docker": self._docker_ok(),
+                        "rss_mb": round(read_rss_mb(), 1),
+                        "selfprobe_ok": HEALTH["selfprobe_ok"],
+                        "selfprobe_fails": HEALTH["selfprobe_fails"],
+                        "roster_mismatches": sum(s.roster_mismatches for s in self.states.values()),
+                        "containers": {n: {"lines": s.line_count,
+                                           "log_ok": s.log_ok,
+                                           "uptime_s": int(time.time() - s.started_at)}
+                                       for n, s in self.states.items()}})
+            return
+        if not self._auth():
+            self._send({"ok": False, "error": "token 无效"}, 401)
+            return
+
+        want = q.get("container", [None])[0]
+
+        if path == "/servers":
+            self._send({"ok": True, "containers": list(self.states.keys())})
+
+        elif path == "/state":
+            if want:
+                st = self.states.get(want)
+                if not st:
+                    return self._send({"ok": False, "error": "未知容器 " + want}, 404)
+                full = q.get("full", ["0"])[0].lower() not in ("0", "", "false", "no")
+                return self._send(st.snapshot(full=full))
+            # 不带 container 时只回轻量摘要：标签页列表每秒轮询用的就是这一份
+            self._send({"ok": True, "agent_version": VERSION, "build": BUILD,
+                        "containers": {n: s.summary() for n, s in self.states.items()}})
+
+        elif path == "/events":
+            since = int(q.get("since", ["0"])[0] or 0)
+            merged, last = [], 0
+            for n, st in self.states.items():
+                if want and n != want:
+                    continue
+                with st.lock:
+                    merged.extend(e for e in st.events if e["seq"] > since)
+                    last = max(last, st.event_seq)
+            merged.sort(key=lambda e: e["at"])
+            self._send({"ok": True, "events": merged, "last_seq": last})
+
+        elif path == "/log":
+            n_lines = int(q.get("lines", ["200"])[0] or 200)
+            name = want or next(iter(self.states), None)
+            st = self.states.get(name)
+            if not st:
+                return self._send({"ok": False, "error": "未知容器"}, 404)
+            with st.lock:
+                lines = list(st.raw_lines)[-n_lines:]
+            self._send({"ok": True, "container": name,
+                        "count": len(lines), "lines": lines})
+
+        elif path == "/debug":
+            # 远程排障用：某个房间读不到日志时，把 docker 命令和返回内容放出来
+            name = want or next(iter(self.states), None)
+            st = self.states.get(name)
+            if not st:
+                return self._send({"ok": False, "error": "未知容器"}, 404)
+            with st.lock:
+                tail_lines = list(st.raw_lines)[-25:]
+            self._send({"ok": True, "container": name, "agent": VERSION, "build": BUILD,
+                        "docker": self._docker_ok(),
+                        "log_ok": st.log_ok, "lines_parsed": st.line_count,
+                        "backfill": st.backfill_info, "tail": tail_lines})
+
+        elif path == "/emptyrestart":
+            # 空房自动重启总开关。内存即真相，落盘 empty_restart.json。
+            self._send({"ok": True, "enabled": bool(EMPTY_RESTART_ENABLED),
+                        "path": EMPTY_RESTART_PATH})
+
+        elif path == "/deckguard":
+            # 全房卡组保安配置。内存即真相：POST 改完会同步落盘 + 更新 states。
+            cfg = {n: {"enabled": st.guard.get("enabled", False),
+                       "banned": st.guard.get("banned", [])}
+                   for n, st in self.states.items()}
+            self._send({"ok": True, "config": cfg})
+
+        elif path in ("/", "/index.html"):
+            # 浏览器面板已砍掉。这个服务只给客户端程序用 ——
+            # 少一扇能被扫描器推开的门，也少一份要维护的 HTML。
+            self._send({"ok": True, "agent": VERSION,
+                        "note": "本接口仅供 WARNO 控制器客户端使用"})
+
+        elif path == "/api":
+            self._send({"ok": True, "agent": VERSION, "build": BUILD,
+                        "endpoints": ["/  浏览器监控面板", "/health", "/servers",
+                                      "/state[?container=名称][&full=1]",
+                                      "/events?since=N", "/log?lines=N&container=名称",
+                                      "/debug?container=名称", "/deckguard",
+                                      "/emptyrestart"]})
+        else:
+            self._send({"ok": False, "error": "未知接口"}, 404)
+
+    # ---------------- 写操作（默认关闭） ----------------
+    def do_POST(self):
+        from urllib.parse import urlparse
+        path = urlparse(self.path).path.rstrip("/") or "/"
+
+        if not self._auth():
+            return self._send({"ok": False, "error": "token 无效"}, 401)
+        if not WRITE_ENABLED:
+            return self._send({"ok": False, "error":
+                               "写操作没开。启动时加 --allow-write 才能用这些接口"}, 403)
+
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            if not isinstance(body, dict):
+                raise ValueError("请求体必须是 JSON 对象")
+        except Exception as e:
+            return self._send({"ok": False, "error": "请求体不是合法 JSON: %s" % e}, 400)
+
+        who = self.address_string()
+        states = self.states
+
+        # ---- 封禁：写 10 个房间的 banned_clients.ini（重启后仍生效）----
+        if path == "/ban":
+            rooms, err = check_rooms(body.get("rooms"), states)
+            if err:
+                return self._send({"ok": False, "error": err}, 400)
+            ids, err = check_ids(body.get("ids"))
+            if err:
+                return self._send({"ok": False, "error": err}, 400)
+            try:
+                hours = float(body.get("hours"))
+            except Exception:
+                return self._send({"ok": False, "error": "hours 必须是数字"}, 400)
+            if not (0 < hours <= 1000000):
+                return self._send({"ok": False, "error": "hours 超出范围(0, 1000000]"}, 400)
+            results, end = op_ban(rooms, ids, hours, states)
+            audit("ban", {"from": who, "rooms": rooms, "ids": ids,
+                          "hours": hours, "end": end, "results": results})
+            return self._send({"ok": True, "action": "ban", "end_timestamp": end,
+                               "results": results})
+
+        # ---- 解封 ----
+        if path == "/unban":
+            rooms, err = check_rooms(body.get("rooms"), states)
+            if err:
+                return self._send({"ok": False, "error": err}, 400)
+            ids, err = check_ids(body.get("ids"))
+            if err:
+                return self._send({"ok": False, "error": err}, 400)
+            results = op_unban(rooms, ids, states)
+            audit("unban", {"from": who, "rooms": rooms, "ids": ids, "results": results})
+            return self._send({"ok": True, "action": "unban", "results": results})
+
+        # ---- 改管理员名单（整份替换）----
+        if path == "/admins":
+            room = body.get("room")
+            if not isinstance(room, str) or room not in states:
+                return self._send({"ok": False, "error": "room 未知"}, 400)
+            entries = body.get("entries")
+            if not isinstance(entries, dict):
+                return self._send({"ok": False, "error": "entries 必须是对象"}, 400)
+            res = op_admins(room, entries, states)
+            audit("admins", {"from": who, "room": room, "entries": entries,
+                             "result": res})
+            return self._send({"ok": bool(res.get("ok")), "action": "admins",
+                               "result": res, "note": "改完要重启房间才生效"},
+                              200 if res.get("ok") else 400)
+
+        # ---- 改地图轮换表（整份替换）----
+        if path == "/maps":
+            room = body.get("room")
+            if not isinstance(room, str) or room not in states:
+                return self._send({"ok": False, "error": "room 未知"}, 400)
+            res = op_maps(room, body.get("maps"), states)
+            audit("maps", {"from": who, "room": room, "maps": body.get("maps"),
+                           "result": res})
+            return self._send({"ok": bool(res.get("ok")), "action": "maps",
+                               "result": res, "note": "改完要重启房间才生效"},
+                              200 if res.get("ok") else 400)
+
+        # ---- 改设置并写回 variables.ini（重启后依然生效）----
+        if path == "/vars":
+            room = body.get("room")
+            if not isinstance(room, str) or room not in states:
+                return self._send({"ok": False, "error": "room 未知"}, 400)
+            res = op_vars(room, body.get("entries"), states)
+            audit("vars", {"from": who, "room": room, "entries": body.get("entries"),
+                           "result": res})
+            return self._send({"ok": bool(res.get("ok")), "action": "vars",
+                               "result": res}, 200 if res.get("ok") else 400)
+
+        # ---- 转发一条 RCON 命令 ----
+        # 为什么要这个：程序本来是从客户端直连 RCON 的，一条命令要 3 个来回
+        # （建连+认证+命令）。让采集器在服务器本地转发，只剩 1 个来回，
+        # 而且 RCON 端口可以从公网关掉，扫描器就扫不到了。
+        if path == "/rcon":
+            room = body.get("container")
+            cmd = body.get("command")
+            if not isinstance(room, str) or room not in states:
+                return self._send({"ok": False, "error": "container 未知"}, 400)
+            if not isinstance(cmd, str) or not cmd.strip():
+                return self._send({"ok": False, "error": "command 不能为空"}, 400)
+            cmd = cmd.strip()
+            if len(cmd) > 400:
+                return self._send({"ok": False, "error": "命令太长"}, 400)
+            if ("\n" in cmd) or ("\r" in cmd):
+                return self._send({"ok": False, "error": "命令不能有换行"}, 400)
+            head = cmd.split(" ", 1)[0].lower()
+            if head not in RCON_READONLY and not WRITE_ENABLED:
+                return self._send({"ok": False, "error":
+                                   "这条命令要改服务器状态，需要采集器以 --allow-write 启动。"
+                                   "只读命令只有：%s" % ", ".join(RCON_READONLY)}, 403)
+            cfg = rcon_config(room)
+            if not cfg:
+                return self._send({"ok": False, "error":
+                                   "读不到这个容器的 RCON 端口（启动参数里没有 -rcon_port）"}, 400)
+            try:
+                port, pw = cfg[0], cfg[1]
+            except Exception:
+                return self._send({"ok": False, "error": "RCON 配置格式不对"}, 500)
+            # 走 127.0.0.1，是服务器本地环回 —— 不经过公网，也就用不着开放 RCON 端口
+            reply = rcon_command(port, pw, cmd)
+            if reply is None:
+                return self._send({"ok": False, "error":
+                                   "RCON 没响应（端口 %s 不通或口令不对）" % port}, 502)
+            audit("rcon", {"from": who, "room": room, "command": cmd[:200]})
+            return self._send({"ok": True, "action": "rcon", "container": room,
+                               "command": cmd, "reply": reply})
+
+        # ---- 读封禁名单 ----
+        if path == "/bans":
+            room = body.get("room")
+            if not isinstance(room, str) or room not in states:
+                return self._send({"ok": False, "error": "room 未知"}, 400)
+            res = op_bans(room)
+            return self._send(res, 200 if res.get("ok") else 400)
+
+        # ---- 重启房间 ----
+        if path == "/restart":
+            rooms, err = check_rooms(body.get("rooms"), states)
+            if err:
+                return self._send({"ok": False, "error": err}, 400)
+            results = op_restart(rooms, states)
+            audit("restart", {"from": who, "rooms": rooms, "results": results})
+            return self._send({"ok": True, "action": "restart", "results": results})
+
+        # ---- 审计日志查询 ----
+        if path == "/audit":
+            n = int(body.get("lines") or 100)
+            try:
+                with open(AUDIT_PATH, "r", encoding="utf-8", errors="replace") as f:
+                    rows = f.read().splitlines()[-max(1, min(n, 2000)):]
+            except Exception:
+                rows = []
+            return self._send({"ok": True, "audit_path": AUDIT_PATH, "lines": rows})
+
+        # ---- 每房卡组保安配置（整房替换 enabled+banned，落盘 deck_guard.json）----
+        if path == "/deckguard":
+            rooms, err = check_rooms([body.get("container")], states)
+            if err:
+                return self._send({"ok": False, "error": err}, 400)
+            room = rooms[0]
+            entry = {"enabled": body.get("enabled"), "banned": body.get("banned")}
+            ok, verr = validate_guard_entry(entry, UNIT_NAMES)
+            if not ok:
+                return self._send({"ok": False, "error": verr}, 400)
+            cfg = load_guard_cfg()          # 合并：只动这一房，其余房配置原样保留
+            cfg[room] = entry
+            saved, serr = save_guard_cfg(cfg)
+            if not saved:
+                return self._send({"ok": False, "error": "保存 deck_guard.json 失败: %s" % serr}, 500)
+            states[room].guard = entry
+            audit("deckguard", {"from": who, "room": room,
+                                "enabled": entry["enabled"], "banned": entry["banned"]})
+            return self._send({"ok": True, "action": "deckguard", "container": room})
+
+        # ---- 空房自动重启总开关（落盘 empty_restart.json）----
+        if path == "/emptyrestart":
+            global EMPTY_RESTART_ENABLED
+            if not isinstance(body.get("enabled"), bool):
+                return self._send({"ok": False, "error": "enabled 必须是布尔"}, 400)
+            ok, serr = save_empty_restart_cfg(body["enabled"])
+            if not ok:
+                return self._send({"ok": False,
+                                   "error": "保存 empty_restart.json 失败: %s" % serr}, 500)
+            EMPTY_RESTART_ENABLED = body["enabled"]
+            audit("emptyrestart", {"from": who, "enabled": EMPTY_RESTART_ENABLED})
+            return self._send({"ok": True, "action": "emptyrestart",
+                               "enabled": EMPTY_RESTART_ENABLED})
+
+        self._send({"ok": False, "error": "未知写接口。只有 /ban /unban /admins "
+                                          "/maps /vars /restart /audit /deckguard /emptyrestart"}, 404)
+
+
+class TLSThreadingHTTPServer(ThreadingHTTPServer):
+    """TLS 握手放在每连接线程，绝不放在 accept 主循环。
+
+    踩坑（2026-11-19 vps1 实测）：把监听 socket 直接 wrap_socket(server_side=True)
+    会让 accept() 同步做 TLS 握手；任何一个 TCP 连上但不完成握手的连接（公网扫描器、
+    半开连接）就把 accept 主循环永久卡死——旧长连接照常、新连接全部超时。
+    这里监听 socket 保持明文，accept 只取裸 socket，握手在线程里做并带超时。
+    """
+    daemon_threads = True
+    allow_reuse_address = True
+    disable_nagle_algorithm = True
+    ctx = None
+
+    def process_request_thread(self, request, client_address):
+        if self.ctx is not None:
+            try:
+                request.settimeout(10)
+                request = self.ctx.wrap_socket(request, server_side=True)
+                request.settimeout(None)
+            except Exception:
+                try:
+                    request.close()
+                except Exception:
+                    pass
+                return
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+
+
+def serve(states, bind, port, token, cert="", key=""):
+    Handler.states = states
+    Handler.token = token
+    try:
+        srv = TLSThreadingHTTPServer((bind, port), Handler)
+        if cert and key:
+            # 自签证书 + 客户端指纹固定。不走 CA 体系，所以不用买域名、
+            # 不用续期，客户端也不会弹任何警告。
+            import ssl as _ssl
+            ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            ctx.minimum_version = _ssl.TLSVersion.TLSv1_2
+            srv.ctx = ctx   # 握手在线程里做，见 TLSThreadingHTTPServer
+            print("[agent] 已启用 HTTPS", flush=True)
+    except OSError as e:
+        print("", flush=True)
+        print("  ✗ 端口 %d 起不来：%s" % (port, e), flush=True)
+        print("    最常见原因：上一次的代理还在跑。处理方法：", flush=True)
+        print("        pkill -f warno_agent.py      # 杀掉旧进程", flush=True)
+        print("        ss -tlnp | grep %d           # 确认端口空了" % port, flush=True)
+        print("    或者换个端口：--port %d" % (port + 1), flush=True)
+        print("", flush=True)
+        # 必须非 0 退出 —— 否则 systemd 会以为一切正常，然后无限重启
+        sys.exit(2)
+    print("[agent] HTTP 已启动: http://%s:%d/   (%d 个容器, token %s)"
+          % (bind, port, len(states), "已启用" if token else "未启用"), flush=True)
+    for n in states:
+        print("        - %s" % n, flush=True)
+    print("", flush=True)
+    print("  【服务器本机测试】curl -s http://127.0.0.1:%d/health" % port, flush=True)
+    print("  【从你自己电脑测试】把下面的 IP 换成服务器公网 IP：", flush=True)
+    print("        curl.exe http://<服务器公网IP>:%d/health" % port, flush=True)
+    print("  （从外网访问时，这条终端里会出现 [http] 开头的日志；没有就是防火墙没放行）",
+          flush=True)
+    print("", flush=True)
+    start_mem_thread(states)
+    start_health_thread(bind, port, states)
+    srv.serve_forever()
+
+
+# ============================================================
+#  本地自测：把日志文件喂给解析器
+# ============================================================
+
+def replay(path, quiet=False):
+    st = State("(replay)")
+    st.log_ok = True
+    shown = 0
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parse_line(st, line)
+            if quiet:
+                continue
+            with st.lock:
+                for ev in list(st.events):
+                    if ev["seq"] > shown:
+                        shown = ev["seq"]
+                        print("  %-20s %s" % ("[" + ev["kind"] + "]", ev["text"]))
+
+    print("\n================ 解析结果快照 ================")
+    print(json.dumps(st.snapshot(full=True), ensure_ascii=False, indent=2, default=str))
+    print("\n统计：读取 %d 行，产生 %d 个事件，识别到 %d 名玩家"
+          % (st.line_count, st.event_seq, len(st.players)))
+    return st
+
+
+def main():
+    ap = argparse.ArgumentParser(description="WARNO 日志代理（本地版）")
+    ap.add_argument("--container", nargs="+",
+                    help="要监听的 WARNO 容器名（房间）。不写则配合 --auto 自动发现")
+    ap.add_argument("--auto", action="store_true",
+                    help="自动发现所有 WARNO 容器并在新房间出现时自动挂上")
+    ap.add_argument("--image", default="eugensystems/warno",
+                    help="自动发现时的镜像过滤关键字，默认 eugensystems/warno")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("WARNO_AGENT_PORT", "27960")))
+    ap.add_argument("--bind", default="0.0.0.0")
+    ap.add_argument("--token", default=os.environ.get("WARNO_AGENT_TOKEN", ""),
+                    help="访问口令；留空则不校验（仅建议内网测试用）")
+    ap.add_argument("--cert", default=os.environ.get("WARNO_AGENT_CERT", ""),
+                    help="TLS 证书路径。和 --key 一起给就启用 HTTPS")
+    ap.add_argument("--key", default=os.environ.get("WARNO_AGENT_KEY", ""),
+                    help="TLS 私钥路径")
+    ap.add_argument("--allow-write", action="store_true",
+                    help="打开写操作（封禁落盘/改管理员/改地图轮换/重启房间）。"
+                         "不加这个参数时，所有写接口一律返回 403 —— 默认就是安全的")
+    ap.add_argument("--tail", type=int, default=20000,
+                    help="启动时回扫的历史行数，默认 20000（要覆盖到服务器启动块；"
+                         "日志文件超过 200MB 时会强制走这个参数而不是 --since）")
+    ap.add_argument("--replay", metavar="FILE", help="本地自测：直接解析日志文件，不连服务器")
+    ap.add_argument("--quiet", action="store_true", help="自测时不打印每条事件")
+    ap.add_argument("--serve", action="store_true", help="自测解析完后继续提供 HTTP 接口")
+    args = ap.parse_args()
+
+    global WRITE_ENABLED
+    WRITE_ENABLED = bool(args.allow_write)
+    if WRITE_ENABLED and not args.token:
+        ap.error("打开写操作时 token 不能为空 —— 否则任何人都能改你的服务器")
+
+    if args.replay:
+        st = replay(args.replay, quiet=args.quiet)
+        if args.serve:
+            print("[agent] 自测模式：用解析好的数据提供 HTTP 接口")
+            serve({st.container: st}, args.bind, args.port, args.token)
+        return 0
+
+    if not args.container and not args.auto:
+        ap.error("必须指定 --container，或加 --auto 自动发现容器，或用 --replay 本地自测")
+
+    states = {}
+    for name in (args.container or []):
+        st = State(name)
+        states[name] = st
+        threading.Thread(target=follow, args=(name, args.tail, st), daemon=True).start()
+
+    # 逐房加载卡组保安配置（deck_guard.json）：条目校验通过才覆盖默认，
+    # 元表/单位名缺失时强制全部 enabled=False 并告警。见 apply_guard_cfg。
+    apply_guard_cfg(states)
+
+    # 空房自动重启开关（empty_restart.json）：缺文件回 True，保持既有行为。
+    global EMPTY_RESTART_ENABLED
+    EMPTY_RESTART_ENABLED = load_empty_restart_cfg()
+
+    if args.auto:
+        threading.Thread(target=supervise,
+                         args=(states, args.image, args.tail), daemon=True).start()
+
+    if args.cert and args.key:
+        # 把指纹打出来 —— 客户端第一次连接时要核对它
+        try:
+            import hashlib as _h
+            with open(args.cert, "rb") as f:
+                der = f.read()
+            # .pem 是 base64 包着的 DER，这里直接算整个文件的指纹对不上，
+            # 所以统一用"对端证书的 DER"来算 —— 和客户端 getpeercert(binary_form) 一致
+            import ssl as _ssl
+            pem = _ssl.PEM_cert_to_DER_cert(
+                der.decode("utf-8", "replace"))
+            fp = _h.sha256(pem).hexdigest().upper()
+            print("", flush=True)
+            print("  ┌─ 证书指纹（客户端要填这个）─────────────────", flush=True)
+            print("  │ " + ":".join(fp[i:i + 2] for i in range(0, len(fp), 2)), flush=True)
+            print("  └────────────────────────────────────────────", flush=True)
+            print("", flush=True)
+        except Exception as e:
+            print("[agent] 算证书指纹失败：%s" % e, flush=True)
+    try:
+        serve(states, args.bind, args.port, args.token, args.cert, args.key)
+    except KeyboardInterrupt:
+        print("\n[agent] 已停止")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

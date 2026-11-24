@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# ============================================================
+#  WARNO 日志代理 —— 一键装成 systemd 服务（Debian / Ubuntu）
+#
+#  用法：
+#     sudo bash install_agent.sh                    # 默认，只读模式（推荐先这样）
+#     sudo bash install_agent.sh 27960              # 指定端口
+#     sudo bash install_agent.sh 27960 --write      # 额外打开写操作
+#
+#  只读模式能做的事：看日志、看玩家、看比赛阶段、看设置、看地图轮换
+#  打开 --write 之后额外能做：封禁落盘、改管理员、改地图轮换、重启房间
+#
+#  卸载： sudo bash uninstall_agent.sh
+# ============================================================
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "需要 root，正在用 sudo 重新执行..."
+  exec sudo bash "$0" "$@"
+fi
+
+PORT=""
+WRITE=0
+HTTPS=0
+for a in "$@"; do
+  case "$a" in
+    --write|-w) WRITE=1 ;;
+    --https|-s) HTTPS=1 ;;
+    ''|*[!0-9]*) ;;
+    *) PORT="$a" ;;
+  esac
+done
+[ -z "$PORT" ] && PORT=27960
+
+DIR="/opt/warno_agent"
+ENV_FILE="/etc/warno_agent.env"
+SERVICE="/etc/systemd/system/warno-agent.service"
+SRC="$(cd "$(dirname "$0")" && pwd)/warno_agent.py"
+
+echo "============================================"
+echo "  WARNO 日志代理  安装"
+echo "============================================"
+echo
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo "✗ 没找到 docker 命令，请先装好 Docker"
+  exit 1
+fi
+if [ ! -f "$SRC" ]; then
+  echo "✗ 找不到 warno_agent.py（应该和本脚本放在同一个目录）"
+  exit 1
+fi
+
+# ---------- 检查是不是真的能读到日志 ----------
+if ! docker ps --format '{{.Names}}' | grep -q .; then
+  echo "! 现在没有任何容器在跑。装好之后代理会自动等容器出现，不用管。"
+fi
+
+mkdir -p "$DIR"
+install -m 755 "$SRC" "$DIR/warno_agent.py"
+echo "✓ 程序已安装到 $DIR/warno_agent.py"
+
+# ---------- 口令（已存在就沿用，免得客户端全部要改）----------
+if [ -f "$ENV_FILE" ] && grep -q WARNO_AGENT_TOKEN "$ENV_FILE"; then
+  TOKEN="$(grep WARNO_AGENT_TOKEN "$ENV_FILE" | cut -d= -f2-)"
+  echo "✓ 沿用已有访问口令"
+else
+  TOKEN="$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 32)"
+  echo "✓ 已生成新的访问口令"
+fi
+umask 077
+printf 'WARNO_AGENT_TOKEN=%s\nWARNO_AGENT_PORT=%s\n' "$TOKEN" "$PORT" > "$ENV_FILE"
+chmod 600 "$ENV_FILE"
+echo "✓ 口令与端口写在 $ENV_FILE（权限 600，只有 root 能看）"
+
+# ---------- systemd 服务 ----------
+# 口令放在 env 文件里、不写进命令行，这样 ps 里看不到
+WRITE_FLAG=""
+MODE_TEXT="只读模式"
+if [ "$WRITE" = "1" ]; then
+  WRITE_FLAG=" --allow-write"
+  MODE_TEXT="可写模式"
+fi
+
+# ---------- HTTPS（自签证书 + 客户端指纹固定）----------
+CERT_FLAG=""
+FP=""
+if [ "$HTTPS" = "1" ]; then
+  CERT_DIR="/etc/warno_agent"
+  mkdir -p "$CERT_DIR"
+  if [ ! -f "$CERT_DIR/cert.pem" ]; then
+    IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+      -keyout "$CERT_DIR/key.pem" -out "$CERT_DIR/cert.pem" \
+      -subj "/CN=warno-agent" \
+      -addext "subjectAltName=IP:$IP" 2>/dev/null
+    chmod 600 "$CERT_DIR/key.pem"
+  fi
+  CERT_FLAG=" --cert $CERT_DIR/cert.pem --key $CERT_DIR/key.pem"
+  MODE_TEXT="$MODE_TEXT + HTTPS"
+  FP="$(openssl x509 -in "$CERT_DIR/cert.pem" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)"
+fi
+
+cat > "$SERVICE" <<EOF
+[Unit]
+Description=WARNO Log Agent
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=$DIR
+EnvironmentFile=$ENV_FILE
+ExecStart=/usr/bin/python3 $DIR/warno_agent.py --auto$WRITE_FLAG$CERT_FLAG
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+echo "✓ 已写入 $SERVICE"
+
+systemctl daemon-reload
+systemctl enable warno-agent >/dev/null 2>&1
+systemctl stop warno-agent 2>/dev/null || true
+# 干掉所有手工跑着的旧代理，否则端口会冲突、服务起不来
+pkill -f '[w]arno_agent' 2>/dev/null || true
+sleep 2
+if pgrep -f '[w]arno_agent' >/dev/null 2>&1; then
+  echo "! 还有代理进程没退干净，强制结束"
+  pkill -9 -f '[w]arno_agent' 2>/dev/null || true
+  sleep 1
+fi
+systemctl restart warno-agent
+sleep 5
+
+echo
+echo "============================================"
+echo "  安装完成"
+echo "============================================"
+systemctl --no-pager --lines=0 status warno-agent 2>/dev/null | head -6 || true
+echo
+echo "  运行模式： $MODE_TEXT"
+echo "  服务端口： $PORT"
+echo "  访问口令： $TOKEN"
+if [ -n "$FP" ]; then
+  echo
+  echo "  ⚠ 客户端要填的证书指纹（复制这一整行）："
+  echo "     $FP"
+fi
+echo
+echo "  验证一下（本机）："
+echo "     curl -s http://127.0.0.1:$PORT/health"
+echo
+echo "  从你自己电脑验证（换成服务器公网 IP）："
+echo "     curl.exe "http://公网IP:$PORT/state?token=$TOKEN""
+echo
+echo "  浏览器直接看（有内置监控面板）："
+echo "     http://公网IP:$PORT/?token=$TOKEN"
+echo
+echo "  常用命令："
+echo "     看日志   journalctl -u warno-agent -f"
+echo "     重启     systemctl restart warno-agent"
+echo "     停止     systemctl stop warno-agent"
+echo "     卸载     sudo bash uninstall_agent.sh"
+echo
+echo "  ⚠ 记得在防火墙（1Panel / ufw）和云服务商安全组放行 TCP $PORT"
+echo
+if [ "$WRITE" = "1" ]; then
+  echo "  ⚠ 你现在开的是可写模式。不想用了就重新跑一遍不带 --write 的安装命令。"
+  echo
+fi
