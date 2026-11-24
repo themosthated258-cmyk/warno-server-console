@@ -241,6 +241,45 @@ def left_after(p, snap_at):
     return bool(snap_at) and lv > snap_at and lv >= p.get("join_at", 0)
 
 
+# ---- BUG-024：进/出时间按房间记 ----
+# 玩家档案按站点存（一个玩家在 14 个房间里是同一条），但「在不在某个房间」
+# 只跟那个房间的进/出事件有关。旧写法全站共用一组 join_at/leave_at，
+# 换房后旧房间的快照会把他拉回去。
+
+def _room_rec(p, rk):
+    return p.setdefault("rooms_seen", {}).setdefault(rk, {"join": 0.0, "leave": 0.0})
+
+
+def _latest_join(p):
+    """所有房间里最新的那次进房：返回 (时间, 房间)；从没记录过进房返回 (0, None)。"""
+    best_t, best_rk = 0.0, None
+    for rk, rec in (p.get("rooms_seen") or {}).items():
+        if rec.get("join", 0.0) > best_t:
+            best_t, best_rk = rec["join"], rk
+    return best_t, best_rk
+
+
+def _recompute_presence(p):
+    """人在哪、在不在线，只由各房间最新的进房事件决定 —— 与事件处理顺序无关。"""
+    _, rk = _latest_join(p)
+    if rk is None:
+        return                      # 没有任何进房记录：维持事件本身写的结果
+    rec = p["rooms_seen"][rk]
+    p["room"] = rk
+    p["online"] = rec.get("leave", 0.0) < rec.get("join", 0.0)
+
+
+def _snapshot_sees_here(p, rk, snap_at):
+    """房间 rk 在 snap_at 的快照里有这个人时，这条快照现在还算不算数。"""
+    rec = (p.get("rooms_seen") or {}).get(rk) or {}
+    if rec.get("join", 0.0) > snap_at and rec["join"] > rec.get("leave", 0.0):
+        return True                 # 快照之后又进了本房，没走
+    if rec.get("leave", 0.0) > snap_at and rec["leave"] >= rec.get("join", 0.0):
+        return False                # 快照之后离开了本房
+    best_t, best_rk = _latest_join(p)
+    return not (best_rk not in (None, rk) and best_t > snap_at)    # 快照之后进了别的房
+
+
 class LogCursor:
     """按 (at, line) 去重的增量游标。/log 每次回最近 N 行，靠它只吃新行。"""
 
@@ -964,12 +1003,15 @@ class Controller:
             p["room"] = rk
             kind = ev["kind"]
             at = float(item.get("at") or 0)
+            rec = _room_rec(p, rk)
             if kind == "join":
                 p["online"] = True
                 p["join_at"] = max(at, p.get("join_at", 0))
+                rec["join"] = max(at, rec["join"])
             elif kind == "leave":
                 p["online"] = False
                 p["leave_at"] = max(at, p.get("leave_at", 0))
+                rec["leave"] = max(at, rec["leave"])
             elif kind == "prop":
                 if ev["key"] == "PlayerName":
                     p["name"] = ev["val"]
@@ -994,6 +1036,8 @@ class Controller:
                         p["deck_at"] = at
                         p["deck_seq"] = p.get("deck_seq", 0) + 1
                         self._apply_deck(p)
+            # 任何事件处理完都按「最新那次进房」校正一次：迟到的旧房事件改不了他现在的房间
+            _recompute_presence(p)
         # 2) 采集器名单覆盖 online/name/level/elo/ready；比名单更新的进/出事件优先
         if state:
             snap_at = roster_snapshot_at(state)
@@ -1007,8 +1051,14 @@ class Controller:
                          "level": None, "elo": None, "ready": None, "side": None,
                          "code": None, "div": None, "deck_seq": 0}
                     players[pid] = p
-                p["room"] = rk
-                p["online"] = not left_after(p, snap_at)
+                if not snap_at:
+                    # 名单本身就是日志驱动（实时）：名单说了算
+                    p["room"] = rk
+                    p["online"] = not left_after(p, snap_at)
+                elif _snapshot_sees_here(p, rk, snap_at):
+                    # RCON 快照只能证明「snap_at 那一刻他在本房」，不能改写之后的事件
+                    rec = _room_rec(p, rk)
+                    rec["join"] = max(rec["join"], snap_at)
                 if op.get("name"):
                     p["name"] = op["name"]
                 if op.get("level") is not None:
@@ -1021,8 +1071,22 @@ class Controller:
                     p["steam_id"] = str(op["steam64"])
             # 名单里没有的：除非是在名单快照之后才进来的，否则标记离线
             for pid, p in players.items():
-                if p.get("room") == rk and pid not in online_ids:
-                    p["online"] = joined_after(p, snap_at)
+                if pid in online_ids:
+                    continue
+                if not snap_at:
+                    if p.get("room") == rk:
+                        p["online"] = joined_after(p, snap_at)
+                    continue
+                rec = (p.get("rooms_seen") or {}).get(rk)
+                if not rec or not rec.get("join"):
+                    continue                # 本房没有他的进房记录，这条名单管不着他
+                best_t, best_rk = _latest_join(p)
+                if best_rk != rk or best_t > snap_at:
+                    continue                # 快照之后他进了别的房 / 才进本房
+                rec["leave"] = max(rec.get("leave", 0.0), snap_at)   # 快照证明他已不在本房
+            if snap_at:
+                for p in players.values():
+                    _recompute_presence(p)
         # 3) 重算阵营/禁卡命中（依赖当前保安名单）
         banned = self._banned_ids(sid, rk)
         for p in players.values():
