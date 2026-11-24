@@ -58,6 +58,13 @@ fi
 
 mkdir -p "$DIR"
 install -m 755 "$SRC" "$DIR/warno_agent.py"
+# T7：元表/名单校验表随包安装；deck_guard.json 已有则不覆盖（保留运维配置）
+for j in divisions_meta.json unit_names.json; do
+  if [ -f "$(dirname "$SRC")/$j" ]; then install -m 644 "$(dirname "$SRC")/$j" "$DIR/$j"; fi
+done
+if [ -f "$(dirname "$SRC")/deck_guard.json" ] && [ ! -f "$DIR/deck_guard.json" ]; then
+  install -m 644 "$(dirname "$SRC")/deck_guard.json" "$DIR/deck_guard.json"
+fi
 echo "✓ 程序已安装到 $DIR/warno_agent.py"
 
 # ---------- 口令（已存在就沿用，免得客户端全部要改）----------
@@ -111,6 +118,7 @@ Requires=docker.service
 Type=simple
 WorkingDirectory=$DIR
 EnvironmentFile=$ENV_FILE
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/usr/bin/python3 $DIR/warno_agent.py --auto$WRITE_FLAG$CERT_FLAG
 Restart=always
 RestartSec=5

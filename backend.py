@@ -79,6 +79,23 @@ SIDE_SITE_POLL_S = 1.0    # 非当前站点只给仪表盘看人数。2026-11-25
                          # 这样采集器的名单一旦改成日志驱动，另一台 VPS 的人数 1 秒多就能跟上
 BAN_MAX_TS = 2147480000   # 封禁到期时间戳上限（int32，≈2038-01-19）；超过会溢出，"永久"封禁等于没封
 BACKFILL_LINES = 4000     # 首轮每房回扫行数（≈2小时，覆盖进房时设的卡组；dis刷屏下300行只够10分钟）
+
+# 版本握手（2026-11-25）：采集器在每份摘要里自报 agent_version，桌面端据此明说，不静默。
+MIN_AGENT_VERSION = "0.1.7"   # 低于它：有功能用不了
+REC_AGENT_VERSION = "0.1.8"   # 低于它：能用，但该升（0.1.7 及更早：拿不到名单时可能误重启空房）
+
+
+def _ver_tuple(text):
+    """'0.1.10' -> (0, 1, 10)。看不懂的一律当最新，不乱报警。"""
+    parts = []
+    for piece in re.split(r"[.\-+]", str(text or "")):
+        if piece.isdigit():
+            parts.append(int(piece))
+        else:
+            break
+    while parts and parts[-1] == 0:      # '1.2' 与 '1.2.0' 是同一版（(1, 2) 在 Python 里小于 (1, 2, 0)）
+        parts.pop()
+    return tuple(parts) if parts else (1 << 30,)
 RCON_POLL_S = 60          # 纯 RCON 站点轮询间隔
 RUNLOG = os.environ.get("WARNO_RUNLOG") == "1"   # 启动新版.cmd 打开：告警与名单变化写进 data/运行日志.txt
 
@@ -712,6 +729,31 @@ class Controller:
             del alerts[:-20]
         runlog("[告警] %s %s" % (site_id, msg))
 
+    def _check_agent_version(self, sid, containers):
+        """版本握手：采集器自报的版本过低就在仪表盘上明说。每次运行、每个站点只提醒一次。"""
+        try:
+            info = next(iter((containers or {}).values())) or {}
+            version = str(info.get("agent_version") or "")
+        except (AttributeError, StopIteration, TypeError):
+            return
+        if sid in self.cache:
+            with self.lock:
+                self.cache[sid]["agent_version"] = version
+        have = _ver_tuple(version)
+        if not version or have >= _ver_tuple(REC_AGENT_VERSION):
+            return
+        if have < _ver_tuple(MIN_AGENT_VERSION):
+            msg = "采集器版本过旧（%s，最低要 %s）：部分功能不可用，请升级服务器上的采集器" % (
+                version, MIN_AGENT_VERSION)
+        else:
+            msg = "采集器是 %s，建议升级到 %s：旧版在拿不到人数名单时可能误重启空房" % (
+                version, REC_AGENT_VERSION)
+        seen = self.__dict__.setdefault("_agent_notice", {}).setdefault(sid, set())
+        if version in seen:
+            return
+        seen.add(version)
+        self._alert(sid, msg)
+
     # ---------- 客户端 ----------
     def _agent_for(self, site_id):
         s = self.site(site_id)
@@ -837,7 +879,9 @@ class Controller:
 
     def _poll_agent_summary(self, sid, s):
         agent = self._agent_for(sid)
-        rooms_meta = self._summary_rooms(agent.summary())
+        containers = agent.summary()
+        rooms_meta = self._summary_rooms(containers)
+        self._check_agent_version(sid, containers)
         with self.lock:
             cache = self.cache[sid]
             cache["rooms"] = rooms_meta
@@ -858,6 +902,7 @@ class Controller:
             self._alert(sid, "采集器连接失败: %s" % e)
             return
         rooms_meta = self._summary_rooms(containers)
+        self._check_agent_version(sid, containers)
         # 并行拉每个房间的在线名单 + 增量日志。
         # 2026-11-24 止血：状态与日志拆成两个独立请求同时发（日志走单独一条连接），
         # 原来同一条连接上串行两个来回，再加 6 线程排两波，一轮要 4~5 个 RTT。

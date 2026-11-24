@@ -34,7 +34,7 @@ from collections import OrderedDict, deque
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.1.7"
+VERSION = "0.1.8"   # 2026-11-25：名单未知时不再重启空房（之前 0.1.7 会）
 # 打包时刻：用来确认服务器上跑的到底是不是最新这一份
 BUILD = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime())
 

@@ -24,17 +24,18 @@
 
 ## 采集器（可选，装在 Linux 服务器上）
 
-本包 `agent\` 目录里带了 0.1.7 版采集器和安装脚本：
+本包 `agent\` 目录里带了 0.1.8 版采集器和安装脚本（0.1.7 及更早的版本在拿不到人数名单时可能误重启空房，建议升级）：
 
 ```bash
-scp agent/warno_agent.py agent/install_agent.sh root@你的服务器:/root/
+scp agent/warno_agent.py agent/install_agent.sh agent/divisions_meta.json agent/unit_names.json root@你的服务器:/root/
 ssh root@你的服务器 'sudo bash /root/install_agent.sh 27960 --https --write'
-curl -k https://127.0.0.1:27960/health     # 看到 "agent": "0.1.7" 就是成功
+curl -k https://127.0.0.1:27960/health     # 看到 "agent": "0.1.8" 就是成功
 ```
 
 - `--write` 才有写权限（封禁落盘、改地图轮换、重启房间）。只读模式先看看也安全。
 - 令牌在 `/etc/warno_agent.env` 的 `WARNO_AGENT_TOKEN`，填到桌面端「采集器 token」。
 - **升级采集器不要用旧的 install_agent.sh 重装**，那会把程序覆盖回旧版：只替换 `/opt/warno_agent/warno_agent.py` 再 `systemctl restart warno-agent`。
+- 两个 json 不能少：缺了「单位封禁」会被采集器自动关掉。
 
 ## 文档
 

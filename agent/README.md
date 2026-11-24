@@ -1,9 +1,11 @@
-# 采集器 0.1.7（可选组件）
+# 采集器 0.1.8（可选组件）
 
 只有让桌面端解锁「封禁落盘 / 轮换表 / 单位封禁 / 容器状态 / 重启房间」才需要它。
 
+`divisions_meta.json` 和 `unit_names.json` 必须和程序一起装，否则「单位封禁」会被采集器自动关掉。
+
 ```bash
-scp warno_agent.py install_agent.sh root@服务器:/root/
+scp warno_agent.py install_agent.sh divisions_meta.json unit_names.json root@服务器:/root/
 ssh root@服务器 'sudo bash /root/install_agent.sh 27960 --https --write'
 curl -k https://127.0.0.1:27960/health
 ```
