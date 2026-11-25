@@ -5,10 +5,12 @@
 所以出现过「README 说包里有 0.1.7 采集器，包里其实没有」「分发目录里躺着真实密码」。
 """
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # 放在根目录而不是 packaging\：packaging 是 Python 里一个常用库的名字，放那儿导入会撞车
@@ -73,6 +75,54 @@ class TestFinishRelease(unittest.TestCase):
         info = (ROOT / 'packaging' / 'version_info.txt').read_text(encoding='utf-8')
         self.assertIn('filevers=(2, 5, 0, 0)', info)
         self.assertIn("'ProductVersion', '2.5.0.0'", info)
+
+    # ---- BUG-028：工作区整个目录被打上「低完整性」标记，双击 exe 时进程按低级别运行，
+    #      读不到自己的打包数据，启动即退出。股东的电脑没有这层沙箱，所以要「只在有标记时才改」。
+    def _icacls(self, listing):
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            if '/setintegritylevel' in cmd:
+                out = 'processed'
+            else:
+                out = listing
+            return F.subprocess.CompletedProcess(cmd, 0, stdout=out.encode('ascii'), stderr=b'')
+        return calls, fake_run
+
+    def test_exe_inheriting_a_low_integrity_label_is_raised_to_medium(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / F.EXE_NAME
+            calls, fake_run = self._icacls('Mandatory Label\\Low Mandatory Level:(I)(NW)')
+            with mock.patch.object(F.subprocess, 'run', fake_run), \
+                    mock.patch.object(F, '_IS_WINDOWS', True):
+                self.assertTrue(F.set_exe_integrity(exe))
+            self.assertEqual(calls[1], ['icacls', str(exe), '/setintegritylevel', 'M'])
+
+    def test_exe_without_low_label_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / F.EXE_NAME
+            for listing in ('Mandatory Label\\Medium Mandatory Level:(NW)',
+                            'Mandatory Label\\High Mandatory Level:(NW)', 'processed file'):
+                calls, fake_run = self._icacls(listing)
+                with mock.patch.object(F.subprocess, 'run', fake_run), \
+                        mock.patch.object(F, '_IS_WINDOWS', True):
+                    self.assertFalse(F.set_exe_integrity(exe), listing)
+                self.assertEqual(len(calls), 1, listing)      # 只看，不改
+
+    def test_no_label_change_off_windows(self):
+        calls, fake_run = self._icacls('Mandatory Label\\Low Mandatory Level:(I)(NW)')
+        with mock.patch.object(F.subprocess, 'run', fake_run), \
+                mock.patch.object(F, '_IS_WINDOWS', False):
+            self.assertFalse(F.set_exe_integrity(Path('X:/rel') / F.EXE_NAME))
+        self.assertEqual(calls, [])
+
+    def test_main_raises_the_label_of_the_built_exe(self):
+        with tempfile.TemporaryDirectory() as td:
+            rel = fake_release(Path(td) / 'release')
+            with mock.patch.object(F, 'set_exe_integrity', return_value=True) as fix:
+                self.assertEqual(F.main(rel), 0)
+            fix.assert_called_once_with(rel / F.EXE_NAME)
 
 
 if __name__ == '__main__':

@@ -7,6 +7,12 @@ README、说明书、采集器、不含任何密码的示例配置；然后要�
 
 校验.txt 必须最后生成，否则它会把自己也算进去、自我矛盾。
 
+BUG-028（2026-11-26）：如果整个工作区目录被打上「低完整性级别」标记（WorkBuddy 把文件夹当工作区打开时
+会给根目录打，并对所有子项生效），exe 会继承它；主人在资源管理器里双击时，Windows 就按低级别运行这个进程，
+PyInstaller 的引导程序读不到自己文件里的打包数据，弹
+「Could not load PyInstaller's embedded PKG archive」后退出。从 Agent 的终端启动不会降级，所以在终端里
+怎么测都正常。打包收尾时发现 exe 继承了低级别标记，就把它改成 M（普通级别）；没有标记的机器上什么都不做。
+
 用法：python finish_release.py <发布目录>
 
 放在项目根目录而不是 packaging/ 下：packaging 是 Python 里一个常用库的名字，放那儿会撞车。
@@ -14,6 +20,7 @@ README、说明书、采集器、不含任何密码的示例配置；然后要�
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +31,24 @@ EXE_NAME = 'WARNO控制器2.0.exe'
 CHECK_NAME = '校验.txt'
 AGENT_FILES = ('warno_agent.py', 'install_agent.sh', 'divisions_meta.json',
               'unit_names.json', 'README.md')
+_IS_WINDOWS = os.name == 'nt'
+_LOW_LABEL = re.compile(r'Low Mandatory Level|S-1-16-4096', re.I)
+
+
+def set_exe_integrity(exe):
+    """exe 若带着 Low 完整性标记，改成 M。返回 True = 改了。只在 Windows 上做事。"""
+    exe = Path(exe)
+    if not _IS_WINDOWS:
+        return False
+    try:
+        shown = subprocess.run(['icacls', str(exe)], capture_output=True)
+        text = shown.stdout.decode('mbcs', 'ignore') if hasattr(shown.stdout, 'decode') else ''
+        if shown.returncode or not _LOW_LABEL.search(text):
+            return False
+        changed = subprocess.run(['icacls', str(exe), '/setintegritylevel', 'M'], capture_output=True)
+        return changed.returncode == 0
+    except (OSError, ValueError):
+        return False
 
 
 def _sha256(path):
@@ -66,6 +91,10 @@ def main(release):
     if check.returncode:
         print('FAIL: release checks failed - package must NOT be distributed')
         return 1
+
+    if set_exe_integrity(release / EXE_NAME):
+        print('exe carried a LOW integrity label (inherited from the workspace); raised to MEDIUM '
+              'so that double-clicking it runs at the normal level (BUG-028)')
 
     count = write_checksums(release)
     size = sum(p.stat().st_size for p in release.rglob('*') if p.is_file())
