@@ -30,7 +30,9 @@ BS = chr(92)
 PROJECT = pathlib.Path(__file__).resolve().parent.parent
 DIST = (PROJECT / '..' / '..' / '正式程序与分发').resolve()
 SRC = DIST / 'WARNO控制器2.0'
-OLD = DIST / 'WARNO控制器2.0-临时版-2026-11-22'
+# 11-22 的旧包 2026-11-26 已移进归档（整理「服务器」文件夹时）
+OLD = (DIST.parent / '归档-2026-11-22' / '整理-2026-11-26' / '正式程序与分发'
+       / 'WARNO控制器2.0-临时版-2026-11-22')
 CONFIGURED = DIST / 'WARNO控制器2.5-测试版-已配置'
 CFG = PROJECT / 'config.json'
 EXE = 'WARNO控制器2.0.exe'
