@@ -6,7 +6,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from desktop.dialogs import BanDialog, BanListDialog
 from desktop.players import PlayersPage
-from PySide6.QtCore import QEvent, QPoint
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtWidgets import QApplication
 from tests.qt_fakes import (
     FakeApi, InlineRunner, make_players_page, player, room, snapshot)
@@ -163,6 +163,17 @@ class TestDesktopPlayers(unittest.TestCase):
         QApplication.processEvents()
         page.apply_snapshot(snapshot(players=[player('2')]))
         self.assertIsNone(page.current_pid())
+
+    def test_leaving_player_after_header_sort_keeps_other_rows(self):
+        """点表头排序后有人离开：只能删走掉的那一行，别人的行不能被误删。"""
+        players = [player('1'), player('2'), player('3')]
+        page = make_players_page(players=players)
+        page.table.sortItems(PlayersPage.COL_ID, Qt.DescendingOrder)   # 相当于点了一下表头
+        page.apply_snapshot(snapshot(players=[players[1], player('3', name='新名3')]))
+        self.assertEqual(sorted(page.player_items), ['2', '3'])
+        self.assertEqual(page.table.rowCount(), 2)
+        self.assertEqual(page.player_items['3'][PlayersPage.COL_NAME].text(), '新名3')
+        self.assertEqual(page.table.item(page.row_by_id['3'], PlayersPage.COL_ID).text(), '3')
 
 
 if __name__ == '__main__':

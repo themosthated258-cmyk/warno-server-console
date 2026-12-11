@@ -270,6 +270,10 @@ class PlayersPage(QWidget):
         sort_column = self.table.horizontalHeader().sortIndicatorSection()
         sort_order = self.table.horizontalHeader().sortIndicatorOrder()
         self.table.setSortingEnabled(False)
+        # 用户点表头排序后，行的位置变了，但 row_by_id 还是上一次刷新留下的旧顺序。
+        # 不先重新对一遍，下面按行号删人就会删错行，被误删那一行的表格项随即失效，
+        # 之后一碰就报「Internal C++ object already deleted」。
+        self._reindex()
         rows = self._filtered()
         wanted = {str(player.get('id')) for player in rows}
         for pid in list(self.player_items):
