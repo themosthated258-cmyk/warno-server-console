@@ -1,0 +1,318 @@
+# -*- coding: utf-8 -*-
+"""网页版只读看板的服务端（web/warno_web.py）。
+
+范围：数据整理、带序号的事件记录、快照 / 推送 / 轮询接口、静态文件。
+不含登录和任何操作功能（那是后面的步骤）。
+"""
+
+import http.client
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+from web import warno_web as W
+
+
+def _room(container="warno-server1", players=(), **extra):
+    """采集器 /state?container=X&full=1 的精简版，字段名和真的一样。"""
+    server = {"map": "_4x2_DarkStream_10vs10_CONQ", "game_state": 0,
+              "game_phase": "lobby", "game_phase_label": "等待玩家",
+              "players_count": len(players),
+              "settings": {"ServerName": "Hanover 1-1th Arm Cav",
+                           "NbMaxPlayer": "20", "Password": "secret-pw"}}
+    server.update(extra.get("server", {}))
+    full = {"container": container, "server": server, "players": list(players),
+            "online_count": len(players), "online_source": "rcon",
+            "container_running": True, "log_ok": True, "rcon_at": 1000.5,
+            "online_players": [{"name": p["name"], "ip": "1.2.3.4"} for p in players]}
+    full.update(extra.get("full", {}))
+    return full
+
+
+def _player(pid, name, online=True, **extra):
+    p = {"id": pid, "name": name, "level": 29, "elo": 1500, "rank": None,
+         "steam64": "7656", "deck_len": 180, "ready": False, "online": online,
+         "ip": "47.54.41.213", "deck": "FhJzBpBNFEBnNURgAEvq", "division": 408,
+         "coalition": 1}
+    p.update(extra)
+    return p
+
+
+class TestPublicRoom(unittest.TestCase):
+    def test_strips_ip_deck_and_passwords(self):
+        """玩家的 IP、卡组代码、房间密码不能发给浏览器。"""
+        raw = _room(players=[_player("1", "alice")])
+        text = json.dumps(W.public_room(raw, "site1", "VPS1"), ensure_ascii=False)
+        for secret in ("47.54.41.213", "FhJzBpBNFEBnNURgAEvq", "secret-pw", '"ip"', '"deck"', "steam64"):
+            self.assertNotIn(secret, text)
+
+    def test_keeps_what_the_page_needs(self):
+        raw = _room(players=[_player("1", "alice")])
+        room = W.public_room(raw, "site1", "VPS1")
+        self.assertEqual(room["id"], "site1/warno-server1")
+        self.assertEqual(room["name"], "Hanover 1-1th Arm Cav")
+        self.assertEqual(room["players_max"], 20)
+        self.assertEqual(room["phase"], "等待玩家")
+        self.assertTrue(room["running"])
+        p = room["players"][0]
+        self.assertEqual((p["id"], p["name"]), ("1", "alice"))
+        self.assertIn("elo", p)
+
+    def test_survives_missing_fields(self):
+        room = W.public_room({"container": "warno-server2"}, "s", "V")
+        self.assertEqual(room["players"], [])
+        self.assertEqual(room["map"], "")
+        self.assertFalse(room["running"])
+
+    def test_only_online_players_are_listed(self):
+        raw = _room(players=[_player("1", "alice", True), _player("2", "bob", False)])
+        room = W.public_room(raw, "s", "V")
+        self.assertEqual([p["name"] for p in room["players"]], ["alice"])
+
+
+class TestStore(unittest.TestCase):
+    @staticmethod
+    def _pub(raw, site="VPS1"):
+        return W.public_room(raw, site, site)
+
+    def _two_rooms(self, a_players, b_players=()):
+        return {"VPS1": [self._pub(_room("warno-server1", a_players)),
+                         self._pub(_room("warno-server2", b_players))]}
+
+    def test_first_snapshot_is_quiet(self):
+        """第一次拿到数据时不产生进出事件，免得一打开就刷一屏。"""
+        st = W.Store()
+        self.assertEqual(st.apply(self._two_rooms([_player("1", "a")])), [])
+        self.assertEqual(st.seq, 0)
+
+    def test_join_and_leave_get_increasing_seq(self):
+        st = W.Store()
+        st.apply(self._two_rooms([_player("1", "a")]))
+        join = st.apply(self._two_rooms([_player("1", "a"), _player("2", "b")]))
+        leave = st.apply(self._two_rooms([_player("1", "a")]))
+        self.assertEqual([(e["seq"], e["kind"], e["player"]["name"]) for e in join],
+                         [(1, "join", "b")])
+        self.assertEqual([(e["seq"], e["kind"], e["player"]["name"]) for e in leave],
+                         [(2, "leave", "b")])
+        self.assertEqual(join[0]["room"], "warno-server1")
+        self.assertEqual(join[0]["site"], "VPS1")
+
+    def test_unchanged_data_makes_no_events(self):
+        st = W.Store()
+        st.apply(self._two_rooms([_player("1", "a")]))
+        st.apply(self._two_rooms([_player("1", "a")]))
+        self.assertEqual(st.seq, 0)
+
+    def test_map_and_phase_changes(self):
+        st = W.Store()
+        st.apply(self._two_rooms([]))
+        ev = st.apply({"VPS1": [self._pub(_room(server={"map": "_2x2_Hesse_1vs1_CONQ_DUEL",
+                                                      "game_phase_label": "部署中"}))]})
+        self.assertEqual([(e["seq"], e["kind"]) for e in ev], [(1, "map"), (2, "phase")])
+        self.assertEqual(ev[0]["to"], "_2x2_Hesse_1vs1_CONQ_DUEL")
+        self.assertEqual(ev[1]["to"], "部署中")
+
+    def test_room_and_site_disappear(self):
+        st = W.Store()
+        st.apply(self._two_rooms([_player("1", "a")]))
+        ev = st.apply({})
+        self.assertEqual([(e["kind"], e["player"]["name"]) for e in ev], [("leave", "a")])
+
+    def test_snapshot_has_seq_and_rooms(self):
+        st = W.Store()
+        st.apply(self._two_rooms([_player("1", "a")]))
+        snap = st.snapshot()
+        self.assertEqual(snap["seq"], 0)
+        self.assertEqual([r["container"] for r in snap["sites"]["VPS1"]],
+                         ["warno-server1", "warno-server2"])
+        self.assertNotIn("47.54.41.213", json.dumps(snap))
+
+    def test_events_after_and_too_old(self):
+        st = W.Store(ring_size=3)
+        for i in range(5):
+            st.apply(self._two_rooms([_player(str(j), "p%d" % j) for j in range(i + 1)]))
+        # 第一次取数不记事件，所以一共 4 条（序号 1~4）；环形缓存只留最后 3 条（序号 2、3、4）
+        events, ok = st.events_after(0)
+        self.assertFalse(ok)   # 0 号之后的那条（序号 1）已经被挤掉了
+        self.assertEqual([e["seq"] for e in events], [2, 3, 4])
+        events, ok = st.events_after(1)
+        self.assertTrue(ok)
+        self.assertEqual([e["seq"] for e in events], [2, 3, 4])
+        events, ok = st.events_after(3)
+        self.assertTrue(ok)
+        self.assertEqual([e["seq"] for e in events], [4])
+        events, ok = st.events_after(4)
+        self.assertTrue(ok)
+        self.assertEqual(events, [])
+
+    def test_wait_returns_when_seq_moves(self):
+        st = W.Store()
+
+        def later():
+            time.sleep(0.15)
+            st.apply(self._two_rooms([_player("1", "a")]))
+
+        st.apply(self._two_rooms([]))
+        t = threading.Thread(target=later)
+        t.start()
+        t0 = time.monotonic()
+        self.assertEqual(st.wait_for(0, 2.0), 1)
+        self.assertLess(time.monotonic() - t0, 1.5)
+        t.join()
+        self.assertEqual(st.wait_for(1, 0.1), None)
+
+
+def _free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class TestHttp(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.static = tempfile.mkdtemp()
+        with open(os.path.join(cls.static, "index.html"), "w", encoding="utf-8") as f:
+            f.write("<html>看板</html>")
+        cls.store = W.Store()
+        cls.port = _free_port()
+        cls.httpd, cls.thread = W.serve(cls.store, cls.port, static_dir=cls.static)
+        cls.store.apply({"VPS1": [W.public_room(_room(players=[_player("1", "alice")]), "VPS1", "VPS1")]})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def _get(self, path):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        c.request("GET", path)
+        r = c.getresponse()
+        body = r.read()
+        headers = dict(r.getheaders())
+        c.close()
+        return r.status, headers, body
+
+    def test_hello(self):
+        status, _, body = self._get("/api/hello")
+        d = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(d["protocol"], W.PROTOCOL)
+        self.assertEqual(d["seq"], self.store.seq)
+        self.assertIn("VPS1", d["snapshot"]["sites"])
+
+    def test_poll(self):
+        status, _, body = self._get("/api/poll?since=%d" % self.store.seq)
+        d = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(d, {"ok": True, "events": [], "last_seq": self.store.seq})
+
+    def test_poll_too_old_gets_snapshot(self):
+        """缓存里已经没有客户端要的那段了：直接给全量快照。"""
+        st = W.Store(ring_size=2)
+        for i in range(4):   # 第一次不记事件，所以是 3 条事件（序号 1~3），缓存只留得下 2、3
+            st.apply({"V": [W.public_room(_room(players=[_player(str(j), "p%d" % j) for j in range(i + 1)]), "V", "V")]})
+        httpd, _ = W.serve(st, _free_port(), static_dir=self.static)
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
+            c.request("GET", "/api/poll?since=0")
+            d = json.loads(c.getresponse().read())
+            c.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertEqual(d["snapshot"]["seq"], 3)
+        self.assertNotIn("events", d)
+
+    def _read_sse(self, port, path, seconds=3.0):
+        s = socket.create_connection(("127.0.0.1", port), timeout=seconds)
+        s.sendall(("GET %s HTTP/1.1\r\nHost: t\r\n\r\n" % path).encode())
+        buf = b""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and b"data:" not in buf:
+            try:
+                chunk = s.recv(4096)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        s.close()
+        return buf.decode("utf-8", "replace")
+
+    def test_sse_replays_then_waits(self):
+        st = W.Store()
+        httpd, _ = W.serve(st, _free_port(), static_dir=self.static)
+        try:
+            st.apply({"V": [W.public_room(_room(players=[_player("1", "a")]), "V", "V")]})
+            st.apply({"V": [W.public_room(_room(players=[_player("1", "a"), _player("2", "b")]), "V", "V")]})
+            st.apply({"V": [W.public_room(_room(players=[_player("1", "a"), _player("2", "b"), _player("3", "c")]), "V", "V")]})
+            text = self._read_sse(httpd.server_port, "/api/events?since=0")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertIn("content-type: text/event-stream", text.lower())
+        self.assertIn("id: 1", text)
+        self.assertIn("event: join", text)
+        self.assertNotIn("event: snapshot", text)
+
+    def test_sse_too_old_sends_snapshot(self):
+        st = W.Store(ring_size=1)
+        httpd, _ = W.serve(st, _free_port(), static_dir=self.static)
+        try:
+            st.apply({"V": [W.public_room(_room(players=[_player("1", "a")]), "V", "V")]})
+            st.apply({"V": [W.public_room(_room(players=[_player("1", "a"), _player("2", "b")]), "V", "V")]})
+            st.apply({"V": [W.public_room(_room(players=[_player("1", "a"), _player("2", "b"), _player("3", "c")]), "V", "V")]})
+            text = self._read_sse(httpd.server_port, "/api/events?since=0")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertIn("event: snapshot", text)
+        self.assertIn('"seq":2', text)
+
+    def test_sse_honours_last_event_id_header(self):
+        """浏览器断线重连时带的是请求头 Last-Event-ID，不是问号参数。"""
+        st = W.Store()
+        httpd, _ = W.serve(st, _free_port(), static_dir=self.static)
+        try:
+            st.apply({"V": [W.public_room(_room(players=[_player("1", "a")]), "V", "V")]})
+            st.apply({"V": [W.public_room(_room(players=[_player("1", "a"), _player("2", "b")]), "V", "V")]})
+            st.apply({"V": [W.public_room(_room(players=[_player("1", "a"), _player("2", "b"), _player("3", "c")]), "V", "V")]})
+            s = socket.create_connection(("127.0.0.1", httpd.server_port), timeout=3)
+            s.sendall(b"GET /api/events HTTP/1.1\r\nHost: t\r\nLast-Event-ID: 1\r\n\r\n")
+            buf = b""
+            while b"data:" not in buf:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            s.close()
+            text = buf.decode("utf-8", "replace")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertIn('"seq":2', text)
+        self.assertNotIn('"seq":1', text.split("data:")[-1])
+
+    def test_static_and_no_escape(self):
+        status, headers, body = self._get("/")
+        self.assertEqual(status, 200)
+        self.assertIn("看板", body.decode("utf-8"))
+        self.assertIn("text/html", headers["Content-Type"])
+        status, _, _ = self._get("/../config.json")
+        self.assertIn(status, (400, 404))
+        status, _, _ = self._get("/api/nope")
+        self.assertEqual(status, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()
