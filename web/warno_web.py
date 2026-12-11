@@ -35,6 +35,9 @@ IDLE_TIMEOUT_S = 60   # 普通连接多久没请求就断开（BUG-029 的教训
 RING_SIZE = 5000      # 最多保留多少条事件
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    # 按「python web/warno_web.py」启动时，要能找到项目根目录下的 agent_client
+    sys.path.insert(0, _ROOT)
 
 
 # ---------------------------------------------------------------- 数据整理
@@ -55,8 +58,13 @@ def public_room(raw, site, site_name=None):
     settings = server.get("settings") or {}
     container = str(raw.get("container") or "")
     players = []
-    for p in raw.get("players") or []:
-        if not isinstance(p, dict) or not p.get("online"):
+    # 在线名单优先用 online_players（采集器按名单来源算好的那份）；
+    # 没有这个字段的旧数据退回到 players 里标了在线的
+    source = raw.get("online_players")
+    if not isinstance(source, list):
+        source = raw.get("players") or []
+    for p in source:
+        if not isinstance(p, dict) or not p.get("online", True):
             continue
         players.append({
             "id": str(p.get("id") or ""),
@@ -276,7 +284,9 @@ class Handler(BaseHTTPRequestHandler):
                 cur = e["seq"]
             self.wfile.flush()
             if self.store.wait_for(cur, HEARTBEAT_S) is None:
-                self.wfile.write(b": heartbeat\n\n")  # 心跳：几十个字节
+                # 心跳：几十个字节。用事件而不是注释行，因为浏览器不会把注释行告诉网页
+                self.wfile.write(('event: ping\ndata: {"t":%d}\n\n' % int(time.time())).encode("utf-8"))
+                self.wfile.flush()
 
     def _static(self, path):
         root = os.path.realpath(self.static_dir)
@@ -339,27 +349,48 @@ class ConfigSource(object):
     def fetch(self):
         """返回 ({服务器名: [房间]}, {服务器名: 取数情况})。
 
+        各台服务器同时取数（不然一台慢会拖住全部）。
         某台服务器取不到时，这台的房间保持上一次的数据，并在取数情况里标明。
         """
         sites, status = {}, {}
-        for name, client in self.clients:
-            t0 = time.monotonic()
+
+        def work(name, client):
             try:
-                summary = client.summary()
-                rooms = []
-                for container in sorted(summary or {}):
-                    detail = client.room(container, full=True)
-                    if detail.get("ok") is False:
-                        continue
-                    rooms.append(public_room(detail, name, name))
-                sites[name] = rooms
-                status[name] = {"ok": True, "error": "", "rooms": len(rooms),
-                                "latency_ms": int((time.monotonic() - t0) * 1000),
-                                "at": time.time()}
+                rooms, status[name] = self.fetch_site(name, client)
+                if rooms is not None:
+                    sites[name] = rooms
             except Exception:
+                sites.pop(name, None)
                 status[name] = {"ok": False, "error": "连不上这台服务器的采集器",
                                 "latency_ms": None, "at": time.time()}
+
+        threads = [threading.Thread(target=work, args=(name, client), daemon=True)
+                   for name, client in self.clients]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
         return sites, status
+
+    @staticmethod
+    def fetch_site(name, client):
+        t0 = time.monotonic()
+        try:
+            # 只取房间列表和「在线玩家」版详情（每个房间几 KB）。
+            # 带 ?full=1 的版本会连历史玩家一起回传（单个房间几十 KB），这里用不上。
+            containers = client._get("/servers").get("containers") or []
+            rooms = []
+            for container in sorted(containers):
+                detail = client.room(container)
+                if detail.get("ok") is False:
+                    continue
+                rooms.append(public_room(detail, name, name))
+            return rooms, {"ok": True, "error": "", "rooms": len(rooms),
+                           "latency_ms": int((time.monotonic() - t0) * 1000),
+                           "at": time.time()}
+        except Exception:
+            return None, {"ok": False, "error": "连不上这台服务器的采集器",
+                          "latency_ms": None, "at": time.time()}
 
 
 class DemoSource(object):
@@ -399,6 +430,7 @@ def run_poller(store, source, interval):
                 for name, s in status.items():
                     if not s.get("ok"):
                         # 这台取不到：沿用上一次的房间，只更新取数情况
+                        sites.pop(name, None)
                         old = store.sites.get(name, {})
                         if old:
                             sites[name] = [old[c] for c in sorted(old)]

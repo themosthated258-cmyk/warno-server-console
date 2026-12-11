@@ -27,3 +27,7 @@ tests/_名单诊断.txt
 # 打包产物
 build/
 dist/
+
+# 网页开发工具
+node_modules/
+web/frontend/package-lock.json

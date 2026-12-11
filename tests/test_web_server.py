@@ -31,7 +31,7 @@ def _room(container="warno-server1", players=(), **extra):
     full = {"container": container, "server": server, "players": list(players),
             "online_count": len(players), "online_source": "rcon",
             "container_running": True, "log_ok": True, "rcon_at": 1000.5,
-            "online_players": [{"name": p["name"], "ip": "1.2.3.4"} for p in players]}
+            "online_players": [p for p in players if p["online"]]}
     full.update(extra.get("full", {}))
     return full
 
@@ -43,6 +43,55 @@ def _player(pid, name, online=True, **extra):
          "coalition": 1}
     p.update(extra)
     return p
+
+
+class TestConfigSource(unittest.TestCase):
+    """两台服务器同时取数；一台连不上不影响另一台。"""
+
+    class _Client(object):
+        def __init__(self, rooms=None, fail=False):
+            self.rooms, self.fail = rooms or {}, fail
+
+        def _get(self, path):
+            if self.fail:
+                raise RuntimeError("boom")
+            return {"containers": list(self.rooms)}
+
+        def room(self, container, full=False):
+            return self.rooms[container]
+
+    def test_one_site_down_keeps_other(self):
+        src = W.ConfigSource.__new__(W.ConfigSource)
+        src.clients = [("A", self._Client({"warno-server1": _room(players=[_player("1", "a")])})),
+                       ("B", self._Client(fail=True))]
+        sites, status = src.fetch()
+        self.assertEqual([r["container"] for r in sites["A"]], ["warno-server1"])
+        self.assertNotIn("B", sites)
+        self.assertTrue(status["A"]["ok"])
+        self.assertFalse(status["B"]["ok"])
+
+    def test_site_down_keeps_previous_rooms(self):
+        st = W.Store()
+        st.apply({"A": [W.public_room(_room(players=[_player("1", "a")]), "A", "A")]})
+
+        class Once(object):
+            def __init__(self):
+                self.n = 0
+
+            def fetch(self):
+                self.n += 1
+                if self.n == 1:
+                    return {}, {"A": {"ok": False, "error": "连不上", "latency_ms": None, "at": 0}}
+                raise SystemExit  # 第二次直接结束循环（SystemExit 不会被「出错继续」接住）
+
+        loop = threading.Thread(target=W.run_poller, args=(st, Once(), 0.01), daemon=True)
+        loop.start()
+        loop.join(timeout=3)
+        snap = st.snapshot()
+        self.assertEqual([r["container"] for r in snap["sites"]["A"]], ["warno-server1"],
+                         "连不上时房间里的人不能被当成出房")
+        self.assertEqual(snap["seq"], 0)
+        self.assertFalse(snap["status"]["A"]["ok"])
 
 
 class TestPublicRoom(unittest.TestCase):
@@ -302,6 +351,62 @@ class TestHttp(unittest.TestCase):
             httpd.server_close()
         self.assertIn('"seq":2', text)
         self.assertNotIn('"seq":1', text.split("data:")[-1])
+
+    def test_sse_sends_ping_as_a_event(self):
+        """心跳要能让浏览器收到（纯注释行浏览器不会告诉网页），网页靠它显示「数据 N 秒前」。"""
+        old = W.HEARTBEAT_S
+        W.HEARTBEAT_S = 1
+        try:
+            httpd, _ = W.serve(W.Store(), _free_port(), static_dir=self.static)
+            try:
+                s = socket.create_connection(("127.0.0.1", httpd.server_port), timeout=5)
+                s.sendall(b"GET /api/events?since=0 HTTP/1.1\r\nHost: t\r\n\r\n")
+                buf = b""
+                end = time.monotonic() + 4
+                while time.monotonic() < end and b"event: ping" not in buf:
+                    try:
+                        chunk = s.recv(4096)
+                    except socket.timeout:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                s.close()
+                text = buf.decode("utf-8", "replace")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+        finally:
+            W.HEARTBEAT_S = old
+        self.assertIn("event: ping", text)
+        self.assertNotIn("id:", text.split("event: ping")[0].split(": connected")[-1])
+
+    def test_command_line_start_with_demo_data(self):
+        """按说明书上的命令行方式启动（不经过测试环境），要能起来并给出假数据。"""
+        import subprocess
+        port = _free_port()
+        p = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "web", "warno_web.py"), "--demo", "--port", str(port)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 10
+            data = None
+            while time.monotonic() < deadline:
+                try:
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    c.request("GET", "/api/hello")
+                    data = json.loads(c.getresponse().read())
+                    c.close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            self.assertIsNotNone(data, "服务没有在 10 秒内启动")
+            self.assertEqual(data["protocol"], W.PROTOCOL)
+            self.assertIn("演示", data["snapshot"]["sites"])
+            self.assertEqual(data["snapshot"]["sites"]["演示"][0]["players_max"], 20)
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
 
     def test_static_and_no_escape(self):
         status, headers, body = self._get("/")
