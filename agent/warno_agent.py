@@ -34,9 +34,17 @@ from collections import OrderedDict, deque
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.1.8"   # 2026-11-25：名单未知时不再重启空房（之前 0.1.7 会）
+VERSION = "0.1.9"   # 2026-12-11：连接空闲超时会自动断开，不再积攒卡死的线程（BUG-029）
 # 打包时刻：用来确认服务器上跑的到底是不是最新这一份
 BUILD = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime())
+
+# 一条连接空闲多久没发请求就断开（秒）。
+# BUG-029（2026-12-11）：以前握手之后把超时取消了，电脑端断网、程序被结束、
+# 网络中途断开又没发出「关闭」信号时，服务器这边的线程会永远等下一个请求。
+# VPS1 跑 16.7 天积了 96 个这样的线程、96 条死连接，约 70MB 内存，只增不减。
+# 桌面端每 0.5 秒就发一次请求，正常使用碰不到 90 秒；碰到了也没关系——
+# agent_client 出错会自动丢掉连接重来一次。
+HTTP_IDLE_TIMEOUT = 90
 
 # Windows 控制台默认 GBK，强制 UTF-8，避免中文乱码
 try:
@@ -2331,6 +2339,9 @@ class Handler(BaseHTTPRequestHandler):
     token = None
     server_version = "WarnoAgent/" + VERSION
     protocol_version = "HTTP/1.1"
+    # BUG-029：每条连接的读写在空闲超过这个时限后报超时，标准库会记一行
+    # 「Request timed out」并关掉连接、结束线程。不带 TLS 的连接同样生效。
+    timeout = HTTP_IDLE_TIMEOUT
     # 关键：默认 wbufsize=0 时每个响应头发一次 TCP 包，会触发延迟确认，
     # 一次请求白白多花一个 RTT（实测从中国访问多 200ms）。缓冲起来一起发。
     wbufsize = 64 * 1024
@@ -2709,7 +2720,9 @@ class TLSThreadingHTTPServer(ThreadingHTTPServer):
             try:
                 request.settimeout(10)
                 request = self.ctx.wrap_socket(request, server_side=True)
-                request.settimeout(None)
+                # BUG-029：握手之后不能取消超时。握手时的 10 秒只管握手；
+                # 之后换成「空闲时限」，不然断线的连接永远等不到结束。
+                request.settimeout(Handler.timeout)
             except Exception:
                 try:
                     request.close()
