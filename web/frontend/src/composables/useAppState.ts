@@ -8,6 +8,7 @@ import type {
   PermKey,
   RoleKey,
   Room,
+  RoomRconItem,
   UnitBrief,
   UserInfo,
 } from "../types";
@@ -99,6 +100,7 @@ const mapsList = ref<MapItem[]>([]);
 const allUnits = ref<UnitBrief[]>([]);
 const divisions = ref<DivisionSummary[]>([]);
 const roomPasswords = ref<Record<string, string>>({});
+const rconLogsByRoom = ref<Record<string, RoomRconItem[]>>({});
 
 const toasts = reactive<ToastItem[]>([]);
 let toastSeq = 1;
@@ -221,6 +223,40 @@ function setLocalRoomPassword(room: string, pw: string) {
   roomPasswords.value = next;
 }
 
+function appendRoomRconLog(item: RoomRconItem) {
+  const room = String(item?.room || "");
+  if (!room) return;
+  const list = rconLogsByRoom.value[room] || [];
+  // 轻量去重：1.5 秒内同指令 + 同来源只留一条（SSE 与轮询兜底可能重复投递）
+  const head = list[0];
+  if (
+    head &&
+    head.command === item.command &&
+    head.source === item.source &&
+    Math.abs((item.at || 0) - (head.at || 0)) <= 1.5
+  ) {
+    return;
+  }
+  rconLogsByRoom.value = {
+    ...rconLogsByRoom.value,
+    [room]: [item, ...list].slice(0, 120),
+  };
+}
+
+async function loadRoomRconHistory(room: string) {
+  const rm = String(room || "");
+  if (!rm) return;
+  try {
+    const res = await api.roomRconHistory(rm, 80);
+    rconLogsByRoom.value = {
+      ...rconLogsByRoom.value,
+      [rm]: res.items || [],
+    };
+  } catch {
+    // 无 rcon 权限或网络异常时静默跳过，控制台保持现状
+  }
+}
+
 function handleIncomingEvent(raw: string) {
   try {
     const ev = JSON.parse(raw) as Ev;
@@ -228,6 +264,17 @@ function handleIncomingEvent(raw: string) {
     if (ev.kind === "ping") return;
     if (ev.kind === "room_password" && ev.room) {
       setLocalRoomPassword(ev.room, ev.password || "");
+    }
+    if (ev.kind === "rcon_log") {
+      appendRoomRconLog({
+        at: ev.at,
+        room: ev.room || "",
+        username: ev.username || "",
+        source: ev.source || "action",
+        command: ev.command || "",
+        reply: ev.reply || "",
+        ok: ev.ok !== false,
+      });
     }
     state.value = applyEvent(state.value, ev);
     if (ev.kind === "data_version") {
@@ -253,6 +300,17 @@ function startPollingFallback() {
         state.value = { ...fromSnapshot(res.snapshot), log: state.value.log };
       } else if (Array.isArray(res.events)) {
         for (const ev of res.events) {
+          if (ev?.kind === "rcon_log") {
+            appendRoomRconLog({
+              at: ev.at,
+              room: ev.room || "",
+              username: ev.username || "",
+              source: ev.source || "action",
+              command: ev.command || "",
+              reply: ev.reply || "",
+              ok: ev.ok !== false,
+            });
+          }
           state.value = applyEvent(state.value, ev);
         }
       }
@@ -302,6 +360,7 @@ function connectSSE() {
     "guard_update",
     "data_version",
     "room_password",
+    "rcon_log",
     "ping",
   ];
   for (const name of eventNames) {
@@ -433,6 +492,9 @@ export function useAppState() {
     divisions,
     roomPasswords,
     setLocalRoomPassword,
+    rconLogsByRoom,
+    loadRoomRconHistory,
+    appendRoomRconLog,
     toasts,
     isSuperAdmin,
     can,

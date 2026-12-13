@@ -772,9 +772,21 @@ watch(
                 v-if="card.tid"
                 class="border-t border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1 flex items-center justify-between gap-1 text-[11px]"
               >
-                <span class="text-[var(--ink-2)] truncate">
-                  + {{ unitNameById.get(card.tid)?.name || `#${card.tid}` }}
-                </span>
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <UnitThumb
+                    v-if="!textOnly"
+                    :uid="card.tid"
+                    cat="Logistic"
+                    :name="unitNameById.get(card.tid)?.name"
+                    :data-version="dataVersion"
+                    :text-only="textOnly"
+                    compact
+                    class="!w-9 !h-6 !rounded"
+                  />
+                  <span class="text-[var(--ink-2)] truncate">
+                    + {{ unitNameById.get(card.tid)?.name || `#${card.tid}` }}
+                  </span>
+                </div>
                 <span class="font-mono text-[var(--ink-2)] shrink-0">
                   {{ unitNameById.get(card.tid)?.price ?? "-" }}
                 </span>
@@ -828,8 +840,8 @@ watch(
       class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
       @click.self="selectedCardKey = null"
     >
-      <div class="surface-card w-full max-w-md rounded-2xl overflow-hidden">
-        <div class="px-5 py-4 border-b border-[var(--border)] bg-[var(--bg-subtle)] flex items-center justify-between gap-3">
+      <div class="surface-card w-full max-w-lg max-h-[88vh] rounded-2xl flex flex-col overflow-hidden">
+        <div class="shrink-0 px-5 py-4 border-b border-[var(--border)] bg-[var(--bg-subtle)] flex items-center justify-between gap-3">
           <div class="flex items-center gap-3 min-w-0">
             <UnitThumb
               :uid="selectedCard.card.uid"
@@ -857,7 +869,7 @@ watch(
           </button>
         </div>
 
-        <div class="p-5 space-y-5">
+        <div class="flex-1 min-h-0 overflow-y-auto p-5 space-y-5">
           <div class="space-y-2">
             <div class="text-xs font-medium text-[var(--ink-2)]">老练度与数量</div>
             <div class="grid grid-cols-4 gap-2">
@@ -885,19 +897,48 @@ watch(
             class="space-y-2"
           >
             <div class="text-xs font-medium text-[var(--ink-2)]">搭配载具</div>
-            <select
-              :value="selectedCard.card.tid"
-              class="surface-control w-full rounded-lg px-3 py-2 text-xs text-[var(--ink)] focus:outline-none"
-              @change="setCardTid(Number(($event.target as HTMLSelectElement).value))"
-            >
-              <option v-for="tid in selectedCard.unit?.transports" :key="tid" :value="tid">
-                {{
-                  tid === 0
-                    ? "无载具（徒步/自带）"
-                    : `${unitNameById.get(tid)?.name || `#${tid}`} (${unitNameById.get(tid)?.price ?? "-"} 分)`
-                }}
-              </option>
-            </select>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                v-for="tid in selectedCard.unit?.transports"
+                :key="tid"
+                type="button"
+                class="flex items-center gap-2.5 rounded-xl p-2 text-left transition cursor-pointer"
+                :class="
+                  selectedCard.card.tid === tid
+                    ? 'bg-[var(--cta-bg)] text-[var(--cta-fg)] font-semibold'
+                    : 'surface-control text-[var(--ink-2)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink)]'
+                "
+                @click="setCardTid(tid)"
+              >
+                <UnitThumb
+                  v-if="tid > 0"
+                  :uid="tid"
+                  cat="Logistic"
+                  :name="unitNameById.get(tid)?.name"
+                  :data-version="dataVersion"
+                  :text-only="textOnly"
+                  compact
+                />
+                <span
+                  v-else
+                  class="shrink-0 inline-flex items-center justify-center w-12 h-7 rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] text-[10px] text-[var(--ink-2)]"
+                >
+                  徒步
+                </span>
+                <div class="min-w-0 flex-1">
+                  <div class="text-xs truncate">
+                    {{ tid === 0 ? "无载具（徒步/自带）" : unitNameById.get(tid)?.name || `#${tid}` }}
+                  </div>
+                  <div
+                    v-if="tid > 0"
+                    class="text-[11px] font-mono"
+                    :class="selectedCard.card.tid === tid ? 'opacity-90' : 'text-[var(--ink-3)]'"
+                  >
+                    {{ unitNameById.get(tid)?.price ?? "-" }} 分
+                  </div>
+                </div>
+              </button>
+            </div>
           </div>
 
           <div class="space-y-2">
@@ -958,7 +999,7 @@ watch(
           </div>
         </div>
 
-        <div class="px-5 py-3.5 border-t border-[var(--border)] bg-[var(--bg-subtle)] flex items-center justify-between">
+        <div class="shrink-0 px-5 py-3.5 border-t border-[var(--border)] bg-[var(--bg-subtle)] flex items-center justify-between">
           <button
             type="button"
             class="inline-flex items-center gap-1.5 rounded-lg bg-[var(--pact-soft)] hover:bg-[var(--pact)] hover:text-white px-3 py-1.5 text-xs font-medium text-[var(--pact)] cursor-pointer transition"
@@ -980,11 +1021,11 @@ watch(
     <!-- ========== 2. 底部滑出武器库抽屉（点空槽只看本类，达上限灰显） ========== -->
     <div
       v-if="pickerCategory && canEdit"
-      class="fixed inset-0 z-50 bg-black/45 flex items-end justify-center"
+      class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
       @click.self="pickerCategory = null"
     >
-      <div class="surface-card w-full max-w-5xl max-h-[68vh] rounded-t-2xl flex flex-col overflow-hidden">
-        <div class="px-5 py-4 border-b border-[var(--border)] bg-[var(--bg-subtle)] flex flex-wrap items-center justify-between gap-3">
+      <div class="surface-card w-full max-w-4xl max-h-[82vh] rounded-2xl flex flex-col overflow-hidden">
+        <div class="shrink-0 px-5 py-4 border-b border-[var(--border)] bg-[var(--bg-subtle)] flex flex-wrap items-center justify-between gap-3">
           <div class="text-sm font-semibold text-[var(--ink)] flex items-center gap-2">
             <span class="w-2 h-2 rounded-full" :style="{ backgroundColor: CATEGORY_DOTS[pickerCategory] }" />
             <span>添加到「{{ CATEGORY_LABELS[pickerCategory] }}」</span>
@@ -1010,7 +1051,8 @@ watch(
           </div>
         </div>
 
-        <div class="flex-1 overflow-y-auto p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 bg-[var(--bg-canvas)]">
+        <div class="flex-1 min-h-0 overflow-y-auto p-4 bg-[var(--bg-canvas)]">
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-start">
           <button
             v-for="u in pickerUnits"
             :key="u.uid"
@@ -1049,6 +1091,7 @@ watch(
             </span>
             <Plus v-else class="w-4 h-4 text-[var(--ink-2)] shrink-0" />
           </button>
+          </div>
         </div>
       </div>
     </div>

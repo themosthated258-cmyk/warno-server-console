@@ -12,6 +12,7 @@ import type {
   PermKey,
   RconHistoryItem,
   RoleKey,
+  RoomRconItem,
   Snapshot,
   TrafficSnapshot,
   UnitBrief,
@@ -259,6 +260,11 @@ export const api = {
     req<{ ok: boolean; command: string; reply: string }>(
       `/api/rooms/${encodeURIComponent(room)}/rcon`,
       { method: "POST", body: JSON.stringify({ command }) }
+    ),
+
+  roomRconHistory: (room: string, limit = 80) =>
+    req<{ ok: boolean; room: string; items: RoomRconItem[] }>(
+      `/api/rooms/${encodeURIComponent(room)}/rcon-history?limit=${encodeURIComponent(String(limit))}`
     ),
 
   // 超级管理员接口

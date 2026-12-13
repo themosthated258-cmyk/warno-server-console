@@ -119,6 +119,22 @@ export interface Ev {
   banned?: GuardUnit[];
   data_version?: string;
   password?: string;
+  username?: string;
+  source?: string;
+  command?: string;
+  reply?: string;
+  ok?: boolean;
+}
+
+export interface RoomRconItem {
+  id?: number;
+  at: number;
+  room: string;
+  username: string;
+  source: string;
+  command: string;
+  reply: string;
+  ok: boolean;
 }
 
 export interface MapItem {

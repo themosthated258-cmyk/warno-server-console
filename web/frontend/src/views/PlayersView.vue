@@ -19,6 +19,7 @@ import { api } from "../api";
 import LobbyControlPanel from "../components/LobbyControlPanel.vue";
 import { useAppState } from "../composables/useAppState";
 import type { Player } from "../types";
+import { formatMapTitle } from "../utils/mapMeta";
 
 const emit = defineEmits<{
   (e: "open-deck", payload: { room: string; player: Player }): void;
@@ -444,7 +445,7 @@ async function copyRoomPassword(pw: string) {
             </button>
           </div>
           <div class="text-xs text-[var(--ink-2)]">
-            当前地图：<span class="font-medium text-[var(--ink)]">{{ maps[currentRoom.map] || currentRoom.map }}</span>
+            当前地图：<span class="font-medium text-[var(--ink)]">{{ formatMapTitle(maps[currentRoom.map] || currentRoom.map, currentRoom.map) }}</span>
             <span class="mx-1.5 text-[var(--ink-3)]">·</span>
             <span>点击任意玩家行进入 WARYES 整页卡组编辑</span>
           </div>

@@ -342,6 +342,71 @@ class TestWebV2EndToEnd(unittest.TestCase):
         self.assertEqual(snap_obj.get("seq"), 2)
         self.assertIn("sites", snap_obj.get("snapshot", {}))
 
+    def test_room_rcon_history_and_live_rcon_log_permission_filter(self):
+        owner = _Client(self.port)
+        owner.req("POST", "/api/auth/login",
+                  {"username": "2779304136", "password": "OwnerSecret#1"})
+
+        # 1. 依次触发 4 个一键操作，原始 RCON 指令必须全量落库
+        st, _, _ = owner.req("POST", "/api/rooms/warno-server1/kick", {"player_id": "1001"})
+        self.assertEqual(st, 200)
+        st, _, _ = owner.req("POST", "/api/rooms/warno-server1/switch-side",
+                             {"player_id": "1001", "alliance": 1})
+        self.assertEqual(st, 200)
+        st, _, _ = owner.req("POST", "/api/rooms/warno-server1/map",
+                             {"map": "_2x2_Hesse_2vs2_CONQ"})
+        self.assertEqual(st, 200)
+        st, _, _ = owner.req("POST", "/api/rooms/warno-server1/setting",
+                             {"key": "WarmupCountdown", "value": 15})
+        self.assertEqual(st, 200)
+
+        # 2. 房间级 RCON 历史接口返回完整原始指令，且来源为 action
+        st, _, hist = owner.req("GET", "/api/rooms/warno-server1/rcon-history?limit=20")
+        self.assertEqual(st, 200)
+        cmds = [it["command"] for it in hist["items"]]
+        self.assertIn("kick 1001", cmds)
+        self.assertIn("setpvar 1001 PlayerAlliance 1", cmds)
+        self.assertIn("setsvar Map _2x2_Hesse_2vs2_CONQ", cmds)
+        self.assertIn("setsvar WarmupCountdown 15", cmds)
+        self.assertTrue(
+            all(it["source"] == "action" for it in hist["items"]),
+            "一键操作来源必须都是 action",
+        )
+
+        # 3. 仅带 view 权限的观察员：历史接口 403，且实时事件里绝不能出现 rcon_log
+        st, _, _ = owner.req("POST", "/api/admin/users", {
+            "username": "viewer_rcon_test",
+            "password": "ViewerRcon#1",
+            "role": "viewer",
+            "permissions": ["view"],
+            "allowed_rooms": ["*"],
+        })
+        self.assertEqual(st, 201)
+        viewer = _Client(self.port)
+        st, _, _ = viewer.req("POST", "/api/auth/login",
+                              {"username": "viewer_rcon_test", "password": "ViewerRcon#1"})
+        self.assertEqual(st, 200)
+
+        st, _, _ = viewer.req("GET", "/api/rooms/warno-server1/rcon-history")
+        self.assertEqual(st, 403)
+
+        st, _, vpoll = viewer.req("GET", "/api/poll?since=0")
+        self.assertEqual(st, 200)
+        self.assertFalse(
+            any(e.get("kind") == "rcon_log" for e in vpoll.get("events") or []),
+            "观察员绝不能收到 rcon_log 实时事件",
+        )
+
+        # 4. 超管轮询必须收到带 command / source / reply 的 rcon_log 事件
+        st, _, opoll = owner.req("GET", "/api/poll?since=0")
+        self.assertEqual(st, 200)
+        rcon_evs = [e for e in (opoll.get("events") or []) if e.get("kind") == "rcon_log"]
+        self.assertTrue(rcon_evs, "超管必须收到 rcon_log 实时事件")
+        for e in rcon_evs:
+            self.assertTrue(e.get("command"))
+            self.assertTrue(e.get("source"))
+            self.assertIn("reply", e)
+
     def test_meta_endpoints_and_atomic_data_sync(self):
         import base64
         import hashlib

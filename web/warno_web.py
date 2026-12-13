@@ -139,6 +139,8 @@ class Store(object):
         self.room_passwords = {}  # 容器名 -> 明文房间密码（仅认证会话可见）
         self.original_names = {}  # pid -> 首次见到的原始昵称
         self.steam_ids = {}       # pid -> Steam64
+        self.rcon_recent = {}     # 房间 -> deque(maxlen=120)，最近原始 RCON 指令
+        self._rcon_seq = 0
         self.cond = threading.Condition()
 
     def set_room_password(self, room, password):
@@ -165,6 +167,50 @@ class Store(object):
             self.events.append(ev)
             self.cond.notify_all()
             return ev
+
+    def record_rcon(self, room, username, source, command, reply="", ok=True):
+        """记录一条原始 RCON 指令到内存环形缓存，并广播 rcon_log 实时事件。"""
+        rm = str(room or "")
+        if not rm:
+            return None
+        with self.cond:
+            self._rcon_seq += 1
+            item = {
+                "id": self._rcon_seq,
+                "at": round(time.time(), 3),
+                "room": rm,
+                "username": str(username or ""),
+                "source": str(source or "action"),
+                "command": str(command or "")[:500],
+                "reply": str(reply or "")[:1000],
+                "ok": bool(ok),
+            }
+            dq = self.rcon_recent.setdefault(rm, deque(maxlen=120))
+            dq.append(item)
+            if self.rich_events:
+                self.seq += 1
+                ev = {
+                    "seq": self.seq,
+                    "kind": "rcon_log",
+                    "at": item["at"],
+                    "room": rm,
+                    "username": item["username"],
+                    "source": item["source"],
+                    "command": item["command"],
+                    "reply": item["reply"],
+                    "ok": item["ok"],
+                }
+                self.events.append(ev)
+                self.cond.notify_all()
+            return item
+
+    def get_recent_rcon(self, room, limit=80):
+        limit = max(1, min(int(limit or 80), 200))
+        with self.cond:
+            dq = self.rcon_recent.get(str(room or ""))
+            if not dq:
+                return []
+            return list(reversed(dq))[:limit]
 
     def apply(self, sites, status=None):
         """用新取到的数据更新，返回这次产生的新事件。
@@ -384,6 +430,17 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return self.auth_db.verify_session(self._cookie_token())
 
+    def _filter_events_for_user(self, events, user):
+        """按用户权限过滤事件：rcon_log 只给对该房间有 rcon 权限的账号。"""
+        out = []
+        for e in (events or []):
+            if e.get("kind") == "rcon_log":
+                if self.auth_db is not None:
+                    if not self.auth_db.can(user, "rcon", room=e.get("room")):
+                        continue
+            out.append(e)
+        return out
+
     def _record_bytes(self, n, category="api", user=None):
         if self.traffic is not None:
             uname = user["username"] if isinstance(user, dict) else "anonymous"
@@ -520,6 +577,7 @@ class Handler(BaseHTTPRequestHandler):
             rooms_scope = user["allowed_rooms"] if user else None
             since = _int((query.get("since") or ["0"])[0])
             events, complete = self.store.events_after(since, allowed_rooms=rooms_scope)
+            events = self._filter_events_for_user(events, user)
             if complete:
                 return self._json({"ok": True, "events": events, "last_seq": self.store.seq}, user=user)
             snap = self.store.snapshot(allowed_rooms=rooms_scope)
@@ -634,6 +692,18 @@ class Handler(BaseHTTPRequestHandler):
         # ---- 房间级读接口 ----
         if path.startswith("/api/rooms/"):
             segs = [unquote(s) for s in path[len("/api/rooms/"):].split("/") if s]
+            if len(segs) == 2 and segs[1] == "rcon-history":
+                room = segs[0]
+                user, err = self._require_auth("rcon", room=room)
+                if err:
+                    return
+                limit = max(1, min(_int((query.get("limit") or ["80"])[0], 80), 200))
+                if self.auth_db is not None:
+                    items = self.auth_db.query_rcon_history(room=room, limit=limit)
+                else:
+                    items = self.store.get_recent_rcon(room, limit=limit)
+                return self._json({"ok": True, "room": room, "items": items}, user=user)
+
             if len(segs) == 2 and segs[1] == "bans":
                 room = segs[0]
                 user, err = self._require_auth("ban", room=room)
@@ -837,6 +907,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.auth_db:
                 self.auth_db.log_rcon(uname, urole, ip, rm, cmd, reply=rep,
                                       source=source, ok=ok)
+            self.store.record_rcon(rm, uname, source, cmd, reply=rep, ok=ok)
 
         try:
             if action == "kick":
@@ -1273,7 +1344,8 @@ class Handler(BaseHTTPRequestHandler):
                 )).encode("utf-8"))
                 cur = snap["seq"]
             else:
-                for e in events:
+                filtered = self._filter_events_for_user(events, user)
+                for e in filtered:
                     _write_sse(("id: %d\nevent: %s\ndata: %s\n\n" % (
                         e["seq"], e["kind"],
                         json.dumps(e, ensure_ascii=False, separators=(",", ":"))

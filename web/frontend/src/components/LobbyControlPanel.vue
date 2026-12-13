@@ -21,17 +21,27 @@ import { api } from "../api";
 import { useAppState, type LobbySideTab } from "../composables/useAppState";
 import { GAME_FIELDS, type GameFieldSpec } from "../gamefields";
 import type { BanDetail, GuardConfig, GuardUnit } from "../types";
+import UnitThumb from "./UnitThumb.vue";
+import { formatMapTitle, parseMapMeta, type MapSizeFilter } from "../utils/mapMeta";
 
-interface RconLine {
-  id: number;
-  at: string;
-  room: string;
-  cmd: string;
-  reply: string;
-  ok: boolean;
-}
-
-const { rooms, currentRoom, lobbySideTab, mapsList, maps, can, toast, allUnits, ensureAllUnits, roomPasswords, setLocalRoomPassword } = useAppState();
+const {
+  rooms,
+  currentRoom,
+  lobbySideTab,
+  mapsList,
+  maps,
+  can,
+  toast,
+  allUnits,
+  ensureAllUnits,
+  roomPasswords,
+  setLocalRoomPassword,
+  textOnly,
+  rconLogsByRoom,
+  loadRoomRconHistory,
+  appendRoomRconLog,
+  connMode,
+} = useAppState();
 
 const tabs = computed<Array<{ key: LobbySideTab; label: string; show: boolean }>>(() => {
   const c = currentRoom.value?.container;
@@ -58,15 +68,33 @@ const activeSubTab = computed<LobbySideTab>({
 // ---- 地图与轮换 ----
 const mapSearch = ref("");
 const modeFilter = ref<"ALL" | "CONQ" | "DEST">("ALL");
+const sizeFilter = ref<MapSizeFilter>("ALL");
 const rotationPool = ref<string[]>([]);
 const mapBusy = ref("");
+
+const SIZE_FILTERS: Array<{ key: MapSizeFilter; label: string }> = [
+  { key: "ALL", label: "全人数" },
+  { key: "1v1", label: "1v1" },
+  { key: "2v2", label: "2v2" },
+  { key: "3v3", label: "3v3" },
+  { key: "4v4", label: "4v4" },
+  { key: "10v10", label: "10v10" },
+];
 
 const filteredMaps = computed(() => {
   const q = mapSearch.value.trim().toLowerCase();
   return mapsList.value.filter((m) => {
+    const meta = parseMapMeta(m.code, m.mode);
     if (modeFilter.value !== "ALL" && m.mode !== modeFilter.value) return false;
+    if (sizeFilter.value !== "ALL" && meta.size !== sizeFilter.value) return false;
     if (!q) return true;
-    return m.zh.toLowerCase().includes(q) || m.name.toLowerCase().includes(q) || m.code.toLowerCase().includes(q);
+    return (
+      m.zh.toLowerCase().includes(q) ||
+      m.name.toLowerCase().includes(q) ||
+      m.code.toLowerCase().includes(q) ||
+      meta.size.toLowerCase().includes(q) ||
+      meta.modeZh.includes(q)
+    );
   });
 });
 
@@ -191,11 +219,28 @@ const unitSearch = ref("");
 const lastRescan = ref<GuardConfig["rescan"] | null>(null);
 
 const bannedIds = computed(() => new Set(guardBanned.value.map((b) => b.id)));
+
+const UNIT_CATS: Array<{ key: string; label: string }> = [
+  { key: "ALL", label: "全部" },
+  { key: "Logistic", label: "后勤" },
+  { key: "Infantry", label: "步兵" },
+  { key: "Art", label: "火炮" },
+  { key: "Tanks", label: "坦克" },
+  { key: "Recons", label: "侦察" },
+  { key: "DCA", label: "防空" },
+  { key: "Helis", label: "直升机" },
+  { key: "Planes", label: "飞机" },
+];
+const unitCatFilter = ref<string>("ALL");
+
 const unitResults = computed(() => {
   const q = unitSearch.value.trim().toLowerCase();
-  if (!q) return allUnits.value.slice(0, 25);
   return allUnits.value
-    .filter((u) => u.name.toLowerCase().includes(q) || String(u.id).includes(q) || u.cat_label.includes(q))
+    .filter((u) => {
+      if (unitCatFilter.value !== "ALL" && u.cat !== unitCatFilter.value) return false;
+      if (!q) return true;
+      return u.name.toLowerCase().includes(q) || String(u.id).includes(q) || u.cat_label.includes(q);
+    })
     .slice(0, 40);
 });
 
@@ -247,9 +292,41 @@ async function saveGuard() {
 // ---- RCON 控制台 ----
 const command = ref("");
 const rconBusy = ref(false);
-const history = ref<RconLine[]>([]);
+const rconLoading = ref(false);
 let lineId = 1;
 const TEMPLATES = ["display_all_clients", "launch_game", "cancel_launch", "setsvar WarmupCountdown 15"];
+
+const currentRconLogs = computed(() => {
+  const c = currentRoom.value?.container;
+  return c ? rconLogsByRoom.value[c] || [] : [];
+});
+
+const SOURCE_LABELS: Record<string, string> = {
+  action: "一键操作",
+  guard: "保安回推",
+  deck_edit: "卡组推送",
+  console: "控制台",
+};
+
+function sourceLabel(src: string) {
+  return SOURCE_LABELS[src] || src || "未知来源";
+}
+
+function formatRconAt(at: number) {
+  if (!at) return "";
+  return new Date(at * 1000).toLocaleTimeString("zh-CN");
+}
+
+async function refreshRconHistory() {
+  const c = currentRoom.value?.container;
+  if (!c) return;
+  rconLoading.value = true;
+  try {
+    await loadRoomRconHistory(c);
+  } finally {
+    rconLoading.value = false;
+  }
+}
 
 async function sendCmd() {
   const r = currentRoom.value;
@@ -265,21 +342,28 @@ async function sendCmd() {
       setLocalRoomPassword(r.container, pw);
       values.Password = pw;
     }
-    history.value.unshift({
-      id: lineId++,
-      at: new Date().toLocaleTimeString("zh-CN"),
-      room: r.container,
-      cmd: res.command || cmd,
-      reply: res.reply || "Ok.",
-      ok: res.ok,
-    });
+    // SSE 正常时服务端会广播 rcon_log，避免重复；仅轮询兜底时本地补一条
+    if (connMode.value !== "sse") {
+      appendRoomRconLog({
+        id: lineId++,
+        at: Date.now() / 1000,
+        room: r.container,
+        username: "",
+        source: "console",
+        command: res.command || cmd,
+        reply: res.reply || "Ok.",
+        ok: res.ok,
+      });
+    }
     command.value = "";
   } catch (e: any) {
-    history.value.unshift({
+    appendRoomRconLog({
       id: lineId++,
-      at: new Date().toLocaleTimeString("zh-CN"),
+      at: Date.now() / 1000,
       room: r.container,
-      cmd,
+      username: "",
+      source: "console",
+      command: cmd,
       reply: e?.message || "执行失败",
       ok: false,
     });
@@ -392,16 +476,19 @@ watch(
     values.Password = c ? roomPasswords.value[c] || "" : "";
     loadGuard();
     if (activeSubTab.value === "bans") loadBans();
+    if (c && activeSubTab.value === "rcon") refreshRconHistory();
   }
 );
 
 watch(activeSubTab, (t) => {
   if (t === "bans") loadBans();
+  if (t === "rcon") refreshRconHistory();
 });
 
 onMounted(async () => {
   ensureAllUnits().catch(() => {});
   loadGuard();
+  if (activeSubTab.value === "rcon") refreshRconHistory();
 });
 </script>
 
@@ -446,9 +533,26 @@ onMounted(async () => {
                 :class="modeFilter === m ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold' : 'text-[var(--ink-2)]'"
                 @click="modeFilter = m"
               >
-                {{ m === "ALL" ? "全" : m }}
+                {{ m === "ALL" ? "全" : m === "CONQ" ? "占领" : "歼灭" }}
               </button>
             </div>
+          </div>
+
+          <div class="flex flex-wrap gap-1">
+            <button
+              v-for="s in SIZE_FILTERS"
+              :key="s.key"
+              type="button"
+              class="rounded-md px-2 py-0.5 text-[11px] cursor-pointer transition"
+              :class="
+                sizeFilter === s.key
+                  ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold shadow-xs'
+                  : 'bg-[var(--bg-subtle)] text-[var(--ink-2)] hover:text-[var(--ink)]'
+              "
+              @click="sizeFilter = s.key"
+            >
+              {{ s.label }}
+            </button>
           </div>
 
           <div class="relative">
@@ -456,7 +560,7 @@ onMounted(async () => {
             <input
               v-model="mapSearch"
               type="text"
-              placeholder="搜地图名 / 代码..."
+              placeholder="搜地图名 / 代码 / 人数..."
               class="surface-control w-full rounded-lg pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
             />
           </div>
@@ -468,7 +572,21 @@ onMounted(async () => {
               class="px-3 py-2 flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] transition"
             >
               <div class="min-w-0">
-                <div class="font-medium text-[var(--ink)] truncate">{{ m.zh }}</div>
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span class="font-medium text-[var(--ink)] truncate">{{ m.zh }}</span>
+                  <span
+                    v-if="parseMapMeta(m.code, m.mode).size"
+                    class="shrink-0 rounded bg-[var(--bg-subtle)] px-1 py-0.5 text-[10px] font-mono text-[var(--ink-2)]"
+                  >
+                    {{ parseMapMeta(m.code, m.mode).size }}
+                  </span>
+                  <span
+                    v-if="parseMapMeta(m.code, m.mode).modeZh"
+                    class="shrink-0 rounded bg-[var(--bg-subtle)] px-1 py-0.5 text-[10px] text-[var(--ink-2)]"
+                  >
+                    {{ parseMapMeta(m.code, m.mode).modeZh }}
+                  </span>
+                </div>
                 <div class="text-[11px] font-mono text-[var(--ink-3)] truncate">{{ m.mode }} · {{ m.code }}</div>
               </div>
               <div v-if="can('room_ops', currentRoom.container)" class="flex items-center gap-1 shrink-0">
@@ -512,7 +630,7 @@ onMounted(async () => {
               :key="code"
               class="flex items-center justify-between rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1.5"
             >
-              <span class="truncate">{{ idx + 1 }}. {{ maps[code] || code }}</span>
+              <span class="truncate">{{ idx + 1 }}. {{ formatMapTitle(maps[code] || code, code) }}</span>
               <button type="button" class="text-[var(--ink-3)] hover:text-[var(--pact)] cursor-pointer" @click="removeFromRotation(code)">
                 <Trash2 class="w-3.5 h-3.5" />
               </button>
@@ -675,6 +793,22 @@ onMounted(async () => {
         </div>
 
         <div class="space-y-2">
+          <div class="flex flex-wrap gap-1">
+            <button
+              v-for="c in UNIT_CATS"
+              :key="c.key"
+              type="button"
+              class="rounded-md px-2 py-0.5 text-[11px] cursor-pointer transition"
+              :class="
+                unitCatFilter === c.key
+                  ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold shadow-xs'
+                  : 'bg-[var(--bg-subtle)] text-[var(--ink-2)] hover:text-[var(--ink)]'
+              "
+              @click="unitCatFilter = c.key"
+            >
+              {{ c.label }}
+            </button>
+          </div>
           <div class="relative">
             <Search class="w-3.5 h-3.5 text-[var(--ink-3)] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
@@ -684,15 +818,19 @@ onMounted(async () => {
               class="surface-control w-full rounded-lg pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
             />
           </div>
+          <div class="text-[11px] text-[var(--ink-3)]">命中 {{ unitResults.length }} 个单位</div>
           <div class="max-h-44 overflow-y-auto divide-y divide-[var(--border)] rounded-xl bg-[var(--bg-subtle)]/40">
             <div
               v-for="u in unitResults"
               :key="u.id"
               class="px-3 py-2 flex items-center justify-between gap-2"
             >
-              <div class="min-w-0">
-                <div class="text-[var(--ink)] font-medium truncate">{{ u.name }}</div>
-                <div class="text-[10px] font-mono text-[var(--ink-3)]">{{ u.cat_label }} · {{ u.price ?? "-" }}分</div>
+              <div class="flex items-center gap-2 min-w-0">
+                <UnitThumb :uid="u.id" :cat="u.cat" :name="u.name" :text-only="textOnly" compact />
+                <div class="min-w-0">
+                  <div class="text-[var(--ink)] font-medium truncate">{{ u.name }}</div>
+                  <div class="text-[10px] font-mono text-[var(--ink-3)]">{{ u.cat_label }} · {{ u.price ?? "-" }}分</div>
+                </div>
               </div>
               <button
                 v-if="can('guard', currentRoom.container)"
@@ -759,14 +897,38 @@ onMounted(async () => {
           </button>
         </div>
 
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-semibold text-[var(--ink)] flex items-center gap-1.5">
+            <Terminal class="w-3.5 h-3.5 text-[var(--ink-2)]" />原始指令流水（{{ currentRconLogs.length }}）
+          </span>
+          <button
+            type="button"
+            :disabled="rconLoading"
+            class="text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+            title="重新读取本房间 RCON 历史"
+            @click="refreshRconHistory"
+          >
+            <RefreshCw class="w-3.5 h-3.5" :class="rconLoading ? 'animate-spin' : ''" />
+          </button>
+        </div>
+
         <div class="rounded-xl bg-[var(--bg-subtle)] p-3 font-mono text-[11px] min-h-[220px] max-h-[340px] overflow-y-auto space-y-2">
-          <div v-for="item in history" :key="item.id" class="border-b border-[var(--border)] pb-2 last:border-0">
-            <div class="text-[var(--ink-2)]">$ {{ item.cmd }}</div>
-            <pre class="mt-1 whitespace-pre-wrap break-words" :class="item.ok ? 'text-[var(--ok)]' : 'text-[var(--pact)]'">{{ item.reply }}</pre>
+          <div v-for="(item, idx) in currentRconLogs" :key="item.id ?? idx" class="border-b border-[var(--border)] pb-2 last:border-0">
+            <div class="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--ink-3)]">
+              <span>{{ formatRconAt(item.at) }}</span>
+              <span class="rounded bg-[var(--bg-surface)] px-1 py-0.5 text-[var(--ink-2)]">{{ sourceLabel(item.source) }}</span>
+              <span v-if="item.username">· {{ item.username }}</span>
+            </div>
+            <div class="text-[var(--ink-2)] break-all mt-0.5">$ {{ item.command }}</div>
+            <pre
+              v-if="item.reply"
+              class="mt-1 whitespace-pre-wrap break-words"
+              :class="item.ok ? 'text-[var(--ok)]' : 'text-[var(--pact)]'"
+            >{{ item.reply }}</pre>
           </div>
-          <div v-if="!history.length" class="py-12 text-center text-[var(--ink-3)] flex flex-col items-center gap-1.5">
+          <div v-if="!currentRconLogs.length" class="py-12 text-center text-[var(--ink-3)] flex flex-col items-center gap-1.5">
             <Terminal class="w-4 h-4" />
-            <span>等待输入 RCON 指令...</span>
+            <span>暂无 RCON 指令记录</span>
           </div>
         </div>
       </template>
