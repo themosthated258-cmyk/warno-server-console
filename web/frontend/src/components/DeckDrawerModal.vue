@@ -310,7 +310,7 @@ function openSlotPicker(cat: string, cost: number) {
 }
 
 function closeSlotPicker() {
-  closeSlotPicker();
+  pickerCategory.value = null;
   pickerPendingUnit.value = null;
 }
 
@@ -406,7 +406,6 @@ function commitAddUnit(u: DivisionUnit, tid: number, xp: 0 | 1 | 2 | 3) {
   dirty.value = true;
   previewCode.value = "";
   editErrors.value = [];
-  pickerPendingUnit.value = null;
   closeSlotPicker();
 }
 
