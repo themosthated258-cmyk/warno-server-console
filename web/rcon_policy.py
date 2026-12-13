@@ -14,6 +14,7 @@ import guardcore
 MAX_BAN_TS = 2147483647  # BUG-015：WARNO 到期时间戳为 int32 上限
 
 # 允许通过网页端 / RCON 控制台发出的指令头白名单（小写）
+# 严格对齐 WARNO 专用服实测真实支持的 6 条核心 RCON 命令头（游戏不认 launch_game/chat 等伪命令）
 ALLOWED_RCON_HEADS = frozenset({
     "display_all_clients",
     "kick",
@@ -21,10 +22,6 @@ ALLOWED_RCON_HEADS = frozenset({
     "unban",
     "setsvar",
     "setpvar",
-    "launch_game",
-    "cancel_launch",
-    "force_map",
-    "chat",
 })
 
 # 只读指令（只需 view 权限即可执行，不修改房间状态）

@@ -1,27 +1,115 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import {
   Activity,
+  ChevronRight,
   Map as MapIcon,
   Radio,
+  Search,
   Server,
   ShieldCheck,
   Sliders,
+  UserSearch,
   Users,
   Wifi,
   WifiOff,
+  X,
 } from "lucide-vue-next";
 import { useAppState } from "../composables/useAppState";
 import { clock, describe } from "../model";
+import type { Player, Room } from "../types";
+import { formatMapTitle } from "../utils/mapMeta";
+import { matchesFuzzyQuery } from "../utils/playerSearch";
 
-const { state, rooms, totalOnline, maps, can, selectRoom } = useAppState();
+const { state, rooms, totalOnline, maps, divisions, roomDisplayName, can, selectRoom } = useAppState();
+
+type StatusFilter = "all" | "active" | "running" | "offline";
+
+const statusFilter = ref<StatusFilter>("all");
+const roomSearch = ref("");
+const globalPlayerSearch = ref("");
+
+const divNameMap = computed(() => {
+  const m: Record<number, string> = {};
+  for (const d of divisions.value) m[d.id] = d.zh || d.name;
+  return m;
+});
 
 const runningCount = computed(() => rooms.value.filter((r) => r.running).length);
+const activeCount = computed(() => rooms.value.filter((r) => r.running && r.players_online > 0).length);
+const offlineCount = computed(() => rooms.value.filter((r) => !r.running).length);
 const siteEntries = computed(() => Object.entries(state.value.status || {}));
 const recentLogs = computed(() => [...state.value.log].reverse().slice(0, 40));
 
+const STATUS_TABS = computed<Array<{ key: StatusFilter; label: string; count: number }>>(() => [
+  { key: "all", label: "全部", count: rooms.value.length },
+  { key: "active", label: "有人", count: activeCount.value },
+  { key: "running", label: "运行", count: runningCount.value },
+  { key: "offline", label: "离线", count: offlineCount.value },
+]);
+
 function mapLabel(code: string) {
-  return maps.value[code] || code || "未知地图";
+  if (!code) return "未知地图";
+  return formatMapTitle(maps.value[code] || code, code);
+}
+
+const filteredRooms = computed(() => {
+  const q = roomSearch.value.trim();
+  const list = rooms.value.filter((r) => {
+    if (statusFilter.value === "active" && !(r.running && r.players_online > 0)) return false;
+    if (statusFilter.value === "running" && !r.running) return false;
+    if (statusFilter.value === "offline" && r.running) return false;
+    if (!q) return true;
+    return matchesFuzzyQuery(q, [
+      r.name,
+      r.container,
+      r.site,
+      maps.value[r.map],
+      mapLabel(r.map),
+      r.map,
+      r.phase,
+    ]);
+  });
+  return [...list].sort((a, b) => {
+    if (a.running !== b.running) return a.running ? -1 : 1;
+    if (b.players_online !== a.players_online) return b.players_online - a.players_online;
+    return roomDisplayName(a.container).localeCompare(roomDisplayName(b.container), "zh-CN");
+  });
+});
+
+interface GlobalPlayerHit {
+  room: Room;
+  player: Player;
+  divLabel: string;
+}
+
+const globalPlayerHits = computed<GlobalPlayerHit[]>(() => {
+  const q = globalPlayerSearch.value.trim();
+  if (!q) return [];
+  const hits: GlobalPlayerHit[] = [];
+  for (const r of rooms.value) {
+    for (const p of r.players || []) {
+      const divLabel = p.division ? divNameMap.value[p.division] || `师 #${p.division}` : "";
+      if (
+        matchesFuzzyQuery(q, [
+          p.name,
+          p.original_name,
+          p.id,
+          p.steam_id,
+          p.division,
+          divLabel,
+        ])
+      ) {
+        hits.push({ room: r, player: p, divLabel: divLabel || "未选师" });
+      }
+    }
+  }
+  return hits;
+});
+
+function jumpToPlayer(container: string, p: Player) {
+  const focus = p.name || p.id;
+  selectRoom(container, "players", focus);
 }
 </script>
 
@@ -88,26 +176,155 @@ function mapLabel(code: string) {
       </div>
     </div>
 
+    <!-- 全服跨房找人框 -->
+    <div class="surface-card rounded-2xl p-4 space-y-3">
+      <div class="flex flex-wrap items-center gap-3">
+        <div class="flex items-center gap-2 text-xs font-semibold text-[var(--ink)] shrink-0">
+          <UserSearch class="w-4 h-4 text-[var(--accent)]" />
+          <span>全服跨房找人</span>
+        </div>
+        <div class="relative flex-1 min-w-[220px]">
+          <Search class="w-3.5 h-3.5 text-[var(--ink-3)] absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            v-model="globalPlayerSearch"
+            type="text"
+            placeholder="跨所有房间秒找玩家：支持昵称 / 原名 / 欧根 ID / SteamID / 师名（如 DDR / wei）..."
+            class="surface-control w-full rounded-xl pl-9 pr-8 py-2 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+          />
+          <button
+            v-if="globalPlayerSearch"
+            type="button"
+            aria-label="清空找人输入"
+            class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer"
+            @click="globalPlayerSearch = ''"
+          >
+            <X class="w-3.5 h-3.5" />
+          </button>
+        </div>
+        <span
+          v-if="globalPlayerSearch.trim()"
+          class="text-xs font-mono text-[var(--ink-2)] tabular-nums shrink-0"
+        >
+          命中 {{ globalPlayerHits.length }} 人
+        </span>
+      </div>
+
+      <div v-if="globalPlayerSearch.trim()" class="pt-1">
+        <div
+          v-if="!globalPlayerHits.length"
+          class="rounded-xl bg-[var(--bg-subtle)]/60 py-5 text-center text-xs text-[var(--ink-3)]"
+        >
+          全服在线玩家中未找到「{{ globalPlayerSearch.trim() }}」
+        </div>
+        <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2 max-h-60 overflow-y-auto">
+          <button
+            v-for="hit in globalPlayerHits"
+            :key="`${hit.room.container}-${hit.player.id || hit.player.name}`"
+            type="button"
+            class="btn-tactile rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-3 py-2.5 text-left flex items-center justify-between gap-2.5 cursor-pointer"
+            @click="jumpToPlayer(hit.room.container, hit.player)"
+          >
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span
+                  class="w-2 h-2 rounded-full shrink-0"
+                  :class="
+                    hit.player.coalition === 0
+                      ? 'bg-[var(--nato)]'
+                      : hit.player.coalition === 1
+                      ? 'bg-[var(--pact)]'
+                      : 'bg-[var(--ink-3)]'
+                  "
+                />
+                <span class="text-xs font-semibold text-[var(--ink)] truncate">{{ hit.player.name }}</span>
+                <span
+                  class="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                  :class="
+                    hit.player.coalition === 0
+                      ? 'bg-[var(--nato-soft)] text-[var(--nato)]'
+                      : hit.player.coalition === 1
+                      ? 'bg-[var(--pact-soft)] text-[var(--pact)]'
+                      : 'bg-[var(--bg-surface)] text-[var(--ink-2)]'
+                  "
+                >
+                  {{ hit.player.coalition === 0 ? "北约" : hit.player.coalition === 1 ? "华约" : "未分边" }}
+                </span>
+              </div>
+              <div class="flex items-center gap-1.5 text-[11px] text-[var(--ink-2)] truncate">
+                <span class="truncate">{{ hit.divLabel }}</span>
+                <span class="text-[var(--ink-3)]">·</span>
+                <span class="truncate text-[var(--accent-text)] font-medium" :title="hit.room.container">
+                  {{ roomDisplayName(hit.room.container) }}
+                </span>
+              </div>
+            </div>
+            <ChevronRight class="w-4 h-4 text-[var(--ink-3)] shrink-0" />
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- 主体：左房间卡片网格 + 右实时动态 -->
     <div class="grid grid-cols-1 xl:grid-cols-3 gap-6">
-      <div class="xl:col-span-2 space-y-3">
-        <div class="flex items-center justify-between">
-          <h2 class="text-sm font-semibold text-[var(--ink)]">房间实时态势</h2>
-          <span class="text-xs text-[var(--ink-3)]">点击房间进入阵营双列审核</span>
+      <div class="xl:col-span-2 space-y-3.5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex flex-wrap items-center gap-3">
+            <h2 class="text-sm font-semibold text-[var(--ink)]">房间实时态势</h2>
+            <div class="segmented-track inline-flex items-center gap-0.5 text-xs">
+              <button
+                v-for="tab in STATUS_TABS"
+                :key="tab.key"
+                type="button"
+                class="segmented-item inline-flex items-center gap-1 px-2.5 py-1 text-xs cursor-pointer"
+                :class="statusFilter === tab.key ? 'segmented-item-active' : ''"
+                @click="statusFilter = tab.key"
+              >
+                <span>{{ tab.label }}</span>
+                <span class="font-mono text-[11px] opacity-70 tabular-nums">{{ tab.count }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="relative w-full sm:w-56">
+            <Search class="w-3.5 h-3.5 text-[var(--ink-3)] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              v-model="roomSearch"
+              type="text"
+              placeholder="搜房名 / 地图..."
+              class="surface-control w-full rounded-lg pl-9 pr-8 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+            />
+            <button
+              v-if="roomSearch"
+              type="button"
+              aria-label="清空房间搜索"
+              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer"
+              @click="roomSearch = ''"
+            >
+              <X class="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
 
         <div
           v-if="!rooms.length"
-          class="rounded-xl border border-dashed border-[var(--border)] bg-[var(--bg-surface)] p-12 text-center text-xs text-[var(--ink-3)]"
+          class="rounded-2xl border border-dashed border-[var(--border)] bg-[var(--bg-surface)] p-12 text-center text-xs text-[var(--ink-3)]"
         >
           暂无可访问房间，请联系超级管理员分配权限。
         </div>
 
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div
+          v-else-if="!filteredRooms.length"
+          class="surface-card rounded-2xl p-10 text-center text-xs text-[var(--ink-3)]"
+        >
+          当前筛选条件下没有匹配的房间
+        </div>
+
+        <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div
-            v-for="r in rooms"
+            v-for="r in filteredRooms"
             :key="r.id"
-            class="surface-card rounded-2xl transition p-5 flex flex-col justify-between gap-4"
+            class="surface-card rounded-2xl transition hover:bg-[var(--bg-hover)]/35 p-5 flex flex-col justify-between gap-4 cursor-pointer group"
+            @click="selectRoom(r.container, 'players')"
           >
             <div class="space-y-3">
               <div class="flex items-start justify-between gap-2">
@@ -117,25 +334,26 @@ function mapLabel(code: string) {
                       class="w-2 h-2 rounded-full shrink-0"
                       :class="r.running ? 'bg-[var(--ok)]' : 'bg-[var(--pact)]'"
                     />
-                    <h3 class="font-semibold text-sm text-[var(--ink)] truncate">
-                      {{ r.name || r.container }}
+                    <h3
+                      class="font-semibold text-sm text-[var(--ink)] truncate group-hover:text-[var(--accent-text)] transition-colors"
+                      :title="`${roomDisplayName(r.container)} (${r.container})`"
+                    >
+                      {{ roomDisplayName(r.container) }}
                     </h3>
                   </div>
-                  <div class="mt-1 flex items-center gap-2 text-xs text-[var(--ink-3)] font-mono">
-                    <span>{{ r.container }}</span>
-                    <span>·</span>
-                    <span>{{ r.site }}</span>
-                    <span v-if="r.source" class="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-2)]">
+                  <div class="mt-1 flex items-center gap-2 text-[11px] text-[var(--ink-3)]">
+                    <span class="font-mono">{{ r.site }}</span>
+                    <span v-if="r.source" class="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-2)] font-mono">
                       {{ r.source }}
                     </span>
                   </div>
                 </div>
                 <span
-                  class="shrink-0 rounded-md px-2 py-0.5 text-xs font-medium border"
+                  class="shrink-0 rounded-md px-2 py-0.5 text-xs font-medium"
                   :class="
                     r.phase_key === 'playing'
-                      ? 'bg-[var(--warn-soft)] border-[var(--border)] text-[var(--warn)]'
-                      : 'bg-[var(--bg-subtle)] border-[var(--border)] text-[var(--ink-2)]'
+                      ? 'bg-[var(--warn-soft)] text-[var(--warn)]'
+                      : 'bg-[var(--bg-subtle)] text-[var(--ink-2)]'
                   "
                 >
                   {{ r.phase || "未知" }}
@@ -171,17 +389,20 @@ function mapLabel(code: string) {
 
               <!-- 玩家胶囊 -->
               <div class="flex flex-wrap gap-1.5 min-h-[24px]">
-                <span
+                <button
                   v-for="p in r.players.slice(0, 6)"
                   :key="p.id || p.name"
-                  class="inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs bg-[var(--bg-subtle)] text-[var(--ink)] border border-[var(--border)]"
+                  type="button"
+                  class="inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--ink)] cursor-pointer transition"
+                  title="点击直达并定位该玩家"
+                  @click.stop="jumpToPlayer(r.container, p)"
                 >
                   <span
                     class="w-1.5 h-1.5 rounded-full"
                     :class="p.coalition === 0 ? 'bg-[var(--nato)]' : p.coalition === 1 ? 'bg-[var(--pact)]' : 'bg-[var(--ink-3)]'"
                   />
                   {{ p.name }}
-                </span>
+                </button>
                 <span v-if="r.players.length > 6" class="text-xs text-[var(--ink-3)] px-1 py-0.5 font-mono">
                   +{{ r.players.length - 6 }}
                 </span>
@@ -189,39 +410,42 @@ function mapLabel(code: string) {
               </div>
             </div>
 
-            <div class="flex flex-wrap items-center gap-2 pt-3 border-t border-[var(--border)]">
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[var(--border)]">
               <button
                 type="button"
-                class="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-fg)] px-3 py-2 text-xs font-semibold transition cursor-pointer"
-                @click="selectRoom(r.container, 'players')"
+                class="btn-tactile inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent)] text-[var(--accent-text)] hover:text-white px-3 py-1.5 text-xs font-semibold cursor-pointer"
+                @click.stop="selectRoom(r.container, 'players')"
               >
                 <Users class="w-3.5 h-3.5" />
-                阵营审核 / 卡组
+                进入大厅
+                <ChevronRight class="w-3.5 h-3.5" />
               </button>
-              <button
-                v-if="can('room_ops', r.container)"
-                type="button"
-                class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2.5 py-2 text-xs cursor-pointer transition"
-                @click="selectRoom(r.container, 'maps')"
-              >
-                <MapIcon class="w-3.5 h-3.5" />换图
-              </button>
-              <button
-                v-if="can('guard', r.container) || can('view', r.container)"
-                type="button"
-                class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2.5 py-2 text-xs cursor-pointer transition"
-                @click="selectRoom(r.container, 'guard')"
-              >
-                <ShieldCheck class="w-3.5 h-3.5" />保安
-              </button>
-              <button
-                v-if="can('room_ops', r.container)"
-                type="button"
-                class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2.5 py-2 text-xs cursor-pointer transition"
-                @click="selectRoom(r.container, 'settings')"
-              >
-                <Sliders class="w-3.5 h-3.5" />设置
-              </button>
+              <div class="flex items-center gap-1">
+                <button
+                  v-if="can('room_ops', r.container)"
+                  type="button"
+                  class="btn-tactile inline-flex items-center gap-1 rounded-lg hover:bg-[var(--bg-subtle)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2 py-1.5 text-xs cursor-pointer"
+                  @click.stop="selectRoom(r.container, 'maps')"
+                >
+                  <MapIcon class="w-3.5 h-3.5" />换图
+                </button>
+                <button
+                  v-if="can('guard', r.container) || can('view', r.container)"
+                  type="button"
+                  class="btn-tactile inline-flex items-center gap-1 rounded-lg hover:bg-[var(--bg-subtle)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2 py-1.5 text-xs cursor-pointer"
+                  @click.stop="selectRoom(r.container, 'guard')"
+                >
+                  <ShieldCheck class="w-3.5 h-3.5" />保安
+                </button>
+                <button
+                  v-if="can('room_ops', r.container)"
+                  type="button"
+                  class="btn-tactile inline-flex items-center gap-1 rounded-lg hover:bg-[var(--bg-subtle)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2 py-1.5 text-xs cursor-pointer"
+                  @click.stop="selectRoom(r.container, 'settings')"
+                >
+                  <Sliders class="w-3.5 h-3.5" />设置
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -248,9 +472,10 @@ function mapLabel(code: string) {
             <div class="min-w-0 flex-1">
               <span
                 v-if="ev.room"
-                class="inline-block mr-1.5 px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] border border-[var(--border)] text-[11px] font-mono text-[var(--ink-2)]"
+                class="inline-block mr-1.5 px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[11px] text-[var(--ink-2)] max-w-[180px] truncate align-bottom"
+                :title="ev.room"
               >
-                {{ ev.room }}
+                {{ roomDisplayName(ev.room) }}
               </span>
               <span class="text-[var(--ink)] break-words">{{ describe(ev, maps) }}</span>
             </div>

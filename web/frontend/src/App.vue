@@ -1,20 +1,25 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import {
+  Check,
+  ChevronDown,
   LayoutGrid,
   Loader2,
   LogOut,
   Moon,
   RefreshCw,
+  Search,
   Shield,
   Sun,
   Type,
+  X,
 } from "lucide-vue-next";
 import DeckDrawerModal from "./components/DeckDrawerModal.vue";
 import LoginView from "./components/LoginView.vue";
 import ToastStack from "./components/ToastStack.vue";
 import { useAppState } from "./composables/useAppState";
 import type { Player } from "./types";
+import { matchesFuzzyQuery } from "./utils/playerSearch";
 import AdminView from "./views/AdminView.vue";
 import PlayersView from "./views/PlayersView.vue";
 import RoomsDashboard from "./views/RoomsDashboard.vue";
@@ -29,6 +34,8 @@ const {
   activeTab,
   rooms,
   currentRoom,
+  roomDisplayName,
+  maps,
   totalOnline,
   textOnly,
   connMode,
@@ -43,18 +50,68 @@ const {
 
 const deckModal = ref<{ room: string; player: Player } | null>(null);
 const refreshing = ref(false);
+const roomMenuOpen = ref(false);
+const roomFilter = ref("");
+const roomMenuRef = ref<HTMLElement | null>(null);
+const roomSearchInputRef = ref<HTMLInputElement | null>(null);
 
 const isLobbyView = computed(
   () => ["players", "maps", "guard", "settings", "rcon"].includes(activeTab.value) && !deckModal.value
 );
 
+const showRoomSwitcher = computed(
+  () => Boolean(currentRoom.value) && (isLobbyView.value || Boolean(deckModal.value))
+);
+
+const sortedRooms = computed(() =>
+  [...rooms.value].sort((a, b) => {
+    if (a.running !== b.running) return a.running ? -1 : 1;
+    if (b.players_online !== a.players_online) return b.players_online - a.players_online;
+    return roomDisplayName(a.container).localeCompare(roomDisplayName(b.container), "zh-CN");
+  })
+);
+
+const filteredSwitcherRooms = computed(() => {
+  const q = roomFilter.value.trim();
+  if (!q) return sortedRooms.value;
+  return sortedRooms.value.filter((r) =>
+    matchesFuzzyQuery(q, [r.name, r.container, maps.value[r.map], r.map, r.site])
+  );
+});
+
+function toggleRoomMenu() {
+  roomMenuOpen.value = !roomMenuOpen.value;
+  if (roomMenuOpen.value) {
+    roomFilter.value = "";
+    if (rooms.value.length > 5) {
+      nextTick(() => roomSearchInputRef.value?.focus());
+    }
+  }
+}
+
+function onDocClick(e: MouseEvent) {
+  if (!roomMenuOpen.value) return;
+  const el = roomMenuRef.value;
+  if (el && !el.contains(e.target as Node)) {
+    roomMenuOpen.value = false;
+  }
+}
+
+function onDocKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape" && roomMenuOpen.value) {
+    roomMenuOpen.value = false;
+  }
+}
+
 function pickRoom(container: string) {
   deckModal.value = null;
+  roomMenuOpen.value = false;
   selectRoom(container, "players");
 }
 
 function goGlobal(tab: "rooms" | "admin") {
   deckModal.value = null;
+  roomMenuOpen.value = false;
   activeTab.value = tab;
 }
 
@@ -72,6 +129,13 @@ async function manualRefresh() {
 
 onMounted(() => {
   bootstrap();
+  document.addEventListener("click", onDocClick);
+  document.addEventListener("keydown", onDocKeydown);
+});
+
+onUnmounted(() => {
+  document.removeEventListener("click", onDocClick);
+  document.removeEventListener("keydown", onDocKeydown);
 });
 </script>
 
@@ -86,69 +150,143 @@ onMounted(() => {
     <!-- 登录页 -->
     <LoginView v-else-if="authEnabled && !user" />
 
-    <!-- WARNO 游戏大厅主框架（无左侧栏，顶部房间直切 + 全宽舞台） -->
+    <!-- WARNO 游戏大厅主框架（顶部毛玻璃导航 + 紧凑房间下拉切换器 + 全宽舞台） -->
     <div v-else class="min-h-screen flex flex-col">
-      <header class="sticky top-0 z-30 h-14 px-4 sm:px-6 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center justify-between gap-3">
-        <!-- 左侧：品牌 + 房间直切胶囊 + 总览/权限 -->
-        <div class="flex items-center gap-3 min-w-0 overflow-x-auto">
-          <div class="flex items-center gap-2 shrink-0 pr-3 border-r border-[var(--border)]">
+      <header class="sticky top-0 z-30 h-14 px-4 sm:px-6 border-b border-[var(--border)] frosted-bar flex items-center justify-between gap-3">
+        <!-- 左侧：品牌 + 固定两项全局导航 + 进入房间后的紧凑下拉切换器 -->
+        <div class="flex items-center gap-2.5 sm:gap-3 min-w-0">
+          <button
+            type="button"
+            class="flex items-center gap-2 shrink-0 pr-3 border-r border-[var(--border)] cursor-pointer"
+            @click="goGlobal('rooms')"
+          >
             <div class="w-7 h-7 rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)] flex items-center justify-center">
               <Shield class="w-4 h-4" />
             </div>
             <span class="text-sm font-semibold tracking-tight hidden sm:inline">WARNO 大厅</span>
-          </div>
+          </button>
 
-          <nav class="flex items-center gap-1.5 shrink-0">
-            <button
-              v-for="r in rooms"
-              :key="r.container"
-              type="button"
-              class="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition whitespace-nowrap"
-              :class="
-                isLobbyView && currentRoom?.container === r.container
-                  ? 'bg-[var(--cta-bg)] text-[var(--cta-fg)] font-semibold'
-                  : 'text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--bg-subtle)]'
-              "
-              @click="pickRoom(r.container)"
-            >
-              <span
-                class="w-1.5 h-1.5 rounded-full shrink-0"
-                :class="r.running ? 'bg-[var(--ok)]' : 'bg-[var(--pact)]'"
-              />
-              <span>{{ r.name || r.container }}</span>
-              <span class="font-mono text-xs opacity-75 tabular-nums">{{ r.players_online }}/{{ r.players_max || 20 }}</span>
-            </button>
-
+          <nav class="segmented-track inline-flex items-center gap-0.5 shrink-0" aria-label="主导航">
             <button
               type="button"
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition whitespace-nowrap"
-              :class="
-                !deckModal && activeTab === 'rooms'
-                  ? 'bg-[var(--cta-bg)] text-[var(--cta-fg)] font-semibold'
-                  : 'text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--bg-subtle)]'
-              "
+              class="segmented-item inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap"
+              :class="!deckModal && activeTab === 'rooms' ? 'segmented-item-active' : ''"
               @click="goGlobal('rooms')"
             >
               <LayoutGrid class="w-3.5 h-3.5" />
               <span>全服总览</span>
-              <span class="font-mono text-xs opacity-75 tabular-nums">{{ totalOnline }}</span>
+              <span class="font-mono text-[11px] opacity-75 tabular-nums">{{ totalOnline }}</span>
             </button>
 
             <button
               v-if="isSuperAdmin"
               type="button"
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition whitespace-nowrap"
-              :class="
-                !deckModal && activeTab === 'admin'
-                  ? 'bg-[var(--cta-bg)] text-[var(--cta-fg)] font-semibold'
-                  : 'text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--bg-subtle)]'
-              "
+              class="segmented-item inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap"
+              :class="!deckModal && activeTab === 'admin' ? 'segmented-item-active' : ''"
               @click="goGlobal('admin')"
             >
               <Shield class="w-3.5 h-3.5" />
               <span>系统权限</span>
             </button>
           </nav>
+
+          <!-- 进入某房间后：导航右侧 1 枚紧凑当前房间下拉切换器 -->
+          <div v-if="showRoomSwitcher && currentRoom" ref="roomMenuRef" class="relative min-w-0">
+            <button
+              type="button"
+              class="btn-tactile surface-control inline-flex items-center gap-2 rounded-lg hover:bg-[var(--bg-hover)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] cursor-pointer max-w-[200px] sm:max-w-[280px]"
+              :title="`${roomDisplayName(currentRoom.container)} (${currentRoom.container})`"
+              aria-haspopup="listbox"
+              :aria-expanded="roomMenuOpen"
+              @click="toggleRoomMenu"
+            >
+              <span
+                class="w-2 h-2 rounded-full shrink-0"
+                :class="currentRoom.running ? 'bg-[var(--ok)]' : 'bg-[var(--pact)]'"
+              />
+              <span class="truncate font-semibold">{{ roomDisplayName(currentRoom.container) }}</span>
+              <span class="font-mono text-[11px] text-[var(--ink-2)] tabular-nums shrink-0">
+                {{ currentRoom.players_online }}/{{ currentRoom.players_max || 20 }}
+              </span>
+              <ChevronDown
+                class="w-3.5 h-3.5 text-[var(--ink-3)] shrink-0 transition-transform duration-150"
+                :class="roomMenuOpen ? 'rotate-180' : ''"
+              />
+            </button>
+
+            <div
+              v-if="roomMenuOpen"
+              class="modal-panel surface-card absolute left-0 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-[var(--border-strong)] shadow-xl overflow-hidden z-50"
+            >
+              <div class="px-3 py-2.5 border-b border-[var(--border)] flex items-center justify-between text-[11px] text-[var(--ink-2)]">
+                <span>切换房间（共 {{ rooms.length }} 房）</span>
+                <span class="font-mono tabular-nums">在线 {{ totalOnline }}</span>
+              </div>
+
+              <div v-if="rooms.length > 5" class="p-2 border-b border-[var(--border)]">
+                <div class="relative">
+                  <Search class="w-3.5 h-3.5 text-[var(--ink-3)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    ref="roomSearchInputRef"
+                    v-model="roomFilter"
+                    type="text"
+                    placeholder="过滤房间名 / 地图..."
+                    class="surface-control w-full rounded-lg pl-8 pr-7 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+                  />
+                  <button
+                    v-if="roomFilter"
+                    type="button"
+                    aria-label="清空过滤"
+                    class="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer"
+                    @click="roomFilter = ''"
+                  >
+                    <X class="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div class="max-h-72 overflow-y-auto p-1.5 space-y-0.5" role="listbox">
+                <button
+                  v-for="r in filteredSwitcherRooms"
+                  :key="r.container"
+                  type="button"
+                  role="option"
+                  :aria-selected="currentRoom.container === r.container"
+                  class="w-full flex items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs cursor-pointer transition"
+                  :class="
+                    currentRoom.container === r.container
+                      ? 'bg-[var(--accent-soft)] text-[var(--ink)] font-semibold'
+                      : 'text-[var(--ink-2)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink)]'
+                  "
+                  :title="`${roomDisplayName(r.container)} (${r.container})`"
+                  @click="pickRoom(r.container)"
+                >
+                  <div class="flex items-center gap-2 min-w-0 flex-1">
+                    <span
+                      class="w-2 h-2 rounded-full shrink-0"
+                      :class="r.running ? 'bg-[var(--ok)]' : 'bg-[var(--pact)]'"
+                    />
+                    <span class="truncate text-[var(--ink)]">{{ roomDisplayName(r.container) }}</span>
+                  </div>
+                  <div class="flex items-center gap-2 shrink-0">
+                    <span class="font-mono text-[11px] text-[var(--ink-2)] tabular-nums">
+                      {{ r.players_online }}/{{ r.players_max || 20 }}
+                    </span>
+                    <Check
+                      v-if="currentRoom.container === r.container"
+                      class="w-3.5 h-3.5 text-[var(--accent)]"
+                    />
+                  </div>
+                </button>
+                <div
+                  v-if="!filteredSwitcherRooms.length"
+                  class="py-6 text-center text-xs text-[var(--ink-3)]"
+                >
+                  无匹配房间
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <!-- 右侧：实时状态 + 主题/纯文字/刷新 + 用户退出 -->
@@ -185,10 +323,10 @@ onMounted(() => {
 
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs transition cursor-pointer"
+            class="btn-tactile inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs cursor-pointer"
             :class="
               textOnly
-                ? 'bg-[var(--cta-bg)] text-[var(--cta-fg)] font-semibold'
+                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
                 : 'surface-control hover:bg-[var(--bg-hover)] text-[var(--ink-2)] hover:text-[var(--ink)]'
             "
             title="开启后跳过单位卡片和师徽图片加载"

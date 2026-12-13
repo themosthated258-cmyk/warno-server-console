@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   Map as MapIcon,
-  Plus,
   RefreshCw,
   RotateCcw,
   Save,
@@ -15,6 +14,7 @@ import {
   Sliders,
   Terminal,
   Trash2,
+  X,
   Zap,
 } from "lucide-vue-next";
 import { api } from "../api";
@@ -23,10 +23,13 @@ import { GAME_FIELDS, type GameFieldSpec } from "../gamefields";
 import type { BanDetail, GuardConfig, GuardUnit } from "../types";
 import UnitThumb from "./UnitThumb.vue";
 import { formatMapTitle, parseMapMeta, type MapSizeFilter } from "../utils/mapMeta";
+import { matchesFuzzyQuery } from "../utils/playerSearch";
 
 const {
+  state,
   rooms,
   currentRoom,
+  roomDisplayName,
   lobbySideTab,
   mapsList,
   maps,
@@ -73,7 +76,7 @@ const rotationPool = ref<string[]>([]);
 const mapBusy = ref("");
 
 const SIZE_FILTERS: Array<{ key: MapSizeFilter; label: string }> = [
-  { key: "ALL", label: "全人数" },
+  { key: "ALL", label: "全部" },
   { key: "1v1", label: "1v1" },
   { key: "2v2", label: "2v2" },
   { key: "3v3", label: "3v3" },
@@ -82,19 +85,13 @@ const SIZE_FILTERS: Array<{ key: MapSizeFilter; label: string }> = [
 ];
 
 const filteredMaps = computed(() => {
-  const q = mapSearch.value.trim().toLowerCase();
+  const q = mapSearch.value.trim();
   return mapsList.value.filter((m) => {
     const meta = parseMapMeta(m.code, m.mode);
     if (modeFilter.value !== "ALL" && m.mode !== modeFilter.value) return false;
     if (sizeFilter.value !== "ALL" && meta.size !== sizeFilter.value) return false;
     if (!q) return true;
-    return (
-      m.zh.toLowerCase().includes(q) ||
-      m.name.toLowerCase().includes(q) ||
-      m.code.toLowerCase().includes(q) ||
-      meta.size.toLowerCase().includes(q) ||
-      meta.modeZh.includes(q)
-    );
+    return matchesFuzzyQuery(q, [m.zh, m.name, m.code, meta.size, meta.modeZh, meta.badgeText]);
   });
 });
 
@@ -104,7 +101,10 @@ async function switchNow(code: string) {
   mapBusy.value = code;
   try {
     await api.changeMap(r.container, code);
-    toast(`已向 ${r.container} 下发换图：${maps.value[code] || code}`, "success");
+    toast(
+      `已向 ${roomDisplayName(r.container)} 下发换图：${formatMapTitle(maps.value[code] || code, code)}`,
+      "success"
+    );
   } catch (e: any) {
     toast(e?.message || "换图失败", "error");
   } finally {
@@ -198,11 +198,11 @@ async function copyCurrentPw(pw: string) {
 async function doRestart() {
   const r = currentRoom.value;
   if (!r) return;
-  if (!confirm(`确定要重启房间 ${r.container} 吗？当前房内玩家会断开连接。`)) return;
+  if (!confirm(`确定要重启房间「${roomDisplayName(r.container)}」吗？当前房内玩家会断开连接。`)) return;
   restarting.value = true;
   try {
     await api.restartRoom(r.container);
-    toast(`已向 ${r.container} 发送重启指令`, "success");
+    toast(`已向 ${roomDisplayName(r.container)} 发送重启指令`, "success");
   } catch (e: any) {
     toast(e?.message || "重启房间失败", "error");
   } finally {
@@ -220,26 +220,27 @@ const lastRescan = ref<GuardConfig["rescan"] | null>(null);
 
 const bannedIds = computed(() => new Set(guardBanned.value.map((b) => b.id)));
 
-const UNIT_CATS: Array<{ key: string; label: string }> = [
-  { key: "ALL", label: "全部" },
-  { key: "Logistic", label: "后勤 (Logistic)" },
-  { key: "Infantry", label: "步兵 (Infantry)" },
-  { key: "Art", label: "火炮 (Art)" },
-  { key: "Tanks", label: "坦克 (Tanks)" },
-  { key: "Recons", label: "侦察 (Recons)" },
-  { key: "DCA", label: "防空 (DCA)" },
-  { key: "Helis", label: "直升机 (Helis)" },
-  { key: "Planes", label: "飞机 (Planes)" },
+const UNIT_CATS: Array<{ key: string; label: string; en: string; dot: string }> = [
+  { key: "ALL", label: "全部", en: "All", dot: "" },
+  { key: "Logistic", label: "后勤", en: "Logistic", dot: "#64748b" },
+  { key: "Infantry", label: "步兵", en: "Infantry", dot: "#16a34a" },
+  { key: "Art", label: "火炮", en: "Art", dot: "#d97706" },
+  { key: "Tanks", label: "坦克", en: "Tanks", dot: "#dc2626" },
+  { key: "Recons", label: "侦察", en: "Recons", dot: "#0284c7" },
+  { key: "DCA", label: "防空", en: "DCA", dot: "#7c3aed" },
+  { key: "Helis", label: "直升机", en: "Helis", dot: "#ea580c" },
+  { key: "Planes", label: "飞机", en: "Planes", dot: "#2563eb" },
 ];
+const UNIT_CAT_EN_MAP = Object.fromEntries(UNIT_CATS.map((c) => [c.key, c.en]));
 const unitCatFilter = ref<string>("ALL");
 const UNIT_RESULT_LIMIT = 40;
 
 const unitMatches = computed(() => {
-  const q = unitSearch.value.trim().toLowerCase();
+  const q = unitSearch.value.trim();
   return allUnits.value.filter((u) => {
     if (unitCatFilter.value !== "ALL" && u.cat !== unitCatFilter.value) return false;
     if (!q) return true;
-    return u.name.toLowerCase().includes(q) || String(u.id).includes(q) || u.cat_label.includes(q);
+    return matchesFuzzyQuery(q, [u.name, u.id, u.cat_label, u.cat, UNIT_CAT_EN_MAP[u.cat]]);
   });
 });
 
@@ -293,10 +294,31 @@ async function saveGuard() {
 
 // ---- RCON 控制台 ----
 const command = ref("");
+const rconInputRef = ref<HTMLInputElement | null>(null);
 const rconBusy = ref(false);
 const rconLoading = ref(false);
 let lineId = 1;
-const TEMPLATES = ["display_all_clients", "launch_game", "cancel_launch", "setsvar WarmupCountdown 15"];
+
+interface RconTemplate {
+  cmd: string;
+  note: string;
+}
+
+const TEMPLATES: RconTemplate[] = [
+  { cmd: "display_all_clients", note: "查询当前在线玩家" },
+  { cmd: "setsvar WarmupCountdown 15", note: "设置开局倒计时（秒）" },
+  { cmd: "setsvar CombatRule 2", note: "设模式：2=征服 / 1=摧毁" },
+  { cmd: "setsvar Password ", note: "设置或清除房密（留空清除）" },
+  { cmd: "kick <欧根ID>", note: "踢出指定在线玩家" },
+  { cmd: "ban <欧根ID> 24", note: "封禁指定玩家（单位小时）" },
+  { cmd: "unban <欧根ID>", note: "解除当前房 RCON 封禁" },
+  { cmd: "setpvar <欧根ID> PlayerAlliance 0", note: "跳边：0=北约 / 1=华约" },
+];
+
+function applyRconTemplate(tpl: RconTemplate) {
+  command.value = tpl.cmd;
+  rconInputRef.value?.focus();
+}
 
 const currentRconLogs = computed(() => {
   const c = currentRoom.value?.container;
@@ -383,7 +405,7 @@ const banSearch = ref("");
 const banSyncBusy = ref(false);
 
 const filteredBanEntries = computed(() => {
-  const q = banSearch.value.trim().toLowerCase();
+  const q = banSearch.value.trim();
   return Object.entries(bansMap.value)
     .map(([pid, endTs]) => ({
       pid,
@@ -393,14 +415,14 @@ const filteredBanEntries = computed(() => {
     .filter((item) => {
       if (!q) return true;
       const d = item.detail;
-      return (
-        item.pid.toLowerCase().includes(q) ||
-        (d?.original_name || "").toLowerCase().includes(q) ||
-        (d?.last_name || "").toLowerCase().includes(q) ||
-        (d?.steam_id || "").toLowerCase().includes(q) ||
-        (d?.reason || "").toLowerCase().includes(q) ||
-        (d?.banned_by || "").toLowerCase().includes(q)
-      );
+      return matchesFuzzyQuery(q, [
+        item.pid,
+        d?.original_name,
+        d?.last_name,
+        d?.steam_id,
+        d?.reason,
+        d?.banned_by,
+      ]);
     });
 });
 
@@ -437,7 +459,12 @@ async function doUnban(pid: string, globalAll = false) {
     : [r.container];
   try {
     await api.unban(r.container, pid, targetRooms, { merge_all: globalAll });
-    toast(globalAll ? `已全服解封 #${pid}（${targetRooms.length} 房）` : `已从当前房解封 #${pid}`, "success");
+    toast(
+      globalAll
+        ? `已全服解封 #${pid}（${targetRooms.length} 房）`
+        : `已从 ${roomDisplayName(r.container)} 解封 #${pid}`,
+      "success"
+    );
     await loadBans();
   } catch (e: any) {
     toast(e?.message || "解封失败", "error");
@@ -497,24 +524,22 @@ onMounted(async () => {
 <template>
   <aside v-if="currentRoom" class="surface-card rounded-2xl overflow-hidden xl:sticky xl:top-20">
     <!-- 顶部紧凑分段条 -->
-    <div
-      class="bg-[var(--bg-subtle)] p-1.5 grid gap-1 text-xs"
-      :style="{ gridTemplateColumns: `repeat(${tabs.length}, minmax(0, 1fr))` }"
-    >
-      <button
-        v-for="t in tabs"
-        :key="t.key"
-        type="button"
-        class="py-2 rounded-lg font-medium cursor-pointer transition text-center"
-        :class="
-          activeSubTab === t.key
-            ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold shadow-xs'
-            : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
-        "
-        @click="activeSubTab = t.key"
+    <div class="p-2 border-b border-[var(--border)]">
+      <div
+        class="segmented-track grid gap-0.5 text-xs"
+        :style="{ gridTemplateColumns: `repeat(${tabs.length}, minmax(0, 1fr))` }"
       >
-        {{ t.label }}
-      </button>
+        <button
+          v-for="t in tabs"
+          :key="t.key"
+          type="button"
+          class="segmented-item py-1.5 font-medium cursor-pointer text-center"
+          :class="activeSubTab === t.key ? 'segmented-item-active' : ''"
+          @click="activeSubTab = t.key"
+        >
+          {{ t.label }}
+        </button>
+      </div>
     </div>
 
     <div class="p-4 space-y-4 text-xs">
@@ -526,31 +551,27 @@ onMounted(async () => {
               <MapIcon class="w-3.5 h-3.5 text-[var(--ink-2)]" />
               快速切图
             </span>
-            <div class="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[11px]">
+            <div class="segmented-track inline-flex items-center gap-0.5 text-[11px]">
               <button
                 v-for="m in (['ALL', 'CONQ', 'DEST'] as const)"
                 :key="m"
                 type="button"
-                class="px-2 py-0.5 rounded-md cursor-pointer transition"
-                :class="modeFilter === m ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold' : 'text-[var(--ink-2)]'"
+                class="segmented-item px-2.5 py-0.5 cursor-pointer"
+                :class="modeFilter === m ? 'segmented-item-active' : ''"
                 @click="modeFilter = m"
               >
-                {{ m === "ALL" ? "全" : m === "CONQ" ? "占领" : "歼灭" }}
+                {{ m === "ALL" ? "全部" : m === "CONQ" ? "征服" : "摧毁" }}
               </button>
             </div>
           </div>
 
-          <div class="flex flex-wrap gap-1">
+          <div class="segmented-track grid grid-cols-6 gap-0.5 text-[11px]">
             <button
               v-for="s in SIZE_FILTERS"
               :key="s.key"
               type="button"
-              class="rounded-md px-2 py-0.5 text-[11px] cursor-pointer transition"
-              :class="
-                sizeFilter === s.key
-                  ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold shadow-xs'
-                  : 'bg-[var(--bg-subtle)] text-[var(--ink-2)] hover:text-[var(--ink)]'
-              "
+              class="segmented-item py-1 text-center cursor-pointer tabular-nums"
+              :class="sizeFilter === s.key ? 'segmented-item-active' : ''"
               @click="sizeFilter = s.key"
             >
               {{ s.label }}
@@ -562,9 +583,18 @@ onMounted(async () => {
             <input
               v-model="mapSearch"
               type="text"
-              placeholder="搜地图名 / 代码 / 人数..."
-              class="surface-control w-full rounded-lg pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+              placeholder="搜地图名 / 代码 / 人数 / 征服..."
+              class="surface-control w-full rounded-lg pl-9 pr-8 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
             />
+            <button
+              v-if="mapSearch"
+              type="button"
+              aria-label="清空地图搜索"
+              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer"
+              @click="mapSearch = ''"
+            >
+              <X class="w-3.5 h-3.5" />
+            </button>
           </div>
 
           <div class="max-h-[300px] overflow-y-auto divide-y divide-[var(--border)] rounded-xl bg-[var(--bg-subtle)]/40">
@@ -577,24 +607,18 @@ onMounted(async () => {
                 <div class="flex items-center gap-1.5 min-w-0">
                   <span class="font-medium text-[var(--ink)] truncate">{{ m.zh }}</span>
                   <span
-                    v-if="parseMapMeta(m.code, m.mode).size"
-                    class="shrink-0 rounded bg-[var(--bg-subtle)] px-1 py-0.5 text-[10px] font-mono text-[var(--ink-2)]"
+                    v-if="parseMapMeta(m.code, m.mode).badgeText"
+                    class="shrink-0 rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-mono text-[var(--ink-2)]"
                   >
-                    {{ parseMapMeta(m.code, m.mode).size }}
-                  </span>
-                  <span
-                    v-if="parseMapMeta(m.code, m.mode).modeZh"
-                    class="shrink-0 rounded bg-[var(--bg-subtle)] px-1 py-0.5 text-[10px] text-[var(--ink-2)]"
-                  >
-                    {{ parseMapMeta(m.code, m.mode).modeZh }}
+                    {{ parseMapMeta(m.code, m.mode).badgeText }}
                   </span>
                 </div>
-                <div class="text-[11px] font-mono text-[var(--ink-3)] truncate">{{ m.mode }} · {{ m.code }}</div>
+                <div class="text-[11px] font-mono text-[var(--ink-3)] truncate mt-0.5">{{ m.code }}</div>
               </div>
               <div v-if="can('room_ops', currentRoom.container)" class="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
-                  class="rounded-md bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] px-2 py-1 text-[11px] text-[var(--ink-2)] cursor-pointer"
+                  class="btn-tactile rounded-md bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-2 py-1 text-[11px] text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
                   @click="addToRotation(m.code)"
                 >
                   +轮换
@@ -602,7 +626,7 @@ onMounted(async () => {
                 <button
                   type="button"
                   :disabled="mapBusy === m.code"
-                  class="inline-flex items-center gap-1 rounded-md bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-2.5 py-1 text-[11px] font-medium text-[var(--cta-fg)] cursor-pointer"
+                  class="btn-tactile inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] hover:bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-text)] hover:text-white cursor-pointer disabled:opacity-40"
                   @click="switchNow(m.code)"
                 >
                   <Zap class="w-3 h-3" />切图
@@ -656,8 +680,17 @@ onMounted(async () => {
               v-model="fieldSearch"
               type="text"
               placeholder="搜 21 项房间参数..."
-              class="surface-control w-full rounded-lg pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+              class="surface-control w-full rounded-lg pl-9 pr-8 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
             />
+            <button
+              v-if="fieldSearch"
+              type="button"
+              aria-label="清空参数搜索"
+              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer"
+              @click="fieldSearch = ''"
+            >
+              <X class="w-3.5 h-3.5" />
+            </button>
           </div>
           <button
             v-if="can('room_ops', currentRoom.container)"
@@ -711,7 +744,7 @@ onMounted(async () => {
                 v-if="can('room_ops', currentRoom.container)"
                 type="button"
                 :disabled="busyVar === f.var"
-                class="rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--cta-fg)] cursor-pointer shrink-0"
+                class="btn-tactile rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent-text)] hover:text-white cursor-pointer shrink-0 disabled:opacity-40"
                 @click="applyField(f)"
               >
                 应用
@@ -795,20 +828,22 @@ onMounted(async () => {
         </div>
 
         <div class="space-y-2">
-          <div class="flex flex-wrap gap-1">
+          <div class="segmented-track grid grid-cols-3 gap-0.5 text-[11px]">
             <button
               v-for="c in UNIT_CATS"
               :key="c.key"
               type="button"
-              class="rounded-md px-2 py-0.5 text-[11px] cursor-pointer transition"
-              :class="
-                unitCatFilter === c.key
-                  ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold shadow-xs'
-                  : 'bg-[var(--bg-subtle)] text-[var(--ink-2)] hover:text-[var(--ink)]'
-              "
+              :title="`${c.label} (${c.en})`"
+              class="segmented-item inline-flex items-center justify-center gap-1.5 py-1.5 px-1.5 cursor-pointer truncate"
+              :class="unitCatFilter === c.key ? 'segmented-item-active' : ''"
               @click="unitCatFilter = c.key"
             >
-              {{ c.label }}
+              <span
+                v-if="c.dot"
+                class="w-1.5 h-1.5 rounded-full shrink-0"
+                :style="{ backgroundColor: c.dot }"
+              />
+              <span class="truncate">{{ c.label }}</span>
             </button>
           </div>
           <div class="relative">
@@ -816,21 +851,37 @@ onMounted(async () => {
             <input
               v-model="unitSearch"
               type="text"
-              placeholder="搜单位添加至黑名单..."
-              class="surface-control w-full rounded-lg pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+              placeholder="搜单位名 / 兵种中英文 / ID..."
+              class="surface-control w-full rounded-lg pl-9 pr-8 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
             />
+            <button
+              v-if="unitSearch"
+              type="button"
+              aria-label="清空单位搜索"
+              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer"
+              @click="unitSearch = ''"
+            >
+              <X class="w-3.5 h-3.5" />
+            </button>
           </div>
           <div class="text-[11px] text-[var(--ink-3)]">
             命中 {{ unitMatches.length }} 个单位<template v-if="unitMatches.length > UNIT_RESULT_LIMIT">（显示前 {{ UNIT_RESULT_LIMIT }}）</template>
           </div>
-          <div class="max-h-44 overflow-y-auto divide-y divide-[var(--border)] rounded-xl bg-[var(--bg-subtle)]/40">
+          <div class="max-h-68 overflow-y-auto divide-y divide-[var(--border)] rounded-xl bg-[var(--bg-subtle)]/40">
             <div
               v-for="u in unitResults"
               :key="u.id"
               class="px-3 py-2 flex items-center justify-between gap-2"
             >
               <div class="flex items-center gap-2 min-w-0">
-                <UnitThumb :uid="u.id" :cat="u.cat" :name="u.name" :text-only="textOnly" compact />
+                <UnitThumb
+                  :uid="u.id"
+                  :cat="u.cat"
+                  :name="u.name"
+                  :data-version="state.data_version"
+                  :text-only="textOnly"
+                  compact
+                />
                 <div class="min-w-0">
                   <div class="text-[var(--ink)] font-medium truncate">{{ u.name }}</div>
                   <div class="text-[10px] font-mono text-[var(--ink-3)]">{{ u.cat_label }} · {{ u.price ?? "-" }}分</div>
@@ -840,7 +891,7 @@ onMounted(async () => {
                 v-if="can('guard', currentRoom.container)"
                 type="button"
                 :disabled="bannedIds.has(u.id)"
-                class="rounded-md px-2 py-1 text-[11px] shrink-0 cursor-pointer disabled:opacity-40"
+                class="btn-tactile rounded-md px-2 py-1 text-[11px] shrink-0 cursor-pointer disabled:opacity-40"
                 :class="bannedIds.has(u.id) ? 'bg-[var(--bg-subtle)] text-[var(--ink-3)]' : 'bg-[var(--pact-soft)] text-[var(--pact)]'"
                 @click="addBanned(u.id, u.name)"
               >
@@ -871,30 +922,35 @@ onMounted(async () => {
 
       <!-- 4. RCON 控制台 -->
       <template v-else-if="activeSubTab === 'rcon'">
-        <div class="flex flex-wrap gap-1.5">
-          <button
-            v-for="tpl in TEMPLATES"
-            :key="tpl"
-            type="button"
-            class="rounded-md bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-2 py-1 text-[11px] font-mono text-[var(--ink-2)] cursor-pointer"
-            @click="command = tpl"
-          >
-            {{ tpl }}
-          </button>
+        <div class="space-y-1.5">
+          <div class="text-[11px] font-medium text-[var(--ink-2)]">常用实测指令模板（点击填入）</div>
+          <div class="grid grid-cols-1 gap-1 max-h-48 overflow-y-auto pr-0.5">
+            <button
+              v-for="tpl in TEMPLATES"
+              :key="tpl.cmd"
+              type="button"
+              class="btn-tactile rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-2.5 py-1.5 text-left flex items-center justify-between gap-2 cursor-pointer"
+              @click="applyRconTemplate(tpl)"
+            >
+              <span class="font-mono text-[11px] text-[var(--ink)] truncate">{{ tpl.cmd }}</span>
+              <span class="text-[10px] text-[var(--ink-3)] shrink-0">{{ tpl.note }}</span>
+            </button>
+          </div>
         </div>
 
         <div class="flex gap-1.5">
           <input
+            ref="rconInputRef"
             v-model="command"
             type="text"
-            placeholder="输入 RCON 指令..."
-            class="surface-control flex-1 rounded-lg px-3 py-1.5 text-xs font-mono text-[var(--ink)] focus:outline-none"
+            placeholder="输入 WARNO RCON 指令（6 类白名单）..."
+            class="surface-control flex-1 rounded-lg px-3 py-1.5 text-xs font-mono text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
             @keyup.enter="sendCmd"
           />
           <button
             type="button"
             :disabled="rconBusy || !command.trim()"
-            class="inline-flex items-center gap-1 rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)] disabled:opacity-40 px-3 py-1.5 text-xs font-semibold cursor-pointer"
+            class="btn-tactile inline-flex items-center gap-1 rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)] disabled:opacity-40 px-3 py-1.5 text-xs font-semibold cursor-pointer"
             @click="sendCmd"
           >
             <Send class="w-3 h-3" />执行
@@ -965,8 +1021,17 @@ onMounted(async () => {
             v-model="banSearch"
             type="text"
             placeholder="搜原名 / 欧根ID / SteamID / 理由..."
-            class="surface-control w-full rounded-lg pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+            class="surface-control w-full rounded-lg pl-9 pr-8 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
           />
+          <button
+            v-if="banSearch"
+            type="button"
+            aria-label="清空封禁搜索"
+            class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer"
+            @click="banSearch = ''"
+          >
+            <X class="w-3.5 h-3.5" />
+          </button>
         </div>
 
         <div v-if="!filteredBanEntries.length" class="py-10 text-center text-[var(--ink-3)]">

@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { onMounted, onUnmounted, reactive, ref } from "vue";
 import { Activity, Edit2, Plus, RefreshCw, ScrollText, Shield, Terminal, Trash2, Users } from "lucide-vue-next";
 import { api } from "../api";
 import { useAppState } from "../composables/useAppState";
 import { formatBytes } from "../model";
 import type { AuditLogItem, PermKey, RconHistoryItem, RoleKey, TrafficSnapshot, UserInfo } from "../types";
 
-const { rooms, roleLabels, permLabels, roleDefaults, toast } = useAppState();
+const { rooms, roomDisplayName, roleLabels, permLabels, roleDefaults, toast } = useAppState();
 
 const subTab = ref<"users" | "audit" | "traffic">("users");
 
@@ -173,52 +173,53 @@ function fmtTs(ts: number) {
   return new Date(ts * 1000).toLocaleString("zh-CN");
 }
 
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape" && userModalOpen.value) {
+    userModalOpen.value = false;
+  }
+}
+
 onMounted(() => {
   loadUsers();
   loadLogs();
   loadTraffic();
+  document.addEventListener("keydown", onKeydown);
+});
+
+onUnmounted(() => {
+  document.removeEventListener("keydown", onKeydown);
 });
 </script>
 
 <template>
   <div class="space-y-5">
     <div class="flex flex-wrap items-center gap-2 border-b border-[var(--border)] pb-3.5">
-      <button
-        type="button"
-        class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium cursor-pointer border transition"
-        :class="
-          subTab === 'users'
-            ? 'bg-[var(--cta-bg)] border-[var(--cta-bg)] text-[var(--cta-fg)] font-semibold'
-            : 'bg-[var(--bg-surface)] border-[var(--border)] text-[var(--ink-2)] hover:text-[var(--ink)]'
-        "
-        @click="subTab = 'users'; loadUsers()"
-      >
-        <Users class="w-3.5 h-3.5" />账号与细粒度权限
-      </button>
-      <button
-        type="button"
-        class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium cursor-pointer border transition"
-        :class="
-          subTab === 'audit'
-            ? 'bg-[var(--cta-bg)] border-[var(--cta-bg)] text-[var(--cta-fg)] font-semibold'
-            : 'bg-[var(--bg-surface)] border-[var(--border)] text-[var(--ink-2)] hover:text-[var(--ink)]'
-        "
-        @click="subTab = 'audit'; loadLogs()"
-      >
-        <ScrollText class="w-3.5 h-3.5" />操作审计与 RCON 归属
-      </button>
-      <button
-        type="button"
-        class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium cursor-pointer border transition"
-        :class="
-          subTab === 'traffic'
-            ? 'bg-[var(--cta-bg)] border-[var(--cta-bg)] text-[var(--cta-fg)] font-semibold'
-            : 'bg-[var(--bg-surface)] border-[var(--border)] text-[var(--ink-2)] hover:text-[var(--ink)]'
-        "
-        @click="subTab = 'traffic'; loadTraffic()"
-      >
-        <Activity class="w-3.5 h-3.5" />VPS1 出站流量监控
-      </button>
+      <div class="segmented-track inline-flex flex-wrap items-center gap-0.5 text-xs">
+        <button
+          type="button"
+          class="segmented-item inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium cursor-pointer"
+          :class="subTab === 'users' ? 'segmented-item-active' : ''"
+          @click="subTab = 'users'; loadUsers()"
+        >
+          <Users class="w-3.5 h-3.5" />账号与细粒度权限
+        </button>
+        <button
+          type="button"
+          class="segmented-item inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium cursor-pointer"
+          :class="subTab === 'audit' ? 'segmented-item-active' : ''"
+          @click="subTab = 'audit'; loadLogs()"
+        >
+          <ScrollText class="w-3.5 h-3.5" />操作审计与 RCON 归属
+        </button>
+        <button
+          type="button"
+          class="segmented-item inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium cursor-pointer"
+          :class="subTab === 'traffic' ? 'segmented-item-active' : ''"
+          @click="subTab = 'traffic'; loadTraffic()"
+        >
+          <Activity class="w-3.5 h-3.5" />VPS1 出站流量监控
+        </button>
+      </div>
     </div>
 
     <div
@@ -283,8 +284,19 @@ onMounted(() => {
                   </span>
                 </div>
               </td>
-              <td class="px-4 py-3 font-mono text-xs text-[var(--ink-2)]">
-                {{ u.allowed_rooms.includes("*") ? "全部房间 (*)" : u.allowed_rooms.join(", ") || "无" }}
+              <td class="px-4 py-3 text-xs text-[var(--ink-2)]">
+                <span v-if="u.allowed_rooms.includes('*')" class="font-medium text-[var(--ink)]">全部房间 (*)</span>
+                <div v-else-if="u.allowed_rooms.length" class="flex flex-wrap gap-1 max-w-xs">
+                  <span
+                    v-for="c in u.allowed_rooms"
+                    :key="c"
+                    :title="c"
+                    class="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[11px] text-[var(--ink)]"
+                  >
+                    {{ roomDisplayName(c) }}
+                  </span>
+                </div>
+                <span v-else class="text-[var(--ink-3)]">无</span>
               </td>
               <td class="px-4 py-3 font-medium">
                 <span :class="u.enabled ? 'text-[var(--ok)]' : 'text-[var(--pact)]'">
@@ -318,27 +330,19 @@ onMounted(() => {
       class="surface-card rounded-2xl p-5 space-y-4"
     >
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="inline-flex rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] p-1 text-xs">
+        <div class="segmented-track inline-flex items-center gap-0.5 text-xs">
           <button
             type="button"
-            class="px-3 py-1.5 rounded-md cursor-pointer flex items-center gap-1.5 transition"
-            :class="
-              logMode === 'rcon'
-                ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold shadow-xs'
-                : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
-            "
+            class="segmented-item px-3 py-1.5 cursor-pointer flex items-center gap-1.5"
+            :class="logMode === 'rcon' ? 'segmented-item-active' : ''"
             @click="logMode = 'rcon'; loadLogs()"
           >
             <Terminal class="w-3.5 h-3.5" />RCON 指令归属专表
           </button>
           <button
             type="button"
-            class="px-3 py-1.5 rounded-md cursor-pointer flex items-center gap-1.5 transition"
-            :class="
-              logMode === 'audit'
-                ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold shadow-xs'
-                : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
-            "
+            class="segmented-item px-3 py-1.5 cursor-pointer flex items-center gap-1.5"
+            :class="logMode === 'audit' ? 'segmented-item-active' : ''"
             @click="logMode = 'audit'; loadLogs()"
           >
             <ScrollText class="w-3.5 h-3.5" />全量操作审计
@@ -350,24 +354,27 @@ onMounted(() => {
             v-model="filterUser"
             type="text"
             placeholder="操作账号"
-            class="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[var(--ink)] placeholder-[var(--ink-3)] w-32 focus:outline-none"
+            class="surface-control rounded-lg px-3 py-1.5 text-[var(--ink)] placeholder-[var(--ink-3)] w-32 focus:outline-none"
           />
-          <input
+          <select
             v-model="filterRoom"
-            type="text"
-            placeholder="房间名"
-            class="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[var(--ink)] placeholder-[var(--ink-3)] w-32 focus:outline-none"
-          />
+            class="surface-control rounded-lg px-3 py-1.5 text-[var(--ink)] max-w-[180px] focus:outline-none"
+          >
+            <option value="">全部房间</option>
+            <option v-for="r in rooms" :key="r.container" :value="r.container">
+              {{ roomDisplayName(r.container) }}
+            </option>
+          </select>
           <input
             v-if="logMode === 'rcon'"
             v-model="filterSource"
             type="text"
             placeholder="来源(action/guard/deck_edit/console)"
-            class="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[var(--ink)] placeholder-[var(--ink-3)] w-52 focus:outline-none"
+            class="surface-control rounded-lg px-3 py-1.5 text-[var(--ink)] placeholder-[var(--ink-3)] w-52 focus:outline-none"
           />
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] px-3 py-1.5 text-[var(--ink)] cursor-pointer transition"
+            class="btn-tactile surface-control inline-flex items-center gap-1.5 rounded-lg hover:bg-[var(--bg-hover)] px-3 py-1.5 text-[var(--ink)] cursor-pointer"
             @click="loadLogs"
           >
             <RefreshCw class="w-3.5 h-3.5" />查询
@@ -393,9 +400,9 @@ onMounted(() => {
                 <span class="font-medium text-[var(--ink)]">{{ row.username }}</span>
                 <span class="text-[11px] text-[var(--ink-3)] ml-1">{{ row.ip }}</span>
               </td>
-              <td class="px-4 py-2.5 font-mono text-[11px]">
-                <span class="text-[var(--ink)]">{{ row.room }}</span>
-                <span class="ml-1.5 px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] border border-[var(--border)] text-[var(--ink-2)]">{{ row.source }}</span>
+              <td class="px-4 py-2.5 text-[11px]">
+                <span class="text-[var(--ink)]" :title="row.room">{{ row.room ? roomDisplayName(row.room) : "-" }}</span>
+                <span class="ml-1.5 px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] font-mono text-[var(--ink-2)]">{{ row.source }}</span>
               </td>
               <td class="px-4 py-2.5 font-mono text-[11px] text-[var(--ink)] break-all max-w-md">{{ row.command }}</td>
               <td class="px-4 py-2.5 text-[11px] font-medium" :class="row.ok ? 'text-[var(--ok)]' : 'text-[var(--pact)]'">
@@ -419,7 +426,11 @@ onMounted(() => {
             <tr v-for="row in auditItems" :key="row.id" class="hover:bg-[var(--bg-hover)]">
               <td class="px-4 py-2.5 font-mono text-[11px] text-[var(--ink-3)] whitespace-nowrap">{{ fmtTs(row.ts) }}</td>
               <td class="px-4 py-2.5 font-medium text-[var(--ink)]">{{ row.username }}</td>
-              <td class="px-4 py-2.5 font-mono text-[11px] text-[var(--ink-2)]">{{ row.action }} · {{ row.room || "-" }}</td>
+              <td class="px-4 py-2.5 text-[11px] text-[var(--ink-2)]">
+                <span class="font-mono">{{ row.action }}</span>
+                <span> · </span>
+                <span :title="row.room || ''">{{ row.room ? roomDisplayName(row.room) : "-" }}</span>
+              </td>
               <td class="px-4 py-2.5 font-mono text-[11px] text-[var(--ink-2)] break-all max-w-md">
                 {{ row.target ? `[${row.target}] ` : "" }}{{ row.detail }}
               </td>
@@ -477,10 +488,10 @@ onMounted(() => {
 
     <div
       v-if="userModalOpen"
-      class="fixed inset-0 z-40 bg-black/50 flex items-center justify-center p-4"
+      class="modal-backdrop fixed inset-0 z-40 bg-black/50 flex items-center justify-center p-4"
       @click.self="userModalOpen = false"
     >
-      <div class="surface-card w-full max-w-lg rounded-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+      <div class="modal-panel surface-card w-full max-w-lg rounded-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
         <h3 class="text-base font-semibold text-[var(--ink)]">
           {{ editingUsername ? `编辑账号：${editingUsername}` : "创建新管理员 / 观察员账号" }}
         </h3>
@@ -552,15 +563,16 @@ onMounted(() => {
               v-for="r in rooms"
               :key="r.container"
               type="button"
-              class="rounded-lg px-2.5 py-1 border cursor-pointer transition"
+              class="btn-tactile rounded-lg px-2.5 py-1.5 cursor-pointer"
               :class="
                 form.selectedRooms.includes(r.container)
-                  ? 'bg-[var(--cta-bg)] border-[var(--cta-bg)] text-[var(--cta-fg)] font-medium'
-                  : 'bg-[var(--bg-subtle)] border-[var(--border)] text-[var(--ink-2)]'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                  : 'surface-control text-[var(--ink-2)] hover:text-[var(--ink)]'
               "
+              :title="r.container"
               @click="toggleRoomScope(r.container)"
             >
-              {{ r.container }}
+              {{ roomDisplayName(r.container) }}
             </button>
           </div>
         </div>

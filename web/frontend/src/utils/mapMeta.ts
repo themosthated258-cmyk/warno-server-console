@@ -21,7 +21,7 @@ export function parseMapMeta(code: string, mode?: string): ParsedMapMeta {
   let modeKey: ParsedMapMeta["modeKey"] = "";
   if (upMode === "CONQ" || /_CONQ(?:_|$)/i.test(c)) modeKey = "CONQ";
   else if (upMode === "DEST" || /_DEST(?:_|$)/i.test(c)) modeKey = "DEST";
-  const modeZh = modeKey === "CONQ" ? "占领" : modeKey === "DEST" ? "歼灭" : "";
+  const modeZh = modeKey === "CONQ" ? "征服" : modeKey === "DEST" ? "摧毁" : "";
   const parts = [size, modeZh].filter(Boolean);
   return { size, modeKey, modeZh, badgeText: parts.join(" · ") };
 }

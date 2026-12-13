@@ -1,4 +1,5 @@
 import type { Ev, Player, Room, SiteStatus, Snapshot } from "./types";
+import { formatMapTitle } from "./utils/mapMeta";
 
 export const PROTOCOL = 1;
 export const LOG_MAX = 120;
@@ -85,6 +86,10 @@ export function applyEvent(state: State, ev: Ev): State {
     return { ...next, log: [...next.log, ev].slice(-LOG_MAX) };
   }
 
+  if (ev.kind === "rcon_log" || ev.kind === "room_password") {
+    return next;
+  }
+
   if (ev.kind === "join" || ev.kind === "leave" || ev.kind === "player_update") {
     const room = findRoom(next, ev.site, ev.room);
     if (!room || !ev.player) {
@@ -151,7 +156,7 @@ export function onlineTotal(state: State): number {
 
 export function describe(ev: Ev, maps: Record<string, string> = {}): string {
   const who = ev.player ? ev.player.name : "";
-  const mapName = (code: string) => maps[code] || code || "未知地图";
+  const mapName = (code: string) => (code ? formatMapTitle(maps[code] || code, code) : "未知地图");
   switch (ev.kind) {
     case "join":
       return `${who} 进入房间`;

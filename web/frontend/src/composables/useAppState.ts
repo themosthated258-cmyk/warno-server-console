@@ -76,7 +76,7 @@ const roleDefaults = ref<Record<RoleKey, PermKey[]>>(ROLE_DEFAULTS_FALLBACK);
 const activeTab = ref<NavTab>("rooms");
 const lobbySideTab = ref<LobbySideTab>("maps");
 const selectedRoomContainer = ref<string>("");
-let hasAutoLanded = false;
+const pendingPlayerFocus = ref<string>("");
 const textOnly = ref<boolean>(
   typeof localStorage !== "undefined" && localStorage.getItem("warno_text_only") === "1"
 );
@@ -170,8 +170,18 @@ const currentRoom = computed<Room | null>(() => {
   return hit || list[0];
 });
 
-function selectRoom(container: string, tab?: NavTab) {
+function roomDisplayName(container: string): string {
+  const c = String(container || "").trim();
+  if (!c) return "";
+  const hit = rooms.value.find((r) => r.container === c);
+  return (hit?.name || c).trim();
+}
+
+function selectRoom(container: string, tab?: NavTab, focusPlayer?: string) {
   selectedRoomContainer.value = container;
+  if (focusPlayer !== undefined) {
+    pendingPlayerFocus.value = focusPlayer;
+  }
   if (tab === "maps" || tab === "settings" || tab === "guard" || tab === "rcon") {
     lobbySideTab.value = tab;
     activeTab.value = "players";
@@ -207,10 +217,6 @@ async function fetchSnapshot() {
   if (!selectedRoomContainer.value) {
     const first = allRooms(state.value)[0];
     if (first) selectedRoomContainer.value = first.container;
-  }
-  if (!hasAutoLanded && allRooms(state.value).length > 0 && activeTab.value === "rooms") {
-    hasAutoLanded = true;
-    activeTab.value = "players";
   }
   lastHeartbeatAt.value = Date.now();
 }
@@ -449,6 +455,7 @@ async function bootstrap() {
 async function login(username: string, password: string) {
   const res = await api.login(username, password);
   user.value = res.user;
+  activeTab.value = "rooms";
   toast(`欢迎回来，${res.user.display_name || res.user.username}`, "success");
   await startSession();
 }
@@ -478,7 +485,9 @@ export function useAppState() {
     activeTab,
     lobbySideTab,
     selectedRoomContainer,
+    pendingPlayerFocus,
     currentRoom,
+    roomDisplayName,
     rooms,
     totalOnline,
     textOnly,
