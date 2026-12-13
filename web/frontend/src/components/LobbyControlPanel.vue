@@ -222,27 +222,29 @@ const bannedIds = computed(() => new Set(guardBanned.value.map((b) => b.id)));
 
 const UNIT_CATS: Array<{ key: string; label: string }> = [
   { key: "ALL", label: "全部" },
-  { key: "Logistic", label: "后勤" },
-  { key: "Infantry", label: "步兵" },
-  { key: "Art", label: "火炮" },
-  { key: "Tanks", label: "坦克" },
-  { key: "Recons", label: "侦察" },
-  { key: "DCA", label: "防空" },
-  { key: "Helis", label: "直升机" },
-  { key: "Planes", label: "飞机" },
+  { key: "Logistic", label: "后勤 (Logistic)" },
+  { key: "Infantry", label: "步兵 (Infantry)" },
+  { key: "Art", label: "火炮 (Art)" },
+  { key: "Tanks", label: "坦克 (Tanks)" },
+  { key: "Recons", label: "侦察 (Recons)" },
+  { key: "DCA", label: "防空 (DCA)" },
+  { key: "Helis", label: "直升机 (Helis)" },
+  { key: "Planes", label: "飞机 (Planes)" },
 ];
 const unitCatFilter = ref<string>("ALL");
+const UNIT_RESULT_LIMIT = 40;
 
-const unitResults = computed(() => {
+const unitMatches = computed(() => {
   const q = unitSearch.value.trim().toLowerCase();
-  return allUnits.value
-    .filter((u) => {
-      if (unitCatFilter.value !== "ALL" && u.cat !== unitCatFilter.value) return false;
-      if (!q) return true;
-      return u.name.toLowerCase().includes(q) || String(u.id).includes(q) || u.cat_label.includes(q);
-    })
-    .slice(0, 40);
+  return allUnits.value.filter((u) => {
+    if (unitCatFilter.value !== "ALL" && u.cat !== unitCatFilter.value) return false;
+    if (!q) return true;
+    return u.name.toLowerCase().includes(q) || String(u.id).includes(q) || u.cat_label.includes(q);
+  });
 });
+
+// 命中总数按真实匹配数统计，列表只渲染前 40 条
+const unitResults = computed(() => unitMatches.value.slice(0, UNIT_RESULT_LIMIT));
 
 async function loadGuard() {
   const r = currentRoom.value;
@@ -818,7 +820,9 @@ onMounted(async () => {
               class="surface-control w-full rounded-lg pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
             />
           </div>
-          <div class="text-[11px] text-[var(--ink-3)]">命中 {{ unitResults.length }} 个单位</div>
+          <div class="text-[11px] text-[var(--ink-3)]">
+            命中 {{ unitMatches.length }} 个单位<template v-if="unitMatches.length > UNIT_RESULT_LIMIT">（显示前 {{ UNIT_RESULT_LIMIT }}）</template>
+          </div>
           <div class="max-h-44 overflow-y-auto divide-y divide-[var(--border)] rounded-xl bg-[var(--bg-subtle)]/40">
             <div
               v-for="u in unitResults"
