@@ -1,0 +1,42 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --cw-canvas: #0d0e10;
+    --cw-surface: #141518;
+    --cw-raised: #1b1d22;
+    --cw-inset: #0f1013;
+    --cw-line: #26282e;
+    --cw-line-strong: #3a3d46;
+    --cw-nato: #4a80b5;
+    --cw-pact: #bf5049;
+    --cw-brass: #c8a55a;
+    --cw-sage: #63a375;
+  }
+
+  html,
+  body {
+    background-color: #0d0e10;
+    color: #eceef2;
+    font-family: "Inter", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #111215;
+}
+::-webkit-scrollbar-thumb {
+  background: #2e3139;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #424651;
+}

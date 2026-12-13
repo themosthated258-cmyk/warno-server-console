@@ -98,6 +98,22 @@ class DeckEngine(object):
                 lst.sort()
             self.desc_to_uids = d2u
 
+    def list_all_units(self):
+        """列出全部单位精简信息（供卡组保安黑名单搜索）。"""
+        with self._lock:
+            out = []
+            for uid, name in sorted(self.unit_names.items()):
+                up = self.unit_prices.get(uid) or {}
+                cat = up.get("cat") or ""
+                out.append({
+                    "id": uid,
+                    "name": name,
+                    "cat": cat,
+                    "cat_label": CATEGORY_LABELS.get(cat, cat),
+                    "price": up.get("price"),
+                })
+            return out
+
     def list_playable_divisions(self):
         """列出所有官方标准可玩师（用于实时改卡组时切换师）。"""
         with self._lock:

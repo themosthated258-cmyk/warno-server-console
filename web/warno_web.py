@@ -16,9 +16,14 @@
 """
 
 import argparse
+import base64
+import hashlib
 import http.cookies
 import json
 import os
+import re
+import secrets
+import shutil
 import sys
 import threading
 import time
@@ -33,7 +38,12 @@ SEND_TIMEOUT_S = 30   # 往浏览器写数据最多等多久
 IDLE_TIMEOUT_S = 60   # 普通连接多久没请求就断开（BUG-029 的教训）
 RING_SIZE = 5000      # 最多保留多少条事件
 MAX_BODY_BYTES = 256 * 1024  # JSON 请求体上限 256 KB
+MAX_SYNC_BODY_BYTES = 16 * 1024 * 1024  # 数据同步单批上限 16 MB
 COOKIE_NAME = "warno_sid"
+_SYNC_TX_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_SYNC_PATH_RE = re.compile(
+    r"^(?:meta/[A-Za-z0-9_.-]+\.json|data/maps_pool\.json|images/(?:units|divisions)/[A-Za-z0-9_.-]+\.webp)$"
+)
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
@@ -76,6 +86,7 @@ def public_room(raw, site, site_name=None):
             "division": p.get("division"),
             "coalition": p.get("coalition"),
             "ready": bool(p.get("ready")),
+            "hits": p.get("hits"),
         })
     return {
         "id": "%s/%s" % (site, container),
@@ -97,7 +108,7 @@ def public_room(raw, site, site_name=None):
 
 
 def public_player(p):
-    return {k: p.get(k) for k in ("id", "name", "level", "elo", "division", "coalition", "ready")}
+    return {k: p.get(k) for k in ("id", "name", "level", "elo", "division", "coalition", "ready", "hits")}
 
 
 def _allow_room(room_name, allowed_rooms):
@@ -275,7 +286,10 @@ class Handler(BaseHTTPRequestHandler):
     timeout = IDLE_TIMEOUT_S
     store = None
     static_dir = None
+    images_dir = None
+    data_root = None
     maps = {}
+    maps_list = []
     auth_db = None          # AuthDB 实例；为 None 时保持本地只读模式
     ops = None              # BaseOpsBackend 实例
     deck_engine = None      # DeckEngine 实例
@@ -333,13 +347,13 @@ class Handler(BaseHTTPRequestHandler):
         raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self._send(status, raw, "application/json; charset=utf-8", extra=extra, category="api", user=user)
 
-    def _read_json(self):
+    def _read_json(self, max_bytes=MAX_BODY_BYTES):
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             return None, ("Content-Length 非法", 400)
-        if length < 0 or length > MAX_BODY_BYTES:
-            return None, ("请求体过大（上限 %d 字节）" % MAX_BODY_BYTES, 413)
+        if length < 0 or length > max_bytes:
+            return None, ("请求体过大（上限 %d 字节）" % max_bytes, 413)
         if length == 0:
             return {}, None
         raw = self.rfile.read(length)
@@ -504,7 +518,40 @@ class Handler(BaseHTTPRequestHandler):
             snap = self.traffic.snapshot() if self.traffic else {}
             return self._json({"ok": True, "traffic": snap}, user=user)
 
-        # ---- 卡组元数据读接口（供卡组查看器与实时编辑器） ----
+        if path == "/api/admin/data-manifest":
+            user, err = self._require_auth("superadmin")
+            if err:
+                return
+            root = self.data_root or _ROOT
+            mpath = os.path.join(root, "meta", "data_manifest.json")
+            manifest = {}
+            if os.path.isfile(mpath):
+                try:
+                    with open(mpath, "r", encoding="utf-8") as f:
+                        manifest = json.load(f)
+                except Exception:
+                    manifest = {}
+            return self._json({
+                "ok": True,
+                "data_version": self.store.data_version,
+                "manifest": manifest,
+            }, user=user)
+
+        # ---- 卡组元数据读接口（供卡组查看器、卡组保安搜索与实时编辑器） ----
+        if path == "/api/meta/maps":
+            user, err = self._require_auth("view")
+            if err:
+                return
+            return self._json({"ok": True, "maps": self.maps_list}, user=user)
+
+        if path == "/api/meta/units":
+            user, err = self._require_auth("view")
+            if err:
+                return
+            eng = self.deck_engine
+            units = eng.list_all_units() if eng else []
+            return self._json({"ok": True, "units": units}, user=user)
+
         if path == "/api/deck/divisions":
             user, err = self._require_auth("view")
             if err:
@@ -557,6 +604,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/"):
             return self._json({"ok": False, "error": "未知接口"}, 404)
+        if path.startswith("/images/") and self.images_dir:
+            return self._serve_file_from(self.images_dir, path[len("/images/"):], force_img=True)
         self._static(path)
 
     # ---------------- POST 路由 ----------------
@@ -620,6 +669,9 @@ class Handler(BaseHTTPRequestHandler):
                         "allowed_rooms": created["allowed_rooms"]},
             )
             return self._json({"ok": True, "user": created}, 201, user=user)
+
+        if path == "/api/admin/data-sync":
+            return self._handle_data_sync()
 
         # ---- 卡组解析与规则校验编码接口 ----
         if path == "/api/deck/decode":
@@ -817,6 +869,153 @@ class Handler(BaseHTTPRequestHandler):
         except KeyError as e:
             return self._json({"ok": False, "error": str(e)}, 404, user=user)
 
+    def _handle_data_sync(self):
+        """超级管理员原子热更新游戏数据（meta/*.json、maps_pool.json、images/*.webp）。"""
+        user, err = self._require_auth("superadmin")
+        if err:
+            return
+        body, jerr = self._read_json(max_bytes=MAX_SYNC_BODY_BYTES)
+        if jerr:
+            return self._json({"ok": False, "error": jerr[0]}, jerr[1], user=user)
+
+        action = str(body.get("action") or "")
+        root = os.path.realpath(self.data_root or _ROOT)
+        img_dir = os.path.realpath(self.images_dir or os.path.join(_ROOT, "web", "images"))
+        staging_root = os.path.join(root, "data", ".sync_staging")
+
+        if action == "begin":
+            tx_id = secrets.token_urlsafe(12)
+            tx_dir = os.path.join(staging_root, tx_id)
+            os.makedirs(tx_dir, exist_ok=True)
+            return self._json({"ok": True, "tx_id": tx_id}, user=user)
+
+        tx_id = str(body.get("tx_id") or "")
+        if not _SYNC_TX_RE.match(tx_id):
+            return self._json({"ok": False, "error": "无效的同步事务 ID"}, 400, user=user)
+        tx_dir = os.path.realpath(os.path.join(staging_root, tx_id))
+        if not tx_dir.startswith(os.path.realpath(staging_root) + os.sep) or not os.path.isdir(tx_dir):
+            return self._json({"ok": False, "error": "同步事务不存在或已过期"}, 404, user=user)
+
+        if action == "upload":
+            files = body.get("files")
+            if not isinstance(files, list) or not files:
+                return self._json({"ok": False, "error": "files 必须是非空数组"}, 400, user=user)
+            written = 0
+            for item in files:
+                if not isinstance(item, dict):
+                    return self._json({"ok": False, "error": "文件项格式错误"}, 400, user=user)
+                rel = str(item.get("path") or "").replace("\\", "/").lstrip("/")
+                expected_sha = str(item.get("sha256") or "").lower()
+                b64 = item.get("content_b64")
+                if not _SYNC_PATH_RE.match(rel) or ".." in rel.split("/"):
+                    return self._json({"ok": False, "error": "不允许的文件路径: %s" % rel}, 400, user=user)
+                if not re.match(r"^[0-9a-f]{64}$", expected_sha) or not isinstance(b64, str):
+                    return self._json({"ok": False, "error": "缺少合法的 SHA-256 或 Base64 内容"}, 400, user=user)
+                try:
+                    raw = base64.b64decode(b64, validate=True)
+                except Exception:
+                    return self._json({"ok": False, "error": "Base64 解码失败: %s" % rel}, 400, user=user)
+                actual_sha = hashlib.sha256(raw).hexdigest()
+                if actual_sha != expected_sha:
+                    return self._json({
+                        "ok": False,
+                        "error": "SHA-256 校验失败: %s" % rel,
+                    }, 400, user=user)
+                dst = os.path.realpath(os.path.join(tx_dir, rel))
+                if not dst.startswith(tx_dir + os.sep):
+                    return self._json({"ok": False, "error": "路径越界"}, 400, user=user)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst, "wb") as f:
+                    f.write(raw)
+                written += 1
+            return self._json({"ok": True, "written": written}, user=user)
+
+        if action == "commit":
+            data_version = str(body.get("data_version") or ("sync-%d" % int(time.time())))[:64]
+            full = bool(body.get("full"))
+            manifest = body.get("manifest") if isinstance(body.get("manifest"), dict) else None
+
+            # 1. 备份旧数据到 data/.sync_backups/bak-<ts>（保留最近 3 份）
+            backups_root = os.path.join(root, "data", ".sync_backups")
+            bak_dir = os.path.join(backups_root, "bak-%d" % int(time.time()))
+            os.makedirs(bak_dir, exist_ok=True)
+            meta_dir = os.path.join(root, "meta")
+            maps_pool = os.path.join(root, "data", "maps_pool.json")
+            if os.path.isdir(meta_dir):
+                shutil.copytree(meta_dir, os.path.join(bak_dir, "meta"), dirs_exist_ok=True)
+            if os.path.isfile(maps_pool):
+                os.makedirs(os.path.join(bak_dir, "data"), exist_ok=True)
+                shutil.copy2(maps_pool, os.path.join(bak_dir, "data", "maps_pool.json"))
+            if os.path.isdir(img_dir):
+                shutil.copytree(img_dir, os.path.join(bak_dir, "images"), dirs_exist_ok=True)
+            try:
+                old_baks = sorted(
+                    d for d in os.listdir(backups_root)
+                    if d.startswith("bak-") and os.path.isdir(os.path.join(backups_root, d))
+                )
+                for ob in old_baks[:-3]:
+                    shutil.rmtree(os.path.join(backups_root, ob), ignore_errors=True)
+            except OSError:
+                pass
+
+            # 2. 将暂存文件原子替换到位
+            applied = 0
+            for dirpath, _, filenames in os.walk(tx_dir):
+                for fn in filenames:
+                    src = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(src, tx_dir).replace("\\", "/")
+                    if rel.startswith("images/"):
+                        target = os.path.join(img_dir, rel[len("images/"):])
+                    else:
+                        target = os.path.join(root, rel)
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    tmp_target = target + ".tmp.%d" % os.getpid()
+                    shutil.copy2(src, tmp_target)
+                    os.replace(tmp_target, target)
+                    applied += 1
+
+            # 全量替换模式：清理不在新清单中的旧图
+            if full and manifest and isinstance(manifest.get("files"), dict):
+                keep_rels = set(manifest["files"].keys())
+                for sub in ("units", "divisions"):
+                    sub_dir = os.path.join(img_dir, sub)
+                    if not os.path.isdir(sub_dir):
+                        continue
+                    for fn in os.listdir(sub_dir):
+                        rel = "images/%s/%s" % (sub, fn)
+                        if rel not in keep_rels:
+                            try:
+                                os.remove(os.path.join(sub_dir, fn))
+                            except OSError:
+                                pass
+
+            shutil.rmtree(tx_dir, ignore_errors=True)
+
+            # 3. 热重载后端引擎与地图缓存，并向所有浏览器广播 data_version
+            if self.deck_engine is not None:
+                self.deck_engine.reload()
+            if self.ops is not None and hasattr(self.ops, "reload_meta"):
+                self.ops.reload_meta()
+            new_maps_list = load_maps_list(maps_pool)
+            type(self).maps_list = new_maps_list
+            type(self).maps = {m["code"]: m["zh"] for m in new_maps_list}
+            self.store.data_version = data_version
+            self.store.emit_custom("data_version", data_version=data_version)
+            if self.auth_db:
+                self.auth_db.log_audit(
+                    user["username"], user["role"], self._client_ip(),
+                    "data_sync", target=data_version,
+                    detail={"applied": applied, "full": full, "backup": os.path.basename(bak_dir)},
+                )
+            return self._json({
+                "ok": True,
+                "data_version": data_version,
+                "applied": applied,
+                "backup": os.path.basename(bak_dir),
+            }, user=user)
+
+        return self._json({"ok": False, "error": "未知同步动作: %s" % action}, 400, user=user)
+
     # ---------------- PATCH / DELETE 路由（超级管理员账号管理） ----------------
     def _route_patch(self):
         parts = urlsplit(self.path)
@@ -917,25 +1116,30 @@ class Handler(BaseHTTPRequestHandler):
                 _write_sse(('event: ping\ndata: {"kind":"ping","t":%d}\n\n' % int(time.time())).encode("utf-8"))
                 self.wfile.flush()
 
-    def _static(self, path):
-        root = os.path.realpath(self.static_dir)
-        rel = unquote(path)
-        if rel in ("/", ""):
-            rel = "/index.html"
-        full = os.path.realpath(os.path.join(root, rel.lstrip("/")))
+    def _serve_file_from(self, base_dir, rel_path, force_img=False):
+        root = os.path.realpath(base_dir)
+        rel = unquote(rel_path).lstrip("/")
+        if not rel:
+            return self._send(404, b"not found", "text/plain; charset=utf-8", category="static")
+        full = os.path.realpath(os.path.join(root, rel))
         if not full.startswith(root + os.sep) or not os.path.isfile(full):
             return self._send(404, b"not found", "text/plain; charset=utf-8", category="static")
         ext = os.path.splitext(full)[1].lower()
         ctype = _MIME.get(ext, "application/octet-stream")
         with open(full, "rb") as f:
             body = f.read()
-        is_img = ext in (".webp", ".png", ".svg", ".ico")
+        is_img = force_img or ext in (".webp", ".png", ".svg", ".ico", ".jpg", ".jpeg")
         cat = "images" if is_img else "static"
         extra = {}
-        # 图片与带哈希资源长期强缓存，省流量；index.html 禁缓存确保更新即时可见
-        if is_img or "/assets/" in rel:
+        if is_img or "/assets/" in ("/" + rel):
             extra["Cache-Control"] = "public, max-age=31536000, immutable"
         self._send(200, body, ctype, extra=extra, category=cat)
+
+    def _static(self, path):
+        rel = unquote(path)
+        if rel in ("/", ""):
+            rel = "/index.html"
+        self._serve_file_from(self.static_dir, rel)
 
 
 class Server(ThreadingHTTPServer):
@@ -952,12 +1156,18 @@ class Server(ThreadingHTTPServer):
 
 def serve(store, port, static_dir, maps=None, host="127.0.0.1",
           auth_db=None, ops=None, traffic=None, cookie_secure=False,
-          deck_engine=None):
+          deck_engine=None, images_dir=None, maps_list=None, data_root=None):
     """启动网页服务，返回 (服务对象, 后台线程)。"""
+    img_dir = images_dir if images_dir is not None else os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "images"
+    )
     handler = type("BoundHandler", (Handler,), {
         "store": store,
         "static_dir": static_dir,
+        "images_dir": img_dir,
+        "data_root": data_root or _ROOT,
         "maps": maps or {},
+        "maps_list": maps_list if maps_list is not None else load_maps_list(),
         "auth_db": auth_db,
         "ops": ops,
         "deck_engine": deck_engine if deck_engine is not None else DeckEngine(),
@@ -970,16 +1180,29 @@ def serve(store, port, static_dir, maps=None, host="127.0.0.1",
     return httpd, thread
 
 
-def load_maps(path=None):
-    """地图代码 -> 中文名（网页上显示用）。没有这个文件就返回空。"""
+def load_maps_list(path=None):
+    """返回完整地图列表 [{code, name, zh, mode}, ...]（供换图与轮换池页面搜索）。"""
     path = path or os.path.join(_ROOT, "data", "maps_pool.json")
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return {m["code"]: m.get("zh") or m.get("name") or m["code"]
-                for m in data.get("maps", []) if m.get("code")}
+        out = []
+        for m in data.get("maps", []):
+            if m.get("code"):
+                out.append({
+                    "code": m["code"],
+                    "name": m.get("name") or m["code"],
+                    "zh": m.get("zh") or m.get("name") or m["code"],
+                    "mode": m.get("mode") or "",
+                })
+        return out
     except (OSError, ValueError, KeyError, TypeError):
-        return {}
+        return []
+
+
+def load_maps(path=None):
+    """地图代码 -> 中文名（网页上显示用）。没有这个文件就返回空。"""
+    return {m["code"]: m["zh"] for m in load_maps_list(path)}
 
 
 # ---------------------------------------------------------------- 取数（过渡做法）
@@ -1039,29 +1262,117 @@ class ConfigSource(object):
 
 
 class DemoSource(object):
-    """假数据：不连服务器也能看界面和推送效果。"""
+    """假数据：不连服务器也能看北约/华约双列审核、实时推送、8 排卡组与单卡编辑效果。"""
 
-    def __init__(self):
+    def __init__(self, ops=None, deck_engine=None):
         self.n = 0
+        self.ops = ops
+        self.deck_engine = deck_engine
+        self.demo_decks = self._build_demo_decks(deck_engine)
+
+    @staticmethod
+    def _build_demo_decks(deck_engine):
+        if deck_engine is None:
+            return []
+        all_divs = deck_engine.list_playable_divisions()
+        nato = [d for d in all_divs if d.get("coal") == 0][:3]
+        pact = [d for d in all_divs if d.get("coal") == 1][:3]
+        paired = []
+        for i in range(max(len(nato), len(pact))):
+            if i < len(nato):
+                paired.append(nato[i])
+            if i < len(pact):
+                paired.append(pact[i])
+        out = []
+        for idx, dv in enumerate(paired):
+            cat = deck_engine.get_division_catalog(dv["id"])
+            if not cat:
+                continue
+            cards = []
+            used_cats = {}
+            for u in cat["units"]:
+                c = u["cat"]
+                if not c or used_cats.get(c, 0) >= 2:
+                    continue
+                vc = u["vet_counts"]
+                pref = (len(cards) + idx) % 4
+                xp = next((x for x in (pref, 1, 2, 0, 3) if vc[x] > 0), None)
+                if xp is None:
+                    continue
+                tid = 0
+                trans = u.get("transports")
+                if isinstance(trans, list) and trans:
+                    non_zero = [t for t in trans if t != 0]
+                    tid = non_zero[0] if non_zero else trans[0]
+                cards.append({"uid": u["uid"], "tid": tid, "xp": xp})
+                used_cats[c] = used_cats.get(c, 0) + 1
+                if len(cards) >= 10:
+                    break
+            res = deck_engine.validate_and_encode(dv["id"], cards)
+            if res.get("ok"):
+                out.append((dv["id"], dv["coal"], res["deck_code"]))
+        return out
 
     def fetch(self):
         self.n += 1
-        names = ["alice", "bob", "carol", "dave", "erin"]
-        count = 1 + (self.n // 3) % 6
-        players = [{"id": str(i), "name": names[i % 5], "level": 10 + i, "elo": 1400 + 37 * i,
-                    "division": 408, "coalition": 1 + i % 2, "ready": i % 2 == 0}
-                   for i in range(count)]
-        maps = ["_4x2_DarkStream_10vs10_CONQ", "_2x2_Hesse_1vs1_CONQ_DUEL"]
+        roster = [
+            ("10001", "Vanguard_Alpha", 32, 1685, True),
+            ("10002", "Kestrel_CN", 24, 1510, True),
+            ("10003", "IronWolf_88", 19, 1390, False),
+            ("10004", "RedBanner_SU", 41, 1740, True),
+            ("10005", "VolgaStorm", 28, 1545, False),
+            ("10006", "Bastion_DDR", 16, 1425, True),
+        ]
+        # 周期轻微变化 1 名玩家状态以便演示实时 SSE，但默认保持 3v3 双列对比饱满
+        active = roster if (self.n // 12) % 2 == 0 else roster[:5]
+        guard_cfg = self.ops.get_guard("warno-server1") if self.ops is not None else {}
+        banned_ids = {b["id"] for b in (guard_cfg.get("banned") or []) if isinstance(b, dict)}
+
+        players = []
+        raw_players = []
+        for i, (pid, pname, lv, elo, rdy) in enumerate(active):
+            if self.demo_decks:
+                # 偶数位北约，奇数位华约
+                want_coal = i % 2
+                pool = [d for d in self.demo_decks if d[1] == want_coal] or self.demo_decks
+                did, coal, code = pool[(i // 2) % len(pool)]
+            else:
+                did, coal, code = (408, i % 2, "")
+            if self.ops is not None:
+                for ex in self.ops.list_online_players_raw("warno-server1"):
+                    if str(ex.get("id")) == pid and ex.get("deck"):
+                        code = ex["deck"]
+                        break
+            hits = 0
+            if self.deck_engine and code and banned_ids:
+                dec = self.deck_engine.decode_deck(code, banned_ids=banned_ids)
+                if dec.get("ok"):
+                    hits = int(dec.get("hits") or 0)
+                    did = dec.get("division", did)
+            p = {
+                "id": pid, "name": pname, "level": lv, "elo": elo,
+                "division": did, "coalition": coal, "ready": rdy, "hits": hits,
+            }
+            players.append(p)
+            raw_players.append(dict(p, deck=code))
+        if self.ops is not None:
+            self.ops.set_room_players("warno-server1", raw_players)
+        maps = ["_4x2_DarkStream_10vs10_CONQ", "_2x2_Hesse_2vs2_CONQ", "_2x3_Death_Row_2vs2_CONQ"]
         rooms = []
         for c in range(1, 4):
             rooms.append({
                 "id": "demo/warno-server%d" % c, "site": "演示", "container": "warno-server%d" % c,
-                "name": "演示房间 %d" % c, "map": maps[(self.n // 8 + c) % 2], "phase": "等待玩家",
-                "phase_key": "lobby", "running": True, "log_ok": True, "players_max": 20,
-                "players_online": len(players) if c == 1 else 0, "source": "rcon",
+                "name": "WARNO 战术房 #%d" % c, "map": maps[(self.n // 20 + c) % len(maps)],
+                "phase": "等待玩家" if c != 2 else "对局进行中",
+                "phase_key": "lobby" if c != 2 else "playing",
+                "running": True, "log_ok": True, "players_max": 20,
+                "players_online": len(players) if c == 1 else (4 if c == 2 else 0),
+                "source": "log",
                 "checked_at": time.time(), "updated_at": time.time(),
-                "players": players if c == 1 else [],
+                "players": players if c == 1 else (players[:4] if c == 2 else []),
             })
+        if self.ops is not None:
+            self.ops.set_room_players("warno-server2", raw_players[:4])
         return {"演示": rooms}, {"演示": {"ok": True, "error": "", "rooms": 3,
                                         "latency_ms": 12, "at": time.time()}}
 
@@ -1098,6 +1409,7 @@ def main(argv=None):
 
     store = Store(rich_events=True)
     auth_db = _auth.AuthDB(a.db) if a.db else None
+    deck_engine = DeckEngine()
     ops = None
     if a.demo:
         from web.ops_bridge import DemoOpsBackend
@@ -1106,8 +1418,9 @@ def main(argv=None):
     httpd, _ = serve(
         store, a.port, static_dir, maps=load_maps(), host=a.bind,
         auth_db=auth_db, ops=ops, cookie_secure=a.secure_cookie,
+        deck_engine=deck_engine,
     )
-    source = DemoSource() if a.demo else ConfigSource(a.config)
+    source = DemoSource(ops=ops, deck_engine=deck_engine) if a.demo else ConfigSource(a.config)
     threading.Thread(target=run_poller, args=(store, source, a.interval), daemon=True).start()
     url = "http://%s:%d/" % (a.bind, httpd.server_address[1])
     print("网页版服务端 v%s 已启动：%s   按 Ctrl+C 停止" % (VERSION, url))

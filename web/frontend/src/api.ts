@@ -1,0 +1,270 @@
+import type {
+  AuditLogItem,
+  AuthMeResponse,
+  DecodedDeck,
+  DivisionCatalog,
+  DivisionSummary,
+  GuardConfig,
+  GuardUnit,
+  MapItem,
+  PermKey,
+  RconHistoryItem,
+  RoleKey,
+  Snapshot,
+  TrafficSnapshot,
+  UnitBrief,
+  UserInfo,
+} from "./types";
+
+export class ApiError extends Error {
+  status: number;
+  retryAfter?: number;
+  details?: unknown;
+  constructor(message: string, status: number, retryAfter?: number, details?: unknown) {
+    super(message);
+    this.status = status;
+    this.retryAfter = retryAfter;
+    this.details = details;
+  }
+}
+
+let onUnauthorized: (() => void) | null = null;
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  onUnauthorized = fn;
+}
+
+async function req<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    ...(init.headers as Record<string, string> | undefined),
+  };
+  if (init.body !== undefined && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
+  const resp = await fetch(url, {
+    credentials: "same-origin",
+    cache: "no-store",
+    ...init,
+    headers,
+  });
+  let data: any = null;
+  try {
+    data = await resp.json();
+  } catch {
+    data = null;
+  }
+  if (!resp.ok) {
+    if (resp.status === 401 && onUnauthorized && !url.startsWith("/api/auth/login")) {
+      onUnauthorized();
+    }
+    const retryAfter = resp.headers.get("Retry-After");
+    const msg =
+      (data && (data.error || (Array.isArray(data.errors) ? data.errors.join("；") : ""))) ||
+      `请求失败 (${resp.status})`;
+    throw new ApiError(msg, resp.status, retryAfter ? Number(retryAfter) : undefined, data);
+  }
+  return data as T;
+}
+
+export const api = {
+  authMe: () => req<AuthMeResponse>("/api/auth/me"),
+  login: (username: string, password: string) =>
+    req<{ ok: boolean; user: UserInfo }>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => req<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
+
+  hello: () =>
+    req<{
+      ok: boolean;
+      protocol: number;
+      version: string;
+      seq: number;
+      snapshot: Snapshot;
+      maps: Record<string, string>;
+      user: UserInfo | null;
+    }>("/api/hello"),
+
+  poll: (since: number) =>
+    req<{ ok: boolean; events?: any[]; snapshot?: Snapshot; last_seq: number }>(
+      `/api/poll?since=${encodeURIComponent(String(since))}`
+    ),
+
+  metaMaps: () => req<{ ok: boolean; maps: MapItem[] }>("/api/meta/maps"),
+  metaUnits: () => req<{ ok: boolean; units: UnitBrief[] }>("/api/meta/units"),
+
+  divisions: () => req<{ ok: boolean; divisions: DivisionSummary[] }>("/api/deck/divisions"),
+  divisionCatalog: (divId: number) =>
+    req<{ ok: boolean; division: DivisionCatalog }>(`/api/deck/divisions/${divId}`),
+  decodeDeck: (code: string, banned_ids?: number[]) =>
+    req<DecodedDeck>("/api/deck/decode", {
+      method: "POST",
+      body: JSON.stringify({ code, banned_ids }),
+    }),
+  validateDeck: (payload: {
+    division: number;
+    cards: Array<{ uid: number; tid: number; xp: number }>;
+    version?: number;
+    modded?: number;
+    tail?: string;
+  }) =>
+    req<{
+      ok: boolean;
+      deck_code?: string;
+      errors?: string[];
+      ap_used: number;
+      ap_max: number;
+      cat_slots: Record<string, number>;
+      cat_ap: Record<string, number>;
+      card_count?: number;
+    }>("/api/deck/validate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // 房间操作
+  getPlayerDeck: (room: string, playerId: string) =>
+    req<{
+      ok: boolean;
+      room: string;
+      player_id: string;
+      name: string;
+      division: number | null;
+      coalition: number | null;
+      deck_code: string;
+    }>(`/api/rooms/${encodeURIComponent(room)}/deck/${encodeURIComponent(playerId)}`),
+
+  pushDeck: (room: string, player_id: string, deck_code: string) =>
+    req<{ ok: boolean; command: string; reply: string }>(
+      `/api/rooms/${encodeURIComponent(room)}/deck-push`,
+      { method: "POST", body: JSON.stringify({ player_id, deck_code }) }
+    ),
+
+  kick: (room: string, player_id: string) =>
+    req<{ ok: boolean; command: string; reply: string }>(
+      `/api/rooms/${encodeURIComponent(room)}/kick`,
+      { method: "POST", body: JSON.stringify({ player_id }) }
+    ),
+
+  switchSide: (room: string, player_id: string, alliance: 0 | 1) =>
+    req<{ ok: boolean; command: string; reply: string }>(
+      `/api/rooms/${encodeURIComponent(room)}/switch-side`,
+      { method: "POST", body: JSON.stringify({ player_id, alliance }) }
+    ),
+
+  rename: (room: string, player_id: string, name: string) =>
+    req<{ ok: boolean; command: string; reply: string }>(
+      `/api/rooms/${encodeURIComponent(room)}/rename`,
+      { method: "POST", body: JSON.stringify({ player_id, name }) }
+    ),
+
+  ban: (room: string, player_id: string, hours: number, rooms: string[]) =>
+    req<{ ok: boolean; command: string; reply: string }>(
+      `/api/rooms/${encodeURIComponent(room)}/ban`,
+      { method: "POST", body: JSON.stringify({ player_id, hours, rooms }) }
+    ),
+
+  unban: (room: string, player_id: string, rooms: string[]) =>
+    req<{ ok: boolean; command: string; reply: string }>(
+      `/api/rooms/${encodeURIComponent(room)}/unban`,
+      { method: "POST", body: JSON.stringify({ player_id, rooms }) }
+    ),
+
+  getBans: (room: string) =>
+    req<{ ok: boolean; room: string; bans: Record<string, string> }>(
+      `/api/rooms/${encodeURIComponent(room)}/bans`
+    ),
+
+  changeMap: (room: string, map: string) =>
+    req<{ ok: boolean; command: string; reply: string }>(
+      `/api/rooms/${encodeURIComponent(room)}/map`,
+      { method: "POST", body: JSON.stringify({ map }) }
+    ),
+
+  setRotation: (room: string, maps: string[]) =>
+    req<{ ok: boolean; count: number; note?: string }>(
+      `/api/rooms/${encodeURIComponent(room)}/rotation`,
+      { method: "POST", body: JSON.stringify({ maps }) }
+    ),
+
+  applySetting: (room: string, key: string, value: string | number) =>
+    req<{ ok: boolean; command: string; reply: string; persisted: boolean }>(
+      `/api/rooms/${encodeURIComponent(room)}/setting`,
+      { method: "POST", body: JSON.stringify({ key, value }) }
+    ),
+
+  restartRoom: (room: string) =>
+    req<{ ok: boolean; results?: Record<string, string> }>(
+      `/api/rooms/${encodeURIComponent(room)}/restart`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+
+  getGuard: (room: string) =>
+    req<GuardConfig>(`/api/rooms/${encodeURIComponent(room)}/guard`),
+
+  saveGuard: (room: string, enabled: boolean, banned: GuardUnit[]) =>
+    req<GuardConfig>(`/api/rooms/${encodeURIComponent(room)}/guard`, {
+      method: "POST",
+      body: JSON.stringify({ enabled, banned }),
+    }),
+
+  rcon: (room: string, command: string) =>
+    req<{ ok: boolean; command: string; reply: string }>(
+      `/api/rooms/${encodeURIComponent(room)}/rcon`,
+      { method: "POST", body: JSON.stringify({ command }) }
+    ),
+
+  // 超级管理员接口
+  listUsers: () => req<{ ok: boolean; users: UserInfo[] }>("/api/admin/users"),
+  createUser: (payload: {
+    username: string;
+    password: string;
+    display_name?: string;
+    role: RoleKey;
+    permissions: PermKey[];
+    allowed_rooms: string[];
+    enabled?: boolean;
+  }) => req<{ ok: boolean; user: UserInfo }>("/api/admin/users", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  }),
+  updateUser: (
+    username: string,
+    payload: Partial<{
+      display_name: string;
+      role: RoleKey;
+      permissions: PermKey[];
+      allowed_rooms: string[];
+      enabled: boolean;
+      password: string;
+    }>
+  ) =>
+    req<{ ok: boolean; user: UserInfo }>(`/api/admin/users/${encodeURIComponent(username)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteUser: (username: string) =>
+    req<{ ok: boolean; deleted: string }>(`/api/admin/users/${encodeURIComponent(username)}`, {
+      method: "DELETE",
+    }),
+
+  auditLogs: (params: { username?: string; action?: string; room?: string; limit?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (params.username) q.set("username", params.username);
+    if (params.action) q.set("action", params.action);
+    if (params.room) q.set("room", params.room);
+    if (params.limit) q.set("limit", String(params.limit));
+    return req<{ ok: boolean; items: AuditLogItem[] }>(`/api/admin/audit?${q.toString()}`);
+  },
+
+  rconHistory: (params: { username?: string; room?: string; source?: string; limit?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (params.username) q.set("username", params.username);
+    if (params.room) q.set("room", params.room);
+    if (params.source) q.set("source", params.source);
+    if (params.limit) q.set("limit", String(params.limit));
+    return req<{ ok: boolean; items: RconHistoryItem[] }>(`/api/admin/rcon-history?${q.toString()}`);
+  },
+
+  traffic: () => req<{ ok: boolean; traffic: TrafficSnapshot }>("/api/admin/traffic"),
+};

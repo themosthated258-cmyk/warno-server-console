@@ -340,6 +340,124 @@ class TestWebV2EndToEnd(unittest.TestCase):
         self.assertEqual(snap_obj.get("seq"), 2)
         self.assertIn("sites", snap_obj.get("snapshot", {}))
 
+    def test_meta_endpoints_and_atomic_data_sync(self):
+        import base64
+        import hashlib
+        import shutil
+        from web.deck_engine import DeckEngine
+
+        sync_root = os.path.join(self.tmp.name, "sync_root")
+        meta_dir = os.path.join(sync_root, "meta")
+        data_dir = os.path.join(sync_root, "data")
+        img_dir = os.path.join(sync_root, "web", "images")
+        os.makedirs(meta_dir, exist_ok=True)
+        os.makedirs(data_dir, exist_ok=True)
+        os.makedirs(os.path.join(img_dir, "units"), exist_ok=True)
+
+        # 复制真实 meta 作为初始态，避免影响仓库真实目录
+        real_meta = os.path.join(ROOT, "meta")
+        for fn in os.listdir(real_meta):
+            if fn.endswith(".json"):
+                shutil.copy2(os.path.join(real_meta, fn), os.path.join(meta_dir, fn))
+        with open(os.path.join(data_dir, "maps_pool.json"), "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "maps": [{"code": "_test_map", "name": "TEST", "zh": "测试图", "mode": "CONQ"}]}, f)
+
+        store2 = W.Store(rich_events=True)
+        eng2 = DeckEngine(meta_dir=meta_dir)
+        port2 = _free_port()
+        h2, _ = W.serve(
+            store2, port2, static_dir=self.static,
+            auth_db=self.db, ops=self.ops, deck_engine=eng2,
+            images_dir=img_dir, data_root=sync_root,
+            maps_list=W.load_maps_list(os.path.join(data_dir, "maps_pool.json")),
+        )
+        try:
+            owner = _Client(port2)
+            owner.req("POST", "/api/auth/login", {"username": "2779304136", "password": "OwnerSecret#1"})
+            owner.req("POST", "/api/admin/users", {
+                "username": "viewer_sync",
+                "password": "ViewerPass#1",
+                "role": "viewer",
+                "permissions": ["view"],
+                "allowed_rooms": ["*"],
+            })
+            viewer = _Client(port2)
+            viewer.req("POST", "/api/auth/login", {"username": "viewer_sync", "password": "ViewerPass#1"})
+
+            # 1. /api/meta/units 与 /api/meta/maps 可读
+            st, _, ures = owner.req("GET", "/api/meta/units")
+            self.assertEqual(st, 200)
+            self.assertGreater(len(ures["units"]), 100)
+            st, _, mres = owner.req("GET", "/api/meta/maps")
+            self.assertEqual(st, 200)
+            self.assertEqual(mres["maps"][0]["zh"], "测试图")
+
+            # 2. 非超管调用 data-sync 必须 403
+            st, _, _ = viewer.req("POST", "/api/admin/data-sync", {"action": "begin"})
+            self.assertEqual(st, 403)
+
+            # 3. begin -> upload 校验 SHA-256（错误哈希被拒绝）-> 正确哈希上传 -> commit
+            st, _, bres = owner.req("POST", "/api/admin/data-sync", {"action": "begin"})
+            self.assertEqual(st, 200)
+            tx_id = bres["tx_id"]
+
+            new_maps = json.dumps({"version": 2, "maps": [{"code": "_new_map", "name": "NEW", "zh": "新图", "mode": "CONQ"}]}, ensure_ascii=False).encode("utf-8")
+            bad_st, _, _ = owner.req("POST", "/api/admin/data-sync", {
+                "action": "upload",
+                "tx_id": tx_id,
+                "files": [{
+                    "path": "data/maps_pool.json",
+                    "sha256": "0" * 64,
+                    "content_b64": base64.b64encode(new_maps).decode("ascii"),
+                }],
+            })
+            self.assertEqual(bad_st, 400)
+
+            good_sha = hashlib.sha256(new_maps).hexdigest()
+            fake_webp = b"RIFF\x00\x00\x00\x00WEBP"
+            webp_sha = hashlib.sha256(fake_webp).hexdigest()
+            st, _, ures2 = owner.req("POST", "/api/admin/data-sync", {
+                "action": "upload",
+                "tx_id": tx_id,
+                "files": [
+                    {
+                        "path": "data/maps_pool.json",
+                        "sha256": good_sha,
+                        "content_b64": base64.b64encode(new_maps).decode("ascii"),
+                    },
+                    {
+                        "path": "images/units/99999.webp",
+                        "sha256": webp_sha,
+                        "content_b64": base64.b64encode(fake_webp).decode("ascii"),
+                    },
+                ],
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(ures2["written"], 2)
+
+            st, _, cres = owner.req("POST", "/api/admin/data-sync", {
+                "action": "commit",
+                "tx_id": tx_id,
+                "data_version": "r999999-test1234",
+                "full": False,
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(cres["data_version"], "r999999-test1234")
+            self.assertEqual(store2.data_version, "r999999-test1234")
+            self.assertTrue(os.path.isfile(os.path.join(img_dir, "units", "99999.webp")))
+
+            # 热重载后 /api/meta/maps 立即返回新地图
+            st, _, mres2 = owner.req("GET", "/api/meta/maps")
+            self.assertEqual(st, 200)
+            self.assertEqual(mres2["maps"][0]["zh"], "新图")
+
+            # SSE 事件队列已广播 data_version
+            evs, _ = store2.events_after(0)
+            self.assertTrue(any(e["kind"] == "data_version" and e["data_version"] == "r999999-test1234" for e in evs))
+        finally:
+            h2.shutdown()
+            h2.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

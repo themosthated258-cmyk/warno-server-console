@@ -1,15 +1,27 @@
 {
   "name": "warno-web-frontend",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "WARNO 控制器网页版（只读看板）的界面代码",
+  "description": "WARNO 控制器网页版 v2（Vue 3 + TypeScript + Tailwind CSS + Vite）",
   "type": "module",
   "scripts": {
-    "build": "tsc && node -e \"require('fs').copyFileSync('src/app.css','../static/app.css')\"",
-    "test": "node --test"
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run"
   },
   "license": "UNLICENSED",
+  "dependencies": {
+    "lucide-vue-next": "^0.511.0",
+    "vue": "^3.5.13"
+  },
   "devDependencies": {
-    "typescript": "^5.9.3"
+    "@tailwindcss/vite": "^4.1.4",
+    "@vitejs/plugin-vue": "^5.2.3",
+    "tailwindcss": "^4.1.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.2",
+    "vitest": "^3.1.2",
+    "vue-tsc": "^2.2.8"
   }
 }

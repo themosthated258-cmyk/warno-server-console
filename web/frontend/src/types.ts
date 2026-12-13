@@ -1,0 +1,259 @@
+export type RoleKey = "superadmin" | "admin" | "moderator" | "viewer";
+
+export type PermKey =
+  | "view"
+  | "moderate"
+  | "ban"
+  | "room_ops"
+  | "guard"
+  | "deck_edit"
+  | "rcon";
+
+export interface UserInfo {
+  username: string;
+  display_name: string;
+  role: RoleKey;
+  role_label?: string;
+  permissions: PermKey[];
+  allowed_rooms: string[];
+  enabled: boolean;
+  created_at?: number;
+  created_by?: string;
+  last_login_at?: number | null;
+}
+
+export interface AuthMeResponse {
+  ok: boolean;
+  auth_enabled: boolean;
+  user: UserInfo | null;
+  role_labels?: Record<RoleKey, string>;
+  permission_labels?: Record<PermKey, string>;
+  role_defaults?: Record<RoleKey, PermKey[]>;
+}
+
+export interface Player {
+  id: string;
+  name: string;
+  level: number | null;
+  elo: number | null;
+  division: number | null;
+  coalition: number | null;
+  ready: boolean;
+  hits?: number | null;
+}
+
+export interface Room {
+  id: string;
+  site: string;
+  container: string;
+  name: string;
+  map: string;
+  phase: string;
+  phase_key: string | number | null;
+  running: boolean;
+  log_ok: boolean;
+  players_max: number;
+  players_online: number;
+  source: string;
+  checked_at: number | null;
+  updated_at: number;
+  players: Player[];
+}
+
+export interface SiteStatus {
+  ok: boolean;
+  error: string;
+  rooms?: number;
+  latency_ms: number | null;
+  at: number;
+}
+
+export interface Snapshot {
+  seq: number;
+  sites: Record<string, Room[]>;
+  status: Record<string, SiteStatus>;
+  updated_at: number | null;
+  data_version?: string;
+}
+
+export interface Ev {
+  seq: number;
+  kind: string;
+  at: number;
+  site?: string;
+  room?: string;
+  player?: Player;
+  frm?: string;
+  to?: string;
+  reason?: string;
+  snapshot?: Snapshot;
+  room_data?: Room;
+  running?: boolean;
+  log_ok?: boolean;
+  status?: SiteStatus;
+  enabled?: boolean;
+  banned?: GuardUnit[];
+  data_version?: string;
+}
+
+export interface MapItem {
+  code: string;
+  name: string;
+  zh: string;
+  mode: string;
+}
+
+export interface UnitBrief {
+  id: number;
+  name: string;
+  cat: string;
+  cat_label: string;
+  price: number | null;
+}
+
+export interface GuardUnit {
+  id: number;
+  name: string;
+}
+
+export interface GuardConfig {
+  ok: boolean;
+  room: string;
+  enabled: boolean;
+  banned: GuardUnit[];
+  rescan?: {
+    scanned: number;
+    pushed: Array<{ id: string; name: string; removed?: number }>;
+    skipped: Array<{ id: string; name: string; reason: string }>;
+    errors: Array<{ id: string; name: string; error: string }>;
+  };
+}
+
+export interface DivisionSummary {
+  id: number;
+  name: string;
+  zh: string;
+  country: string;
+  coal: number | null;
+  coal_label: string;
+  max_ap: number;
+}
+
+export interface CategoryRule {
+  key: string;
+  label: string;
+  slot_costs: number[];
+  max_slots: number;
+}
+
+export interface DivisionUnit {
+  uid: number;
+  descriptor: string;
+  name: string;
+  cat: string;
+  cat_label: string;
+  price: number | null;
+  base_n: number | null;
+  mult: number[];
+  vet_counts: [number, number, number, number];
+  max_cards: number | null;
+  transports: number[] | null;
+}
+
+export interface DivisionCatalog {
+  id: number;
+  name: string;
+  zh: string;
+  country: string;
+  coal: number | null;
+  coal_label: string;
+  playable: boolean;
+  max_ap: number;
+  categories: CategoryRule[];
+  units: DivisionUnit[];
+}
+
+export interface DecodedCard {
+  index: number;
+  uid: number;
+  descriptor: string;
+  name: string;
+  cat: string;
+  cat_label: string;
+  price: number | null;
+  xp: 0 | 1 | 2 | 3;
+  xp_label: string;
+  qty: number | null;
+  slot_cost: number;
+  tid: number;
+  tname: string;
+  tprice: number | null;
+  hit: boolean;
+  hit_reason: string;
+}
+
+export interface DecodedDeck {
+  ok: boolean;
+  error?: string;
+  code: string;
+  version: number;
+  modded: number;
+  division: number;
+  div_name: string;
+  div_zh: string;
+  country: string;
+  coal: number | null;
+  coal_label: string;
+  playable: boolean;
+  complex_tail: boolean;
+  ap_used: number;
+  ap_max: number;
+  cat_slots: Record<string, number>;
+  cat_ap: Record<string, number>;
+  hits: number;
+  cards: DecodedCard[];
+}
+
+export interface AuditLogItem {
+  id: number;
+  ts: number;
+  username: string;
+  role: string;
+  ip: string;
+  action: string;
+  room: string;
+  target: string;
+  detail: string;
+  ok: number;
+  result: string;
+}
+
+export interface RconHistoryItem {
+  id: number;
+  ts: number;
+  username: string;
+  role: string;
+  ip: string;
+  room: string;
+  command: string;
+  reply: string;
+  source: string;
+  ok: number;
+}
+
+export interface TrafficSnapshot {
+  started_at: number;
+  uptime_s: number;
+  total_bytes: number;
+  total_mb: number;
+  total_requests: number;
+  today_bytes: number;
+  today_mb: number;
+  month_bytes: number;
+  month_mb: number;
+  budget_gb: number;
+  month_pct: number;
+  by_category: Record<string, number>;
+  by_user: Record<string, { bytes: number; requests: number }>;
+  by_day: Record<string, number>;
+}

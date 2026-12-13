@@ -31,6 +31,7 @@ tests/_名单诊断.txt
 build/
 dist/
 
-# 网页开发工具
+# 网页开发工具与提取图片（由 tools/sync_game_data.py 生成推送，不入库）
 node_modules/
 web/frontend/package-lock.json
+web/images/

@@ -1,77 +1,17 @@
-// 网页版只读看板的数据逻辑（不碰界面，方便单独测试）。
-// 和 web/warno_web.py 约定：
-//   快照 = { seq, sites: { 服务器名: [房间] }, status, updated_at }
-//   事件 = { seq, kind, at, ... }，kind 取值：snapshot / join / leave / map / phase / ping
+import type { Ev, Player, Room, SiteStatus, Snapshot } from "./types";
 
 export const PROTOCOL = 1;
-
-export interface Player {
-  id: string;
-  name: string;
-  level: number | null;
-  elo: number | null;
-  division: number | null;
-  coalition: number | null;
-  ready: boolean;
-}
-
-export interface Room {
-  id: string;
-  site: string;
-  container: string;
-  name: string;
-  map: string;
-  phase: string;
-  phase_key: string | number | null;
-  running: boolean;
-  log_ok: boolean;
-  players_max: number;
-  players_online: number;
-  source: string;
-  checked_at: number | null;
-  updated_at: number;
-  players: Player[];
-}
-
-export interface SiteStatus {
-  ok: boolean;
-  error: string;
-  rooms?: number;
-  latency_ms: number | null;
-  at: number;
-}
-
-export interface Snapshot {
-  seq: number;
-  sites: Record<string, Room[]>;
-  status: Record<string, SiteStatus>;
-  updated_at: number | null;
-}
-
-export interface Ev {
-  seq: number;
-  kind: string;
-  at: number;
-  site?: string;
-  room?: string;
-  player?: Player;
-  frm?: string;
-  to?: string;
-  reason?: string;
-  snapshot?: Snapshot;
-}
+export const LOG_MAX = 120;
 
 export interface State {
   seq: number;
   sites: Record<string, Room[]>;
   status: Record<string, SiteStatus>;
   updated_at: number | null;
+  data_version: string;
   log: Ev[];
-  // 收到了关于某个房间的消息，但手上的数据里没有这个房间：需要重新拿全量快照
   needSnapshot: boolean;
 }
-
-export const LOG_MAX = 100;
 
 export function fromSnapshot(s: Snapshot): State {
   return {
@@ -79,6 +19,7 @@ export function fromSnapshot(s: Snapshot): State {
     sites: s.sites || {},
     status: s.status || {},
     updated_at: s.updated_at ?? null,
+    data_version: s.data_version || "v1",
     log: [],
     needSnapshot: false,
   };
@@ -100,43 +41,104 @@ function patchRoom(state: State, site: string, room: string, change: (r: Room) =
   };
 }
 
-/** 把一条事件用到当前数据上，返回新的状态。序号不往前跳的事件直接忽略。 */
+/** 将一条 SSE / 轮询事件合并到前端唯一状态树，序号未递增的事件直接忽略。 */
 export function applyEvent(state: State, ev: Ev): State {
   if (ev.kind === "snapshot" && ev.snapshot) {
     return { ...fromSnapshot(ev.snapshot), log: state.log };
   }
   if (ev.kind === "ping") return state;
   if (typeof ev.seq === "number" && ev.seq <= state.seq) return state;
-  let next: State = { ...state, seq: typeof ev.seq === "number" ? ev.seq : state.seq };
-  if (ev.kind === "join" || ev.kind === "leave") {
+
+  let next: State = {
+    ...state,
+    seq: typeof ev.seq === "number" ? ev.seq : state.seq,
+    updated_at: ev.at || state.updated_at,
+  };
+
+  if (ev.kind === "data_version" && ev.data_version) {
+    next = { ...next, data_version: ev.data_version };
+    return { ...next, log: [...next.log, ev].slice(-LOG_MAX) };
+  }
+
+  if (ev.kind === "room_upsert" && ev.site && ev.room_data) {
+    const cur = next.sites[ev.site] || [];
+    const exists = cur.some((r) => r.container === ev.room_data!.container);
+    const updated = exists
+      ? cur.map((r) => (r.container === ev.room_data!.container ? ev.room_data! : r))
+      : [...cur, ev.room_data].sort((a, b) => a.container.localeCompare(b.container));
+    next = { ...next, sites: { ...next.sites, [ev.site]: updated } };
+    return { ...next, log: [...next.log, ev].slice(-LOG_MAX) };
+  }
+
+  if (ev.kind === "room_remove" && ev.site && ev.room) {
+    const cur = next.sites[ev.site] || [];
+    next = { ...next, sites: { ...next.sites, [ev.site]: cur.filter((r) => r.container !== ev.room) } };
+    return { ...next, log: [...next.log, ev].slice(-LOG_MAX) };
+  }
+
+  if (ev.kind === "site_status" && ev.site && ev.status) {
+    next = { ...next, status: { ...next.status, [ev.site]: ev.status } };
+    return { ...next, log: [...next.log, ev].slice(-LOG_MAX) };
+  }
+
+  if (ev.kind === "guard_update") {
+    return { ...next, log: [...next.log, ev].slice(-LOG_MAX) };
+  }
+
+  if (ev.kind === "join" || ev.kind === "leave" || ev.kind === "player_update") {
     const room = findRoom(next, ev.site, ev.room);
     if (!room || !ev.player) {
       next.needSnapshot = true;
     } else if (ev.kind === "join") {
-      if (!room.players.some((p) => p.id === ev.player!.id && p.name === ev.player!.name)) {
+      const sameKey = (p: Player) => (p.id && ev.player!.id ? p.id === ev.player!.id : p.name === ev.player!.name);
+      if (!room.players.some(sameKey)) {
         next = patchRoom(next, ev.site!, ev.room!, (r) => ({
           ...r,
           players: [...r.players, ev.player!],
           players_online: r.players.length + 1,
         }));
       }
-    } else {
+    } else if (ev.kind === "leave") {
+      const sameKey = (p: Player) => (p.id && ev.player!.id ? p.id === ev.player!.id : p.name === ev.player!.name);
       next = patchRoom(next, ev.site!, ev.room!, (r) => {
-        const players = r.players.filter((p) => !(p.id === ev.player!.id && p.name === ev.player!.name));
+        const players = r.players.filter((p) => !sameKey(p));
         return { ...r, players, players_online: players.length };
       });
+    } else {
+      const sameKey = (p: Player) => (p.id && ev.player!.id ? p.id === ev.player!.id : p.name === ev.player!.name);
+      next = patchRoom(next, ev.site!, ev.room!, (r) => ({
+        ...r,
+        players: r.players.map((p) => (sameKey(p) ? { ...p, ...ev.player! } : p)),
+      }));
+      // 玩家改名/准备/换师不刷屏动态栏
+      return next;
     }
-  } else if (ev.kind === "map" || ev.kind === "phase") {
+  } else if (ev.kind === "map" || ev.kind === "phase" || ev.kind === "room_status") {
     const room = findRoom(next, ev.site, ev.room);
     if (!room) {
       next.needSnapshot = true;
     } else {
-      next = patchRoom(next, ev.site!, ev.room!, (r) =>
-        ev.kind === "map" ? { ...r, map: String(ev.to ?? "") } : { ...r, phase: String(ev.to ?? "") },
-      );
+      next = patchRoom(next, ev.site!, ev.room!, (r) => {
+        if (ev.kind === "map") return { ...r, map: String(ev.to ?? "") };
+        if (ev.kind === "phase") return { ...r, phase: String(ev.to ?? "") };
+        return {
+          ...r,
+          running: typeof ev.running === "boolean" ? ev.running : r.running,
+          log_ok: typeof ev.log_ok === "boolean" ? ev.log_ok : r.log_ok,
+        };
+      });
     }
   }
+
   return { ...next, log: [...next.log, ev].slice(-LOG_MAX) };
+}
+
+export function allRooms(state: State): Room[] {
+  const out: Room[] = [];
+  for (const rooms of Object.values(state.sites)) {
+    for (const r of rooms) out.push(r);
+  }
+  return out;
 }
 
 export function onlineTotal(state: State): number {
@@ -147,26 +149,40 @@ export function onlineTotal(state: State): number {
   return n;
 }
 
-/** 把一条事件说成一句人话。 */
 export function describe(ev: Ev, maps: Record<string, string> = {}): string {
   const who = ev.player ? ev.player.name : "";
   const mapName = (code: string) => maps[code] || code || "未知地图";
   switch (ev.kind) {
     case "join":
-      return `${who} 进房`;
+      return `${who} 进入房间`;
     case "leave":
-      return `${who} 出房${ev.reason ? "（" + ev.reason + "）" : ""}`;
+      return `${who} 离开房间${ev.reason ? `（${ev.reason}）` : ""}`;
     case "map":
-      return `换图：${mapName(String(ev.to ?? ""))}`;
+      return `切换地图：${mapName(String(ev.to ?? ""))}`;
     case "phase":
-      return `阶段：${ev.frm || "—"} → ${ev.to || "—"}`;
+      return `阶段变化：${ev.frm || "?"} → ${ev.to || "?"}`;
+    case "room_status":
+      return ev.running ? "房间容器已上线" : "房间容器已停止";
+    case "guard_update":
+      return `卡组保安规则已更新（${ev.enabled ? "已开启" : "已关闭"}，禁卡 ${ev.banned?.length ?? 0} 项）`;
+    case "data_version":
+      return `游戏数据已热更新（${ev.data_version}）`;
+    case "site_status":
+      return `节点 ${ev.site || ""} 状态：${ev.status?.ok ? "正常" : "异常"}`;
     default:
-      return ev.kind;
+      return ev.kind || "";
   }
 }
 
 export function clock(ms: number): string {
   const d = new Date(ms);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }

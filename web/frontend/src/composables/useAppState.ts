@@ -1,0 +1,386 @@
+import { computed, reactive, ref } from "vue";
+import { api, setUnauthorizedHandler } from "../api";
+import { allRooms, applyEvent, fromSnapshot, onlineTotal, type State } from "../model";
+import type {
+  DivisionSummary,
+  Ev,
+  MapItem,
+  PermKey,
+  RoleKey,
+  Room,
+  UnitBrief,
+  UserInfo,
+} from "../types";
+
+export interface ToastItem {
+  id: number;
+  text: string;
+  type: "success" | "error" | "info";
+}
+
+export type NavTab = "rooms" | "players" | "maps" | "settings" | "guard" | "rcon" | "admin";
+
+const ROLE_LABELS_DEFAULT: Record<RoleKey, string> = {
+  superadmin: "超级管理员",
+  admin: "管理员",
+  moderator: "协管员",
+  viewer: "观察员",
+};
+
+const PERM_LABELS_DEFAULT: Record<PermKey, string> = {
+  view: "只读看板与卡组查看",
+  moderate: "踢出 / 跳边 / 改名",
+  ban: "封禁 / 解封管理",
+  room_ops: "换图 / 设置 / 重启房间",
+  guard: "卡组保安黑名单",
+  deck_edit: "实时卡组编辑推送",
+  rcon: "RCON 控制台指令",
+};
+
+const ROLE_DEFAULTS_FALLBACK: Record<RoleKey, PermKey[]> = {
+  superadmin: ["view", "moderate", "ban", "room_ops", "guard", "deck_edit", "rcon"],
+  admin: ["view", "moderate", "ban", "room_ops", "guard", "deck_edit"],
+  moderator: ["view", "moderate", "guard"],
+  viewer: ["view"],
+};
+
+const authLoading = ref(true);
+const authEnabled = ref(true);
+const user = ref<UserInfo | null>(null);
+const roleLabels = ref<Record<RoleKey, string>>(ROLE_LABELS_DEFAULT);
+const permLabels = ref<Record<PermKey, string>>(PERM_LABELS_DEFAULT);
+const roleDefaults = ref<Record<RoleKey, PermKey[]>>(ROLE_DEFAULTS_FALLBACK);
+
+const activeTab = ref<NavTab>("rooms");
+const selectedRoomContainer = ref<string>("");
+const textOnly = ref<boolean>(
+  typeof localStorage !== "undefined" && localStorage.getItem("warno_text_only") === "1"
+);
+
+const connMode = ref<"sse" | "reconnecting" | "poll" | "offline">("offline");
+const serverVersion = ref("0.2.0");
+const lastHeartbeatAt = ref<number>(0);
+
+const state = ref<State>({
+  seq: 0,
+  sites: {},
+  status: {},
+  updated_at: null,
+  data_version: "v1",
+  log: [],
+  needSnapshot: false,
+});
+
+const maps = ref<Record<string, string>>({});
+const mapsList = ref<MapItem[]>([]);
+const allUnits = ref<UnitBrief[]>([]);
+const divisions = ref<DivisionSummary[]>([]);
+
+const toasts = reactive<ToastItem[]>([]);
+let toastSeq = 1;
+
+let es: EventSource | null = null;
+let pollTimer: ReturnType<typeof setInterval> | null = null;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let sseFailures = 0;
+
+function toast(text: string, type: "success" | "error" | "info" = "info") {
+  const id = toastSeq++;
+  toasts.push({ id, text, type });
+  setTimeout(() => dismissToast(id), type === "error" ? 5000 : 3200);
+}
+
+function dismissToast(id: number) {
+  const idx = toasts.findIndex((t) => t.id === id);
+  if (idx >= 0) toasts.splice(idx, 1);
+}
+
+function toggleTextOnly() {
+  textOnly.value = !textOnly.value;
+  try {
+    localStorage.setItem("warno_text_only", textOnly.value ? "1" : "0");
+  } catch {
+    // ignore storage errors
+  }
+  toast(
+    textOnly.value ? "已开启极省流量纯文字模式（不加载单位图片）" : "已关闭纯文字模式（按需懒加载 WebP 单位卡）",
+    "info"
+  );
+}
+
+function can(perm: PermKey | "superadmin", room?: string): boolean {
+  if (!authEnabled.value) {
+    return perm === "view";
+  }
+  const u = user.value;
+  if (!u || !u.enabled) return false;
+  if (u.role === "superadmin") return true;
+  if (perm === "superadmin") return false;
+  if (!u.permissions.includes(perm)) return false;
+  if (room) {
+    const allowed = u.allowed_rooms || [];
+    if (!allowed.includes("*") && !allowed.includes(room)) return false;
+  }
+  return true;
+}
+
+const isSuperAdmin = computed(() => authEnabled.value && user.value?.role === "superadmin");
+const rooms = computed<Room[]>(() => allRooms(state.value));
+const totalOnline = computed(() => onlineTotal(state.value));
+const currentRoom = computed<Room | null>(() => {
+  const list = rooms.value;
+  if (!list.length) return null;
+  const hit = list.find((r) => r.container === selectedRoomContainer.value);
+  return hit || list[0];
+});
+
+function selectRoom(container: string, tab?: NavTab) {
+  selectedRoomContainer.value = container;
+  if (tab) activeTab.value = tab;
+}
+
+function stopRealtime() {
+  if (es) {
+    es.close();
+    es = null;
+  }
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  connMode.value = "offline";
+}
+
+async function fetchSnapshot() {
+  const res = await api.hello();
+  serverVersion.value = res.version || "0.2.0";
+  maps.value = res.maps || {};
+  state.value = { ...fromSnapshot(res.snapshot), log: state.value.log };
+  if (!selectedRoomContainer.value) {
+    const first = allRooms(state.value)[0];
+    if (first) selectedRoomContainer.value = first.container;
+  }
+  lastHeartbeatAt.value = Date.now();
+}
+
+function handleIncomingEvent(raw: string) {
+  try {
+    const ev = JSON.parse(raw) as Ev;
+    lastHeartbeatAt.value = Date.now();
+    if (ev.kind === "ping") return;
+    state.value = applyEvent(state.value, ev);
+    if (ev.kind === "data_version") {
+      toast(`游戏数据已热更新（${ev.data_version}），缓存已自动刷新`, "info");
+      loadMetaCaches(true);
+    }
+    if (state.value.needSnapshot) {
+      fetchSnapshot().catch(() => {});
+    }
+  } catch {
+    // ignore malformed frame
+  }
+}
+
+function startPollingFallback() {
+  if (pollTimer) return;
+  connMode.value = "poll";
+  pollTimer = setInterval(async () => {
+    try {
+      const res = await api.poll(state.value.seq);
+      lastHeartbeatAt.value = Date.now();
+      if (res.snapshot) {
+        state.value = { ...fromSnapshot(res.snapshot), log: state.value.log };
+      } else if (Array.isArray(res.events)) {
+        for (const ev of res.events) {
+          state.value = applyEvent(state.value, ev);
+        }
+      }
+      if (state.value.needSnapshot) {
+        await fetchSnapshot();
+      }
+    } catch {
+      // keep retrying
+    }
+  }, 2500);
+}
+
+function connectSSE() {
+  if (typeof EventSource === "undefined") {
+    startPollingFallback();
+    return;
+  }
+  if (es) {
+    es.close();
+    es = null;
+  }
+  const url = `/api/events?since=${encodeURIComponent(String(state.value.seq))}`;
+  const source = new EventSource(url, { withCredentials: true });
+  es = source;
+
+  source.onopen = () => {
+    sseFailures = 0;
+    connMode.value = "sse";
+    lastHeartbeatAt.value = Date.now();
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const eventNames = [
+    "snapshot",
+    "join",
+    "leave",
+    "map",
+    "phase",
+    "room_upsert",
+    "room_remove",
+    "player_update",
+    "room_status",
+    "site_status",
+    "guard_update",
+    "data_version",
+    "ping",
+  ];
+  for (const name of eventNames) {
+    source.addEventListener(name, (e: Event) => {
+      const me = e as MessageEvent;
+      if (typeof me.data === "string") handleIncomingEvent(me.data);
+    });
+  }
+  source.onmessage = (e: MessageEvent) => {
+    if (typeof e.data === "string") handleIncomingEvent(e.data);
+  };
+
+  source.onerror = () => {
+    source.close();
+    if (es === source) es = null;
+    sseFailures += 1;
+    if (sseFailures >= 3) {
+      startPollingFallback();
+    } else {
+      connMode.value = "reconnecting";
+    }
+    if (!reconnectTimer) {
+      const delay = Math.min(10000, 1000 * sseFailures);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!authEnabled.value || user.value) {
+          connectSSE();
+        }
+      }, delay);
+    }
+  };
+}
+
+let metaLoaded = false;
+async function loadMetaCaches(force = false) {
+  if (metaLoaded && !force) return;
+  try {
+    const [mRes, dRes] = await Promise.all([api.metaMaps(), api.divisions()]);
+    mapsList.value = mRes.maps || [];
+    divisions.value = dRes.divisions || [];
+    metaLoaded = true;
+  } catch {
+    // non-fatal
+  }
+}
+
+async function ensureAllUnits() {
+  if (allUnits.value.length > 0) return allUnits.value;
+  const res = await api.metaUnits();
+  allUnits.value = res.units || [];
+  return allUnits.value;
+}
+
+async function startSession() {
+  await fetchSnapshot();
+  connectSSE();
+  loadMetaCaches();
+}
+
+async function bootstrap() {
+  authLoading.value = true;
+  setUnauthorizedHandler(() => {
+    if (authEnabled.value && user.value) {
+      user.value = null;
+      stopRealtime();
+      toast("登录会话已失效，请重新登录", "error");
+    }
+  });
+  try {
+    const me = await api.authMe();
+    authEnabled.value = me.auth_enabled;
+    if (me.role_labels) roleLabels.value = me.role_labels;
+    if (me.permission_labels) permLabels.value = me.permission_labels;
+    if (me.role_defaults) roleDefaults.value = me.role_defaults;
+    user.value = me.user;
+    if (!me.auth_enabled || me.user) {
+      await startSession();
+    }
+  } catch (e: any) {
+    toast(e?.message || "无法连接服务端", "error");
+  } finally {
+    authLoading.value = false;
+  }
+}
+
+async function login(username: string, password: string) {
+  const res = await api.login(username, password);
+  user.value = res.user;
+  toast(`欢迎回来，${res.user.display_name || res.user.username}`, "success");
+  await startSession();
+}
+
+async function logout() {
+  stopRealtime();
+  try {
+    await api.logout();
+  } catch {
+    // ignore
+  }
+  user.value = null;
+  activeTab.value = "rooms";
+  toast("已退出登录", "info");
+}
+
+export function useAppState() {
+  return {
+    authLoading,
+    authEnabled,
+    user,
+    roleLabels,
+    permLabels,
+    roleDefaults,
+    activeTab,
+    selectedRoomContainer,
+    currentRoom,
+    rooms,
+    totalOnline,
+    textOnly,
+    connMode,
+    serverVersion,
+    lastHeartbeatAt,
+    state,
+    maps,
+    mapsList,
+    allUnits,
+    divisions,
+    toasts,
+    isSuperAdmin,
+    can,
+    toast,
+    dismissToast,
+    toggleTextOnly,
+    selectRoom,
+    fetchSnapshot,
+    ensureAllUnits,
+    bootstrap,
+    login,
+    logout,
+  };
+}
