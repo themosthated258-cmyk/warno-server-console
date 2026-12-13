@@ -300,6 +300,14 @@ function handleIncomingEvent(raw: string) {
   try {
     const ev = JSON.parse(raw) as Ev;
     lastHeartbeatAt.value = Date.now();
+    if ((ev as any).kind === "auth_revoked") {
+      if (authEnabled.value && user.value) {
+        user.value = null;
+        stopRealtime();
+        toast("账号会话已失效或权限已变更，请重新登录", "error");
+      }
+      return;
+    }
     if (ev.kind === "ping") return;
     if (ev.kind === "room_password" && ev.room) {
       setLocalRoomPassword(ev.room, ev.password || "");
@@ -400,6 +408,7 @@ function connectSSE() {
     "data_version",
     "room_password",
     "rcon_log",
+    "auth_revoked",
     "ping",
   ];
   for (const name of eventNames) {

@@ -777,6 +777,102 @@ class TestWebV2EndToEnd(unittest.TestCase):
         finally:
             ag.DIV_META = old_div_meta
 
+    def test_health_hardening_seq_reset_sse_revoke_ban_snap_and_cross_node_merge(self):
+        # 1. 服务端重启（since > store.seq）必须返回 complete=False 触发全量快照自愈
+        evs, complete = self.store.events_after(999999)
+        self.assertFalse(complete)
+        self.assertEqual(evs, [])
+
+        # 2. 封禁前先抓在线玩家快照：ban 踢出后 ban_records 仍应保留原名与 steam_id
+        owner = _Client(self.port)
+        owner.req("POST", "/api/auth/login", {"username": "2779304136", "password": "OwnerSecret#1"})
+        self.ops.set_room_players("warno-server1", [
+            {"id": "5555", "name": "TempNick", "original_name": "TrueOrigin", "steam64": "76561198000055555",
+             "division": 408, "coalition": 1, "deck": self.bad_deck},
+        ])
+        st_ban, _, body_ban = owner.req("POST", "/api/rooms/warno-server1/ban", {
+            "player_id": "5555", "hours": 12, "rooms": ["warno-server1"], "reason": "恶意TK",
+        })
+        self.assertEqual(st_ban, 200)
+        self.assertTrue(body_ban["ok"])
+        recs = self.db.get_ban_records(["5555"])
+        self.assertEqual(recs["5555"]["original_name"], "TrueOrigin")
+        self.assertEqual(recs["5555"]["steam_id"], "76561198000055555")
+
+        # 3. 改密连续输错 5 次触发 429 防爆破锁定
+        self.db.create_user("cp_user", "GoodPass#1", role="viewer")
+        cu = _Client(self.port)
+        cu.req("POST", "/api/auth/login", {"username": "cp_user", "password": "GoodPass#1"})
+        for _ in range(5):
+            st_try, _, _ = cu.req("POST", "/api/auth/change-password", {
+                "old_password": "BadPassword", "new_password": "NewPass#123",
+            })
+            self.assertEqual(st_try, 400)
+        st_lock, _, _ = cu.req("POST", "/api/auth/change-password", {
+            "old_password": "GoodPass#1", "new_password": "NewPass#123",
+        })
+        self.assertEqual(st_lock, 429)
+
+        # 4. SSE 长连接中途会话被吊销后立即推 auth_revoked 并断开
+        self.db.create_user("sse_drop", "DropPass#1", role="viewer")
+        sd = _Client(self.port)
+        st_sd, _, _ = sd.req("POST", "/api/auth/login", {"username": "sse_drop", "password": "DropPass#1"})
+        self.assertEqual(st_sd, 200)
+        old_hb = W.HEARTBEAT_S
+        W.HEARTBEAT_S = 0.2
+        try:
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+            s.sendall((
+                "GET /api/events?since=%d HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: %s\r\n\r\n"
+                % (self.store.seq, sd.cookie)
+            ).encode())
+            buf = b""
+            # 等待握手后立刻吊销账号会话
+            while b": connected" not in buf:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            self.db.revoke_user_sessions("sse_drop")
+            # 触发一个新事件唤醒 SSE
+            self.store.emit_custom("guard_update", room="warno-server1", enabled=False, banned=[])
+            end = time.monotonic() + 2.0
+            while time.monotonic() < end and b"auth_revoked" not in buf:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            s.close()
+        finally:
+            W.HEARTBEAT_S = old_hb
+        self.assertIn(b"event: auth_revoked", buf)
+
+        # 5. 多节点 AgentClientOpsBackend 跨机全服合并封禁
+        future_ts = int(time.time()) + 72000
+
+        class _MockNode(object):
+            def __init__(self, initial):
+                self.data = dict(initial)
+
+            def bans(self, rm):
+                return {"ok": True, "bans": dict(self.data)}
+
+            def ban_sync(self, rms, add_ids=None, hours=24, remove_ids=None, merge_all=True):
+                end = int(time.time()) + int(hours * 3600)
+                for pid in (add_ids or []):
+                    self.data[str(pid)] = str(max(int(self.data.get(str(pid), 0)), end))
+                for pid in (remove_ids or []):
+                    self.data.pop(str(pid), None)
+                return {"ok": True, "total_bans": len(self.data), "results": {r: "ok" for r in rms}}
+
+        n1 = _MockNode({"111": str(future_ts)})
+        n3 = _MockNode({"333": str(future_ts)})
+        backend = O.AgentClientOpsBackend(lambda rm: n1 if rm == "vps1-r1" else n3)
+        res = backend.ban_sync_persist(["vps1-r1", "vps3-r1"], merge_all=True)
+        self.assertTrue(res["ok"])
+        self.assertIn("333", n1.data)
+        self.assertIn("111", n3.data)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,16 +9,17 @@ function onKeydown(e: KeyboardEvent) {
   if (!confirmDialog.value) return;
   if (e.key === "Escape") {
     e.preventDefault();
+    e.stopImmediatePropagation();
     resolveConfirm(false);
   }
 }
 
 onMounted(() => {
-  document.addEventListener("keydown", onKeydown);
+  document.addEventListener("keydown", onKeydown, true);
 });
 
 onUnmounted(() => {
-  document.removeEventListener("keydown", onKeydown);
+  document.removeEventListener("keydown", onKeydown, true);
 });
 </script>
 

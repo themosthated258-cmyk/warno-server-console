@@ -278,6 +278,23 @@ class TestAuthDbProfilesAndBanRecords(unittest.TestCase):
         self.assertFalse(self.db.authenticate("mod1", "OldPass#123", ip="3.3.3.3")["ok"])
         self.assertTrue(self.db.authenticate("mod1", "NewPass#456", ip="3.3.3.3")["ok"])
 
+    def test_rcon_brackets_and_session_cleanup(self):
+        with self.assertRaises(ValueError):
+            R.build_rename_cmd("1001", "[Clan] Bad")
+        with self.assertRaises(ValueError):
+            R.build_setsvar_cmd("ServerName", "A]B")
+        self.assertEqual(R.build_rename_cmd("1001", "Clean Name"), "setpvar 1001 PlayerName [Clean Name]")
+        self.assertEqual(R.build_setsvar_cmd("ServerName", "Room 1"), "setsvar ServerName [Room 1]")
+
+        self.db.create_user("u_clean", "Pass#1234", role="viewer")
+        s_active = self.db.authenticate("u_clean", "Pass#1234", ip="1.1.1.1", now=100000.0)
+        s_old = self.db.authenticate("u_clean", "Pass#1234", ip="1.1.1.2", now=1000.0)
+        self.db.revoke_session(s_old["token"])
+        # 清理 200000 时刻的过期与陈旧吊销会话，保留有效会话
+        deleted = self.db.cleanup_expired_sessions(now=200000.0)
+        self.assertGreaterEqual(deleted, 1)
+        self.assertIsNotNone(self.db.verify_session(s_active["token"], now=200000.0))
+
 
 if __name__ == "__main__":
     unittest.main()

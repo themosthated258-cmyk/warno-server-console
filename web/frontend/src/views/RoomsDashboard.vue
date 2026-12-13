@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Map as MapIcon,
   Radio,
+  RotateCcw,
   Search,
   Server,
   ShieldCheck,
@@ -15,13 +16,41 @@ import {
   WifiOff,
   X,
 } from "lucide-vue-next";
+import { api } from "../api";
 import { useAppState } from "../composables/useAppState";
 import { clock, describe } from "../model";
 import type { Player, Room } from "../types";
 import { formatMapTitle } from "../utils/mapMeta";
 import { matchesFuzzyQuery } from "../utils/playerSearch";
 
-const { state, rooms, totalOnline, maps, divisions, roomDisplayName, can, selectRoom } = useAppState();
+const { state, rooms, totalOnline, maps, divisions, roomDisplayName, can, selectRoom, toast, askConfirm } = useAppState();
+const restartingRoom = ref("");
+
+async function restartRoomCard(r: Room) {
+  const onlineWarn =
+    r.players_online > 0
+      ? `\n\n⚠ 当前房内有 ${r.players_online} 名玩家在线，重启将强制断开所有玩家连接！`
+      : "\n\n当前房间暂无在线玩家，可安全重启。";
+  if (
+    !(await askConfirm({
+      title: "重启房间",
+      message: `确定要重启房间「${roomDisplayName(r.container)}」吗？${onlineWarn}`,
+      confirmText: r.players_online > 0 ? `仍要重启（${r.players_online}人在线）` : "确认重启",
+      danger: true,
+    }))
+  ) {
+    return;
+  }
+  restartingRoom.value = r.container;
+  try {
+    await api.restartRoom(r.container);
+    toast(`已向 ${roomDisplayName(r.container)} 发送重启指令`, "success");
+  } catch (e: any) {
+    toast(e?.message || "重启房间失败", "error");
+  } finally {
+    restartingRoom.value = "";
+  }
+}
 
 type StatusFilter = "all" | "active" | "running" | "offline";
 
@@ -444,6 +473,16 @@ function jumpToPlayer(container: string, p: Player) {
                   @click.stop="selectRoom(r.container, 'settings')"
                 >
                   <Sliders class="w-3.5 h-3.5" />设置
+                </button>
+                <button
+                  v-if="can('room_ops', r.container)"
+                  type="button"
+                  :disabled="restartingRoom === r.container"
+                  class="btn-tactile inline-flex items-center gap-1 rounded-lg hover:bg-[var(--pact-soft)] text-[var(--ink-2)] hover:text-[var(--pact)] px-2 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+                  title="重启该房间容器"
+                  @click.stop="restartRoomCard(r)"
+                >
+                  <RotateCcw class="w-3.5 h-3.5" :class="restartingRoom === r.container ? 'animate-spin' : ''" />重启
                 </button>
               </div>
             </div>

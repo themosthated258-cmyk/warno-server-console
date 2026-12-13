@@ -6,7 +6,7 @@ import { useAppState } from "../composables/useAppState";
 import { formatBytes } from "../model";
 import type { AuditLogItem, PermKey, RconHistoryItem, RoleKey, TrafficSnapshot, UserInfo } from "../types";
 
-const { rooms, roomDisplayName, roleLabels, permLabels, roleDefaults, toast, askConfirm } = useAppState();
+const { rooms, roomDisplayName, roleLabels, permLabels, roleDefaults, toast, confirmDialog, askConfirm } = useAppState();
 
 const subTab = ref<"users" | "audit" | "traffic">("users");
 
@@ -183,7 +183,7 @@ function fmtTs(ts: number) {
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if (e.key === "Escape" && userModalOpen.value) {
+  if (e.key === "Escape" && !confirmDialog.value && userModalOpen.value) {
     userModalOpen.value = false;
   }
 }

@@ -70,16 +70,18 @@ async function submit() {
 
 function onKeydown(e: KeyboardEvent) {
   if (e.key === "Escape" && props.open) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
     handleClose();
   }
 }
 
 onMounted(() => {
-  document.addEventListener("keydown", onKeydown);
+  document.addEventListener("keydown", onKeydown, true);
 });
 
 onUnmounted(() => {
-  document.removeEventListener("keydown", onKeydown);
+  document.removeEventListener("keydown", onKeydown, true);
 });
 </script>
 

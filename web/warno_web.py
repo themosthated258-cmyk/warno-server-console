@@ -359,6 +359,9 @@ class Store(object):
     def events_after(self, since, allowed_rooms=None):
         """返回序号大于 since 的事件，以及「这些事件是否还完整保留着」。"""
         with self.cond:
+            if since > self.seq:
+                # 服务端重启后 seq 重新归零，客户端游标大于当前 seq 时必须下发全量快照自愈
+                return [], False
             if self.seq and len(self.events) >= self.ring_size > 0 and self.events:
                 oldest = self.events[0]["seq"]
                 complete = since >= oldest - 1
@@ -408,6 +411,11 @@ class Handler(BaseHTTPRequestHandler):
     deck_engine = None      # DeckEngine 实例
     traffic = None          # TrafficMeter 实例
     cookie_secure = False
+    max_sse_total = 128
+    max_sse_per_user = 8
+    _sse_lock = threading.Lock()
+    _sse_total = 0
+    _sse_by_user = {}
 
     def log_message(self, fmt, *args):
         pass
@@ -719,7 +727,12 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if self.ops is None:
                     return self._json({"ok": False, "error": "操作后端未挂载"}, 503, user=user)
-                res = self.ops.get_bans(room)
+                try:
+                    res = self.ops.get_bans(room)
+                except KeyError as e:
+                    return self._json({"ok": False, "error": str(e)}, 404, user=user)
+                except (OSError, RuntimeError, TimeoutError):
+                    return self._json({"ok": False, "error": "采集器暂时离线或响应超时，请稍后重试"}, 502, user=user)
                 bans_map = res.get("bans") if isinstance(res, dict) else None
                 if isinstance(res, dict) and isinstance(bans_map, dict):
                     pids = [str(k) for k in bans_map.keys()]
@@ -753,7 +766,12 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if self.ops is None:
                     return self._json({"ok": False, "error": "操作后端未挂载"}, 503, user=user)
-                return self._json(self.ops.get_guard(room), user=user)
+                try:
+                    return self._json(self.ops.get_guard(room), user=user)
+                except KeyError as e:
+                    return self._json({"ok": False, "error": str(e)}, 404, user=user)
+                except (OSError, RuntimeError, TimeoutError):
+                    return self._json({"ok": False, "error": "采集器暂时离线或响应超时，请稍后重试"}, 502, user=user)
 
             if len(segs) == 3 and segs[1] == "deck":
                 room, pid = segs[0], segs[2]
@@ -762,7 +780,12 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if self.ops is None:
                     return self._json({"ok": False, "error": "操作后端未挂载"}, 503, user=user)
-                res = self.ops.get_player_deck(room, pid)
+                try:
+                    res = self.ops.get_player_deck(room, pid)
+                except KeyError as e:
+                    return self._json({"ok": False, "error": str(e)}, 404, user=user)
+                except (OSError, RuntimeError, TimeoutError):
+                    return self._json({"ok": False, "error": "采集器暂时离线或响应超时，请稍后重试"}, 502, user=user)
                 return self._json(res, 200 if res.get("ok") else 404, user=user)
 
         if path.startswith("/api/"):
@@ -810,6 +833,16 @@ class Handler(BaseHTTPRequestHandler):
             user, err = self._require_auth()
             if err:
                 return
+            ip = self._client_ip()
+            cp_lim = getattr(self.auth_db, "cp_limiter", self.auth_db.limiter)
+            allowed, retry = cp_lim.check(ip, user["username"])
+            if not allowed:
+                return self._json(
+                    {"ok": False, "error": "密码校验失败次数过多，请 %d 秒后再试" % retry},
+                    429,
+                    extra={"Retry-After": str(retry)},
+                    user=user,
+                )
             body, jerr = self._read_json()
             if jerr:
                 return self._json({"ok": False, "error": jerr[0]}, jerr[1], user=user)
@@ -820,15 +853,24 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("new_password"),
                     keep_token=self._cookie_token(),
                 )
-            except (PermissionError, ValueError) as e:
+            except PermissionError as e:
+                cp_lim.record_failure(ip, user["username"])
                 self.auth_db.log_audit(
-                    user["username"], user["role"], self._client_ip(),
+                    user["username"], user["role"], ip,
                     "change_password", target=user["username"],
                     ok=False, result=str(e),
                 )
                 return self._json({"ok": False, "error": str(e)}, 400, user=user)
+            except ValueError as e:
+                self.auth_db.log_audit(
+                    user["username"], user["role"], ip,
+                    "change_password", target=user["username"],
+                    ok=False, result=str(e),
+                )
+                return self._json({"ok": False, "error": str(e)}, 400, user=user)
+            cp_lim.record_success(ip, user["username"])
             self.auth_db.log_audit(
-                user["username"], user["role"], self._client_ip(),
+                user["username"], user["role"], ip,
                 "change_password", target=user["username"],
                 detail={"revoked_other_sessions": revoked},
                 ok=True, result="自助改密成功",
@@ -986,16 +1028,21 @@ class Handler(BaseHTTPRequestHandler):
                     for rm in persist_rooms:
                         if not self.auth_db.can(user, "ban", room=rm):
                             return self._json({"ok": False, "error": "无权封禁房间: %s" % rm}, 403, user=user)
+                # 封禁执行前先抓在线玩家快照，避免 RCON ban 踢出后再查丢失原名/SteamID
+                snaps = {}
+                if self.auth_db:
+                    try:
+                        for p_raw in self.ops.list_online_players_raw(room):
+                            spid = str(p_raw.get("id") or "")
+                            if spid in pids:
+                                snaps[spid] = p_raw
+                    except Exception:
+                        pass
                 res = self.ops.ban(room, pids, hours, persist_rooms=persist_rooms, merge_all=merge_all)
                 for rr in (res.get("rcon_results") or []):
                     _rcon_log(rr["room"], rr["command"], rr["reply"], rr["ok"])
                 if self.auth_db and res.get("ok"):
                     end_ts = (res.get("persist") or {}).get("end_timestamp") or 0
-                    snaps = {}
-                    for p_raw in self.ops.list_online_players_raw(room):
-                        spid = str(p_raw.get("id") or "")
-                        if spid in pids:
-                            snaps[spid] = p_raw
                     self.auth_db.record_ban(
                         pids, reason=reason, banned_by=uname,
                         expires_at=end_ts, rooms=persist_rooms, scope=scope, snapshots=snaps,
@@ -1150,6 +1197,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": str(e)}, 400, user=user)
         except KeyError as e:
             return self._json({"ok": False, "error": str(e)}, 404, user=user)
+        except (OSError, RuntimeError, TimeoutError):
+            return self._json({"ok": False, "error": "采集器暂时离线或响应超时，请稍后重试"}, 502, user=user)
 
     def _handle_data_sync(self):
         """超级管理员原子热更新游戏数据（meta/*.json、maps_pool.json、images/*.webp）。"""
@@ -1355,49 +1404,79 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "deleted": target}, user=user)
         return self._json({"ok": False, "error": "未知接口"}, 404)
 
-    # ---------------- SSE 实时推送（已修复 BUG-034 全部 4 处问题） ----------------
+    # ---------------- SSE 实时推送（已修复 BUG-034 + 并发上限 + 会话实时吊销检测） ----------------
     def _sse(self, since, allowed_rooms=None, user=None):
-        self.close_connection = True
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
-        self.send_header("X-Accel-Buffering", "no")  # 禁止 Nginx 缓存 SSE 流
-        self.end_headers()
-        self.connection.settimeout(SEND_TIMEOUT_S)
+        cls = type(self)
+        ukey = user["username"] if isinstance(user, dict) else "anonymous"
+        with cls._sse_lock:
+            if cls._sse_total >= cls.max_sse_total or cls._sse_by_user.get(ukey, 0) >= cls.max_sse_per_user:
+                return self._json({"ok": False, "error": "实时连接数已达上限，请关闭多余标签页后重试"}, 429, user=user)
+            cls._sse_total += 1
+            cls._sse_by_user[ukey] = cls._sse_by_user.get(ukey, 0) + 1
 
-        def _write_sse(payload_bytes):
-            self.wfile.write(payload_bytes)
-            self._record_bytes(len(payload_bytes), category="sse", user=user)
+        raw_token = self._cookie_token() if self.auth_db is not None else None
+        try:
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")  # 禁止 Nginx 缓存 SSE 流
+            self.end_headers()
+            self.connection.settimeout(SEND_TIMEOUT_S)
 
-        _write_sse(b": connected\n\n")
-        cur = since
-        while True:
-            events, complete = self.store.events_after(cur, allowed_rooms=allowed_rooms)
-            if not complete:
-                # BUG-034 修复 #2：snapshot 事件带 kind + seq + snapshot 包装，与前端一致
-                snap = self.store.snapshot(allowed_rooms=allowed_rooms)
-                wrapper = {"kind": "snapshot", "seq": snap["seq"], "snapshot": snap}
-                _write_sse(("id: %d\nevent: snapshot\ndata: %s\n\n" % (
-                    snap["seq"], json.dumps(wrapper, ensure_ascii=False, separators=(",", ":"))
-                )).encode("utf-8"))
-                cur = snap["seq"]
-            else:
-                filtered = self._filter_events_for_user(events, user)
-                for e in filtered:
-                    _write_sse(("id: %d\nevent: %s\ndata: %s\n\n" % (
-                        e["seq"], e["kind"],
-                        json.dumps(e, ensure_ascii=False, separators=(",", ":"))
+            def _write_sse(payload_bytes):
+                self.wfile.write(payload_bytes)
+                self._record_bytes(len(payload_bytes), category="sse", user=user)
+
+            _write_sse(b": connected\n\n")
+            cur = since
+            while True:
+                if self.auth_db is not None:
+                    try:
+                        fresh = self.auth_db.verify_session(raw_token)
+                    except Exception:
+                        return
+                    if fresh is None or not self.auth_db.can(fresh, "view"):
+                        _write_sse(b'event: auth_revoked\ndata: {"kind":"auth_revoked"}\n\n')
+                        self.wfile.flush()
+                        return
+                    user = fresh
+                    allowed_rooms = fresh["allowed_rooms"]
+
+                events, complete = self.store.events_after(cur, allowed_rooms=allowed_rooms)
+                if not complete:
+                    # BUG-034 修复 #2：snapshot 事件带 kind + seq + snapshot 包装，与前端一致
+                    snap = self.store.snapshot(allowed_rooms=allowed_rooms)
+                    wrapper = {"kind": "snapshot", "seq": snap["seq"], "snapshot": snap}
+                    _write_sse(("id: %d\nevent: snapshot\ndata: %s\n\n" % (
+                        snap["seq"], json.dumps(wrapper, ensure_ascii=False, separators=(",", ":"))
                     )).encode("utf-8"))
-                    cur = e["seq"]
-                # 若有被房间权限过滤掉的事件，仍把游标推进到最新 seq，避免空转
-                if self.store.seq > cur:
-                    cur = self.store.seq
-            self.wfile.flush()
-            if self.store.wait_for(cur, HEARTBEAT_S) is None:
-                # BUG-034 修复 #1：ping 事件带 "kind":"ping"，前端可准确过滤不污染动态栏
-                _write_sse(('event: ping\ndata: {"kind":"ping","t":%d}\n\n' % int(time.time())).encode("utf-8"))
+                    cur = snap["seq"]
+                else:
+                    filtered = self._filter_events_for_user(events, user)
+                    for e in filtered:
+                        _write_sse(("id: %d\nevent: %s\ndata: %s\n\n" % (
+                            e["seq"], e["kind"],
+                            json.dumps(e, ensure_ascii=False, separators=(",", ":"))
+                        )).encode("utf-8"))
+                        cur = e["seq"]
+                    # 若有被房间权限过滤掉的事件，仍把游标推进到最新 seq，避免空转
+                    if self.store.seq > cur:
+                        cur = self.store.seq
                 self.wfile.flush()
+                if self.store.wait_for(cur, HEARTBEAT_S) is None:
+                    # BUG-034 修复 #1：ping 事件带 "kind":"ping"，前端可准确过滤不污染动态栏
+                    _write_sse(('event: ping\ndata: {"kind":"ping","t":%d}\n\n' % int(time.time())).encode("utf-8"))
+                    self.wfile.flush()
+        finally:
+            with cls._sse_lock:
+                cls._sse_total = max(0, cls._sse_total - 1)
+                left = cls._sse_by_user.get(ukey, 1) - 1
+                if left <= 0:
+                    cls._sse_by_user.pop(ukey, None)
+                else:
+                    cls._sse_by_user[ukey] = left
 
     def _serve_file_from(self, base_dir, rel_path, force_img=False):
         root = os.path.realpath(base_dir)
@@ -1464,6 +1543,9 @@ def serve(store, port, static_dir, maps=None, host="127.0.0.1",
         "deck_engine": deck_engine if deck_engine is not None else DeckEngine(),
         "traffic": traffic if traffic is not None else TrafficMeter(),
         "cookie_secure": bool(cookie_secure),
+        "_sse_lock": threading.Lock(),
+        "_sse_total": 0,
+        "_sse_by_user": {},
     })
     httpd = Server((host, port), handler)
     thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)

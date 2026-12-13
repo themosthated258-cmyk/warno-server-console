@@ -39,6 +39,7 @@ const {
   mobileLobbyPane,
   can,
   toast,
+  confirmDialog,
   askConfirm,
   maps,
   divisions,
@@ -481,8 +482,36 @@ async function copyRoomPassword(pw: string) {
   await copyText(pw, "房间密码");
 }
 
+async function restartCurrentRoom() {
+  const r = currentRoom.value;
+  if (!r) return;
+  const onlineWarn =
+    r.players_online > 0
+      ? `\n\n⚠ 当前房内有 ${r.players_online} 名玩家在线，重启将强制断开所有玩家连接！`
+      : "\n\n当前房间暂无在线玩家，可安全重启。";
+  if (
+    !(await askConfirm({
+      title: "重启房间",
+      message: `确定要重启房间「${roomDisplayName(r.container)}」吗？${onlineWarn}`,
+      confirmText: r.players_online > 0 ? `仍要重启（${r.players_online}人在线）` : "确认重启",
+      danger: true,
+    }))
+  ) {
+    return;
+  }
+  busyKey.value = "restart-room";
+  try {
+    await api.restartRoom(r.container);
+    toast(`已向 ${roomDisplayName(r.container)} 发送重启指令`, "success");
+  } catch (e: any) {
+    toast(e?.message || "重启房间失败", "error");
+  } finally {
+    busyKey.value = "";
+  }
+}
+
 function onModalKeydown(e: KeyboardEvent) {
-  if (e.key !== "Escape") return;
+  if (e.key !== "Escape" || confirmDialog.value) return;
   if (renameTarget.value) renameTarget.value = null;
   else if (banTargets.value.length) banTargets.value = [];
 }
@@ -555,37 +584,51 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- NATO vs PACT ELO 天平 -->
-        <div class="flex items-center gap-4 min-w-[240px]">
-          <div class="text-right">
-            <div class="text-xs font-semibold text-[var(--nato)]">NATO</div>
-            <div class="font-mono text-base font-bold text-[var(--ink)] tabular-nums">
-              {{ natoStats.avgElo ?? "—" }}
+        <!-- NATO vs PACT ELO 天平 + 显眼重启房间按钮 -->
+        <div class="flex flex-wrap items-center gap-4">
+          <div class="flex items-center gap-4 min-w-[220px]">
+            <div class="text-right">
+              <div class="text-xs font-semibold text-[var(--nato)]">NATO</div>
+              <div class="font-mono text-base font-bold text-[var(--ink)] tabular-nums">
+                {{ natoStats.avgElo ?? "—" }}
+              </div>
+            </div>
+            <div class="flex-1 min-w-[96px] space-y-1 text-center">
+              <div class="h-2 rounded-full bg-[var(--bg-subtle)] overflow-hidden flex">
+                <div class="bg-[var(--nato)] transition-all" :style="{ width: `${natoBarPct}%` }" />
+                <div class="bg-[var(--pact)] transition-all" :style="{ width: `${100 - natoBarPct}%` }" />
+              </div>
+              <div class="font-mono text-xs text-[var(--ink-2)] tabular-nums">
+                {{
+                  eloDiff === null
+                    ? "—"
+                    : eloDiff === 0
+                    ? "均势"
+                    : eloDiff > 0
+                    ? `蓝 +${eloDiff}`
+                    : `红 +${Math.abs(eloDiff)}`
+                }}
+              </div>
+            </div>
+            <div>
+              <div class="text-xs font-semibold text-[var(--pact)]">PACT</div>
+              <div class="font-mono text-base font-bold text-[var(--ink)] tabular-nums">
+                {{ pactStats.avgElo ?? "—" }}
+              </div>
             </div>
           </div>
-          <div class="flex-1 min-w-[100px] space-y-1 text-center">
-            <div class="h-2 rounded-full bg-[var(--bg-subtle)] overflow-hidden flex">
-              <div class="bg-[var(--nato)] transition-all" :style="{ width: `${natoBarPct}%` }" />
-              <div class="bg-[var(--pact)] transition-all" :style="{ width: `${100 - natoBarPct}%` }" />
-            </div>
-            <div class="font-mono text-xs text-[var(--ink-2)] tabular-nums">
-              {{
-                eloDiff === null
-                  ? "—"
-                  : eloDiff === 0
-                  ? "均势"
-                  : eloDiff > 0
-                  ? `蓝 +${eloDiff}`
-                  : `红 +${Math.abs(eloDiff)}`
-              }}
-            </div>
-          </div>
-          <div>
-            <div class="text-xs font-semibold text-[var(--pact)]">PACT</div>
-            <div class="font-mono text-base font-bold text-[var(--ink)] tabular-nums">
-              {{ pactStats.avgElo ?? "—" }}
-            </div>
-          </div>
+
+          <button
+            v-if="can('room_ops', currentRoom.container)"
+            type="button"
+            :disabled="busyKey === 'restart-room'"
+            class="btn-tactile inline-flex items-center gap-1.5 rounded-lg bg-[var(--pact-soft)] hover:bg-[var(--pact)] text-[var(--pact)] hover:text-white px-3 py-1.5 text-xs font-medium cursor-pointer transition shrink-0 disabled:opacity-50"
+            title="重启当前房间容器（改动地图轮换池或房间卡死时使用）"
+            @click="restartCurrentRoom"
+          >
+            <RotateCcw class="w-3.5 h-3.5" :class="busyKey === 'restart-room' ? 'animate-spin' : ''" />
+            <span>重启房间</span>
+          </button>
         </div>
       </div>
 

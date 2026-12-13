@@ -37,7 +37,7 @@ const emit = defineEmits<{
   (e: "close"): void;
 }>();
 
-const { state, divisions, can, toast, askConfirm, textOnly, ensureAllUnits, allUnits } = useAppState();
+const { state, divisions, can, toast, confirmDialog, askConfirm, textOnly, ensureAllUnits, allUnits } = useAppState();
 
 const CATEGORY_ORDER = ["Logistic", "Infantry", "Art", "Tanks", "Recons", "DCA", "Helis", "Planes"] as const;
 const CATEGORY_LABELS: Record<string, string> = {
@@ -582,7 +582,7 @@ watch(
 );
 
 function onKeydown(e: KeyboardEvent) {
-  if (e.key !== "Escape") return;
+  if (e.key !== "Escape" || confirmDialog.value) return;
   if (showPasteModal.value) {
     showPasteModal.value = false;
   } else if (pickerPendingUnit.value) {

@@ -49,6 +49,7 @@ const {
   bootstrap,
   logout,
   toast,
+  confirmDialog,
 } = useAppState();
 
 const deckModal = ref<{ room: string; player: Player } | null>(null);
@@ -102,7 +103,7 @@ function onDocClick(e: MouseEvent) {
 }
 
 function onDocKeydown(e: KeyboardEvent) {
-  if (e.key === "Escape" && roomMenuOpen.value) {
+  if (e.key === "Escape" && !confirmDialog.value && !pwModalOpen.value && roomMenuOpen.value) {
     roomMenuOpen.value = false;
   }
 }

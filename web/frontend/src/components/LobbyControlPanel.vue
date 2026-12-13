@@ -209,11 +209,15 @@ async function copyCurrentPw(pw: string) {
 async function doRestart() {
   const r = currentRoom.value;
   if (!r) return;
+  const onlineWarn =
+    r.players_online > 0
+      ? `\n\n⚠ 当前房内有 ${r.players_online} 名玩家在线，重启将强制断开所有连接！`
+      : "\n\n当前房间暂无在线玩家，可安全重启。";
   if (
     !(await askConfirm({
       title: "重启房间",
-      message: `确定要重启房间「${roomDisplayName(r.container)}」吗？当前房内玩家会断开连接。`,
-      confirmText: "确认重启",
+      message: `确定要重启房间「${roomDisplayName(r.container)}」吗？${onlineWarn}`,
+      confirmText: r.players_online > 0 ? `仍要重启（${r.players_online}人在线）` : "确认重启",
       danger: true,
     }))
   ) {
@@ -527,13 +531,28 @@ function formatEndTs(tsStr: string) {
   return new Date(n * 1000).toLocaleString("zh-CN");
 }
 
+function resetRoomLocalDrafts(container?: string) {
+  rotationPool.value = [];
+  for (const f of GAME_FIELDS) {
+    values[f.var] = f.defaultVal;
+  }
+  values.Password = container ? roomPasswords.value[container] || "" : "";
+}
+
 watch(
   () => currentRoom.value?.container,
   (c) => {
-    values.Password = c ? roomPasswords.value[c] || "" : "";
+    resetRoomLocalDrafts(c);
     loadGuard();
     if (activeSubTab.value === "bans") loadBans();
     if (c && activeSubTab.value === "rcon") refreshRconHistory();
+  }
+);
+
+watch(
+  () => (currentRoom.value?.container ? roomPasswords.value[currentRoom.value.container] || "" : ""),
+  (pw) => {
+    values.Password = pw;
   }
 );
 
@@ -543,6 +562,7 @@ watch(activeSubTab, (t) => {
 });
 
 onMounted(async () => {
+  resetRoomLocalDrafts(currentRoom.value?.container);
   ensureAllUnits().catch(() => {});
   loadGuard();
   if (activeSubTab.value === "rcon") refreshRconHistory();

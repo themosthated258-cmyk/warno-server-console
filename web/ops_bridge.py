@@ -472,6 +472,37 @@ class AgentClientOpsBackend(BaseOpsBackend):
         if len(grouped) == 1:
             c, rms = next(iter(grouped.values()))
             return c.ban_sync(rms, add_ids=add_ids, hours=hours, remove_ids=remove_ids, merge_all=merge_all)
+
+        # 多节点跨机合并：当 merge_all=True 时，先拉取所有节点的封禁并集，
+        # 再按剩余时长分桶补齐到各节点，避免各 VPS 只合并自己本机房间。
+        cross_union = {}
+        per_node_cur = {}
+        now = int(time.time())
+        rem_set = {str(x).strip() for x in (remove_ids or []) if str(x).strip()}
+        if merge_all:
+            for cid, (c, rms) in grouped.items():
+                node_map = {}
+                for rm in rms:
+                    try:
+                        bmap = (c.bans(rm) or {}).get("bans") or {}
+                    except Exception:
+                        bmap = {}
+                    for pid, ts_s in bmap.items():
+                        spid = str(pid).strip()
+                        if not spid or spid in rem_set:
+                            continue
+                        try:
+                            ts = min(R.MAX_BAN_TS, int(float(str(ts_s))))
+                        except Exception:
+                            continue
+                        if ts <= now:
+                            continue
+                        if ts > node_map.get(spid, 0):
+                            node_map[spid] = ts
+                        if ts > cross_union.get(spid, 0):
+                            cross_union[spid] = ts
+                per_node_cur[cid] = node_map
+
         all_res = {}
         total_bans = 0
         expired = 0
@@ -479,7 +510,8 @@ class AgentClientOpsBackend(BaseOpsBackend):
         stripped = 0
         end_ts = 0
         ok_all = True
-        for c, rms in grouped.values():
+        for cid, (c, rms) in grouped.items():
+            # 先同步本次显式增删与本机清理
             r = c.ban_sync(rms, add_ids=add_ids, hours=hours, remove_ids=remove_ids, merge_all=merge_all)
             ok_all = ok_all and bool(r.get("ok"))
             total_bans = max(total_bans, int(r.get("total_bans") or 0))
@@ -488,6 +520,21 @@ class AgentClientOpsBackend(BaseOpsBackend):
             stripped += int(r.get("comments_stripped") or 0)
             end_ts = max(end_ts, int(r.get("end_timestamp") or 0))
             all_res.update(r.get("results") or {})
+
+            # 再补齐来自其他节点的缺失封禁条目
+            if merge_all and cross_union:
+                node_map = per_node_cur.get(cid) or {}
+                buckets = {}
+                for spid, ts in cross_union.items():
+                    if node_map.get(spid, 0) < ts:
+                        rem_h = max(1, int(round((ts - now) / 3600.0)))
+                        buckets.setdefault(rem_h, []).append(spid)
+                for rem_h, pids in buckets.items():
+                    rb = c.ban_sync(rms, add_ids=pids, hours=rem_h, remove_ids=None, merge_all=True)
+                    ok_all = ok_all and bool(rb.get("ok"))
+                    total_bans = max(total_bans, int(rb.get("total_bans") or 0))
+                    all_res.update(rb.get("results") or {})
+
         return {
             "ok": ok_all,
             "total_bans": total_bans,

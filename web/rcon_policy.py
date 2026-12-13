@@ -101,6 +101,9 @@ def build_rename_cmd(player_id, new_name):
     name = str(new_name or "").strip()
     if not name or len(name) > 40 or ("\n" in name) or ("\r" in name):
         raise ValueError("新名字不合法（1-40 字符，不能换行）")
+    inner = name[1:-1] if (len(name) >= 2 and name.startswith("[") and name.endswith("]")) else name
+    if "[" in inner or "]" in inner:
+        raise ValueError("新名字不能包含方括号 [ 或 ]（会触发 RCON 语法截断）")
     if " " in name and not (name.startswith("[") and name.endswith("]")):
         name = "[%s]" % name
     return "setpvar %s PlayerName %s" % (pid, name)
@@ -128,6 +131,9 @@ def build_setsvar_cmd(key, value):
     if not v:
         # 例如清除密码：setsvar Password
         return "setsvar %s" % k
+    inner = v[1:-1] if (len(v) >= 2 and v.startswith("[") and v.endswith("]")) else v
+    if "[" in inner or "]" in inner:
+        raise ValueError("变量值不能包含方括号 [ 或 ]（会触发 RCON 语法截断）")
     if " " in v and not (v.startswith("[") and v.endswith("]")):
         v = "[%s]" % v
     return "setsvar %s %s" % (k, v)

@@ -252,6 +252,8 @@ class AuthDB(object):
         self.session_ttl_s = int(session_ttl_s)
         self._lock = threading.RLock()
         self.limiter = LoginRateLimiter()
+        self.cp_limiter = LoginRateLimiter()
+        self._last_session_cleanup = 0.0
         parent = os.path.dirname(os.path.abspath(db_path))
         if parent and not os.path.isdir(parent):
             os.makedirs(parent, exist_ok=True)
@@ -564,6 +566,8 @@ class AuthDB(object):
                 "UPDATE users SET last_login_at=? WHERE username=?", (now, username)
             )
             self._conn.commit()
+            if now - self._last_session_cleanup >= 3600.0:
+                self.cleanup_expired_sessions(now=now)
             user = self.get_user(username)
             self.log_audit(username, user["role"], ip, "login", ok=True, result="登录成功")
             return {"ok": True, "token": raw_token, "expires_at": exp, "user": user}
@@ -606,6 +610,19 @@ class AuthDB(object):
                 "UPDATE sessions SET revoked=1 WHERE username=?", (username,)
             )
             self._conn.commit()
+
+    def cleanup_expired_sessions(self, now=None):
+        """清理已过期或吊销超过 24 小时的历史会话记录，防止长期运行表膨胀。"""
+        now = time.time() if now is None else float(now)
+        cutoff_revoked = now - 86400.0
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM sessions WHERE expires_at <= ? OR (revoked=1 AND last_seen_at <= ?)",
+                (now, cutoff_revoked),
+            )
+            self._conn.commit()
+            self._last_session_cleanup = now
+            return int(cur.rowcount or 0)
 
     def change_own_password(self, username, old_password, new_password, keep_token=None):
         """已登录用户自助修改本人密码：核验旧密码，保留当前会话并吊销其他设备会话。
@@ -872,7 +889,7 @@ class AuthDB(object):
                 snap = snaps.get(pid) or {}
                 orig = str(prof.get("original_name") or snap.get("original_name") or snap.get("name") or "")[:80]
                 last = str(prof.get("last_name") or snap.get("name") or orig)[:80]
-                steam = str(prof.get("steam_id") or snap.get("steam_id") or "")[:32]
+                steam = str(prof.get("steam_id") or snap.get("steam_id") or snap.get("steam64") or "")[:32]
                 existing = self._conn.execute(
                     "SELECT rooms_json, reason FROM ban_records WHERE player_id=?",
                     (pid,),
