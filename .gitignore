@@ -4,6 +4,9 @@ config.json.bak-*
 audit.jsonl
 guard_config.json
 empty_restart.json
+*.db
+*.db-wal
+*.db-shm
 
 # 运行数据（日志、界面状态、输入历史、用户自己的地图池）
 data/

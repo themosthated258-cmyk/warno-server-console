@@ -1,0 +1,345 @@
+# -*- coding: utf-8 -*-
+"""网页版服务端 v2 真实 HTTP / SSE 端到端集成与越权安全测试。
+
+覆盖：
+  1. BUG-034 全部 4 处 SSE/Store 修复（真实 socket 连线验证）。
+  2. 登录态 Cookie（HttpOnly）、未登录拦截（401）、权限与房间级越权隔离（403）、禁用即吊销会话。
+  3. 6 大核心运维接口 + 卡组保安自动全房复扫 + 实时推卡组 + RCON 密码脱敏与账号归属审计 + 流量计量。
+"""
+
+import http.client
+import json
+import os
+import socket
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import guardcore
+from web import auth_db as A
+from web import ops_bridge as O
+from web import traffic as T
+from web import warno_web as W
+
+
+def _free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _make_deck(div=408, cards=None):
+    if cards is None:
+        cards = [{"xp": 1, "uid": 93, "tid": 0}, {"xp": 2, "uid": 100, "tid": 0}]
+    return guardcore.serialize_deck({
+        "version": 3, "modded": 0, "division": div,
+        "cards": cards, "xpW": 2, "unitW": 11, "tail": "000010",
+    })
+
+
+def _pub_room(container, players=(), running=True, log_ok=True, map_code="_4x2_DarkStream_10vs10_CONQ"):
+    return {
+        "id": "VPS1/" + container,
+        "site": "VPS1",
+        "container": container,
+        "name": "Hanover " + container,
+        "map": map_code,
+        "phase": "等待玩家",
+        "phase_key": "lobby",
+        "running": running,
+        "log_ok": log_ok,
+        "players_max": 20,
+        "players_online": len(players),
+        "source": "log",
+        "checked_at": 1000.0,
+        "updated_at": 1000.0,
+        "players": list(players),
+    }
+
+
+def _pub_player(pid, name, ready=False, division=408):
+    return {"id": pid, "name": name, "level": 30, "elo": 1500,
+            "division": division, "coalition": 1, "ready": ready}
+
+
+class _Client(object):
+    """极简带 Cookie 记忆的 HTTP 测试客户端。"""
+
+    def __init__(self, port):
+        self.port = port
+        self.cookie = ""
+
+    def req(self, method, path, body=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        h = dict(headers or {})
+        if self.cookie:
+            h["Cookie"] = self.cookie
+        raw = None
+        if body is not None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            h["Content-Type"] = "application/json; charset=utf-8"
+        c.request(method, path, body=raw, headers=h)
+        r = c.getresponse()
+        data = r.read()
+        sc = r.getheader("Set-Cookie")
+        if sc:
+            self.cookie = sc.split(";", 1)[0]
+        status = r.status
+        rh = dict(r.getheaders())
+        c.close()
+        try:
+            obj = json.loads(data.decode("utf-8"))
+        except Exception:
+            obj = data.decode("utf-8", "replace")
+        return status, rh, obj
+
+
+class TestWebV2EndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.static = os.path.join(self.tmp.name, "static")
+        os.makedirs(self.static, exist_ok=True)
+        with open(os.path.join(self.static, "index.html"), "w", encoding="utf-8") as f:
+            f.write("<html>WARNO v2</html>")
+
+        self.db = A.AuthDB(os.path.join(self.tmp.name, "web.db"))
+        self.db.ensure_user("2779304136", "OwnerSecret#1", role="superadmin", display_name="主管理员")
+        self.db.ensure_user("273200529", "PartnerSecret#1", role="superadmin", display_name="合伙人")
+
+        self.bad_deck = _make_deck(div=408, cards=[
+            {"xp": 1, "uid": 93, "tid": 0},
+            {"xp": 2, "uid": 100, "tid": 0},
+        ])
+        self.ops = O.DemoOpsBackend(initial_players={
+            "warno-server1": [{"id": "1001", "name": "alice", "division": 408, "coalition": 1, "deck": self.bad_deck}],
+            "warno-server2": [{"id": "2001", "name": "bob", "division": 408, "coalition": 1, "deck": self.bad_deck}],
+        })
+        # 确保单测不受本地 meta 差异影响，注入最小确定性元表
+        self.ops.div_meta = {408: {"playable": True, "coal": 1}}
+        self.ops.unit_names = {93: "BMP-2", 100: "T-80BV"}
+
+        self.store = W.Store(rich_events=True)
+        self.store.apply({
+            "VPS1": [
+                _pub_room("warno-server1", [_pub_player("1001", "alice")]),
+                _pub_room("warno-server2", [_pub_player("2001", "bob")]),
+            ]
+        }, status={"VPS1": {"ok": True, "error": "", "rooms": 2, "latency_ms": 10, "at": 1000.0}})
+
+        self.traffic = T.TrafficMeter()
+        self.port = _free_port()
+        self.httpd, _ = W.serve(
+            self.store, self.port, static_dir=self.static,
+            auth_db=self.db, ops=self.ops, traffic=self.traffic,
+        )
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_auth_rbac_room_isolation_and_revocation(self):
+        anon = _Client(self.port)
+        # 未登录访问受保护接口必须 401
+        for path in ("/api/hello", "/api/poll?since=0", "/api/admin/users"):
+            st, _, _ = anon.req("GET", path)
+            self.assertEqual(st, 401, path)
+        st, _, _ = anon.req("POST", "/api/rooms/warno-server1/kick", {"player_id": "1001"})
+        self.assertEqual(st, 401)
+        # 最小 /api/health 仍可达且不泄露敏感字段
+        st, _, h = anon.req("GET", "/api/health")
+        self.assertEqual(st, 200)
+        self.assertTrue(h["ok"])
+        self.assertNotIn("containers", h)
+
+        # 主管理员 2779304136 登录
+        owner = _Client(self.port)
+        st, hdrs, res = owner.req("POST", "/api/auth/login",
+                                  {"username": "2779304136", "password": "OwnerSecret#1"})
+        self.assertEqual(st, 200)
+        self.assertEqual(res["user"]["role_label"], "超级管理员")
+        self.assertIn("HttpOnly", hdrs.get("Set-Cookie", ""))
+
+        # 创建一个仅限 warno-server1 的协管员
+        st, _, created = owner.req("POST", "/api/admin/users", {
+            "username": "helper1",
+            "password": "HelperPass#1",
+            "role": "moderator",
+            "display_name": "一号房协管",
+            "permissions": ["moderate", "guard"],
+            "allowed_rooms": ["warno-server1"],
+        })
+        self.assertEqual(st, 201)
+        self.assertEqual(created["user"]["role_label"], "协管员")
+
+        # 协管员登录并测试严格越权隔离
+        helper = _Client(self.port)
+        st, _, _ = helper.req("POST", "/api/auth/login",
+                              {"username": "helper1", "password": "HelperPass#1"})
+        self.assertEqual(st, 200)
+
+        # 看板快照只含 warno-server1，绝对看不到 warno-server2
+        st, _, hello = helper.req("GET", "/api/hello")
+        self.assertEqual(st, 200)
+        containers = [r["container"] for r in hello["snapshot"]["sites"]["VPS1"]]
+        self.assertEqual(containers, ["warno-server1"])
+
+        # 允许在 1 号房踢人
+        st, _, kick_ok = helper.req("POST", "/api/rooms/warno-server1/kick", {"player_id": "1001"})
+        self.assertEqual(st, 200)
+        self.assertTrue(kick_ok["ok"])
+
+        # 越权：2 号房踢人 -> 403；1 号房封禁 -> 403；RCON -> 403；账号管理 -> 403
+        self.assertEqual(helper.req("POST", "/api/rooms/warno-server2/kick", {"player_id": "2001"})[0], 403)
+        self.assertEqual(helper.req("POST", "/api/rooms/warno-server1/ban", {"player_id": "1001", "hours": 1})[0], 403)
+        self.assertEqual(helper.req("POST", "/api/rooms/warno-server1/rcon", {"command": "kick 1001"})[0], 403)
+        self.assertEqual(helper.req("GET", "/api/admin/users")[0], 403)
+
+        # 主管理员禁用 helper1 -> 其现有 Cookie 立刻失效（401）
+        st, _, _ = owner.req("PATCH", "/api/admin/users/helper1", {"enabled": False})
+        self.assertEqual(st, 200)
+        self.assertEqual(helper.req("GET", "/api/hello")[0], 401)
+
+    def test_ops_guard_autorescan_deckpush_audit_and_traffic(self):
+        owner = _Client(self.port)
+        owner.req("POST", "/api/auth/login",
+                  {"username": "2779304136", "password": "OwnerSecret#1"})
+
+        # 1. 游戏设置设密码：只发 RCON 不写 ini，且 RCON 历史与审计自动脱敏
+        st, _, res = owner.req("POST", "/api/rooms/warno-server1/setting",
+                               {"key": "Password", "value": "RoomPass999"})
+        self.assertEqual(st, 200)
+        self.assertFalse(res["persisted"])
+
+        # 2. 开启卡组保安并禁用 93 (BMP-2) -> 自动全房复扫并把合规卡组推给 alice (1001)
+        st, _, gres = owner.req("POST", "/api/rooms/warno-server1/guard", {
+            "enabled": True,
+            "banned": [{"id": 93, "name": "BMP-2"}],
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(len(gres["rescan"]["pushed"]), 1)
+        self.assertEqual(gres["rescan"]["pushed"][0]["player_id"], "1001")
+
+        # 3. 实时卡组编辑推送
+        edited = _make_deck(div=408, cards=[{"xp": 3, "uid": 100, "tid": 0}])
+        st, _, dres = owner.req("POST", "/api/rooms/warno-server1/deck-push",
+                                {"player_id": "1001", "deck_code": edited})
+        self.assertEqual(st, 200)
+        self.assertTrue(dres["ok"])
+
+        # 4. 读取玩家当前卡组接口返回已更新的新卡组
+        st, _, got = owner.req("GET", "/api/rooms/warno-server1/deck/1001")
+        self.assertEqual(st, 200)
+        self.assertEqual(got["deck_code"], edited)
+        self.assertEqual(got["parsed"]["cards"][0]["xp"], 3)
+
+        # 5. 检查 RCON 历史：归属账号=2779304136、密码已脱敏、包含 guard 与 deck_edit 来源
+        st, _, hist = owner.req("GET", "/api/admin/rcon-history?username=2779304136")
+        self.assertEqual(st, 200)
+        cmds = [it["command"] for it in hist["items"]]
+        sources = {it["source"] for it in hist["items"]}
+        self.assertIn("setsvar Password <redacted>", cmds)
+        self.assertNotIn("RoomPass999", json.dumps(hist))
+        self.assertTrue({"action", "guard", "deck_edit"}.issubset(sources))
+
+        # 6. 检查流量计量已真实累计
+        st, _, traf = owner.req("GET", "/api/admin/traffic")
+        self.assertEqual(st, 200)
+        self.assertGreater(traf["traffic"]["total_bytes"], 0)
+        self.assertIn("2779304136", traf["traffic"]["by_user"])
+
+    def test_bug034_all_four_sse_fixes_over_real_socket(self):
+        # 1. Last-Event-ID 必须优先于 ?since=0（同时传两者时，只收 seq>1 的事件）
+        owner = _Client(self.port)
+        owner.req("POST", "/api/auth/login",
+                  {"username": "2779304136", "password": "OwnerSecret#1"})
+        # 产生 2 条事件（seq=1 player_update ready=True，seq=2 room_status log_ok=False）
+        self.store.apply({
+            "VPS1": [
+                _pub_room("warno-server1", [_pub_player("1001", "alice", ready=True)]),
+                _pub_room("warno-server2", [_pub_player("2001", "bob")]),
+            ]
+        })
+        self.store.apply({
+            "VPS1": [
+                _pub_room("warno-server1", [_pub_player("1001", "alice", ready=True)], log_ok=False),
+                _pub_room("warno-server2", [_pub_player("2001", "bob")]),
+            ]
+        })
+        self.assertEqual(self.store.seq, 2)
+
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        req = (
+            "GET /api/events?since=0 HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Cookie: %s\r\n"
+            "Last-Event-ID: 1\r\n\r\n" % owner.cookie
+        ).encode()
+        s.sendall(req)
+        buf = b""
+        while b"data:" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        s.close()
+        text = buf.decode("utf-8", "replace")
+        self.assertIn("x-accel-buffering: no", text.lower())
+        self.assertIn("event: room_status", text)
+        self.assertNotIn("event: player_update", text)
+
+        # 2. ping 事件 data JSON 必须包含 "kind":"ping"
+        old_hb = W.HEARTBEAT_S
+        W.HEARTBEAT_S = 0.2
+        try:
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+            s.sendall((
+                "GET /api/events?since=2 HTTP/1.1\r\n"
+                "Host: 127.0.0.1\r\n"
+                "Cookie: %s\r\n\r\n" % owner.cookie
+            ).encode())
+            buf = b""
+            end = time.monotonic() + 2
+            while time.monotonic() < end and b"event: ping" not in buf:
+                buf += s.recv(4096)
+            s.close()
+        finally:
+            W.HEARTBEAT_S = old_hb
+        ping_line = [ln for ln in buf.decode("utf-8", "replace").splitlines() if ln.startswith("data:")][-1]
+        ping_obj = json.loads(ping_line[len("data:"):].strip())
+        self.assertEqual(ping_obj.get("kind"), "ping")
+
+        # 3. snapshot 事件 data JSON 必须包含 {"kind":"snapshot", "seq":..., "snapshot":{...}}
+        tiny = W.Store(ring_size=1, rich_events=True)
+        tiny.apply({"VPS1": [_pub_room("warno-server1", [_pub_player("1", "a")])]})
+        tiny.apply({"VPS1": [_pub_room("warno-server1", [_pub_player("1", "a"), _pub_player("2", "b")])]})
+        tiny.apply({"VPS1": [_pub_room("warno-server1", [_pub_player("1", "a"), _pub_player("2", "b"), _pub_player("3", "c")])]})
+        p2 = _free_port()
+        h2, _ = W.serve(tiny, p2, static_dir=self.static)
+        try:
+            s = socket.create_connection(("127.0.0.1", p2), timeout=3)
+            s.sendall(b"GET /api/events?since=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            buf = b""
+            while b"data:" not in buf:
+                buf += s.recv(4096)
+            s.close()
+        finally:
+            h2.shutdown()
+            h2.server_close()
+        snap_line = [ln for ln in buf.decode("utf-8", "replace").splitlines() if ln.startswith("data:")][0]
+        snap_obj = json.loads(snap_line[len("data:"):].strip())
+        self.assertEqual(snap_obj.get("kind"), "snapshot")
+        self.assertEqual(snap_obj.get("seq"), 2)
+        self.assertIn("sites", snap_obj.get("snapshot", {}))
+
+
+if __name__ == "__main__":
+    unittest.main()

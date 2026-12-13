@@ -20,6 +20,7 @@ WARNO 日志代理（本地版）—— 单文件、零依赖
 
 import argparse
 import base64
+import hmac
 import json
 import os
 import re
@@ -34,7 +35,7 @@ from collections import OrderedDict, deque
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.1.9"   # 2026-12-11：连接空闲超时会自动断开，不再积攒卡死的线程（BUG-029）
+VERSION = "0.2.0"   # 2026-12-13：BUG-032 连续两轮防抖 + BUG-033 静默断连 + 安全加固（hmac/去query token/请求体上限）
 # 打包时刻：用来确认服务器上跑的到底是不是最新这一份
 BUILD = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime())
 
@@ -2229,17 +2230,29 @@ def log_online(st):
 
 
 def reconcile(st):
-    """T6：日志名单与 RCON 名单对账；差异写审计并计数，返回差异 pid 列表。"""
+    """T6 + BUG-032：日志名单与 RCON 名单对账（连续两轮不一致才计数/记审计）。
+
+    2026-12-12 排查证实单轮差异均为 0.2s 级日志刷盘时间差，60s 内自愈；
+    仅同一玩家连续两轮都在差异集合里，才视为真正漂移并计入 roster_mismatches。
+    """
     if st.rcon_online is None:
         return []
     lo = log_online(st)
     ro = {str(i) for i, _ in st.rcon_online}
-    if lo == ro:
+    diff = lo ^ ro
+    prev = getattr(st, "_pending_mismatch", set())
+    if not diff:
+        st._pending_mismatch = set()
+        return []
+    confirmed = diff & prev
+    st._pending_mismatch = set(diff)
+    if not confirmed:
         return []
     st.roster_mismatches += 1
     audit('roster_mismatch', {'room': st.container,
-                              'log_only': sorted(lo - ro), 'rcon_only': sorted(ro - lo)})
-    return sorted(lo ^ ro)
+                              'log_only': sorted((lo - ro) & confirmed),
+                              'rcon_only': sorted((ro - lo) & confirmed)})
+    return sorted(confirmed)
 
 
 def seed_roster(st):
@@ -2373,13 +2386,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.token:
             return True
         given = self.headers.get("X-Agent-Token")
-        if given == self.token:
-            return True
-        if "token=" in (self.path or ""):
-            from urllib.parse import parse_qs, urlparse
-            q = parse_qs(urlparse(self.path).query)
-            return q.get("token", [""])[0] == self.token
-        return False
+        if not isinstance(given, str) or not given:
+            return False
+        # 安全加固：恒定时间比对，且不再接受 ?token= URL 参数避免令牌进日志
+        return hmac.compare_digest(given, str(self.token))
 
     def _send(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
@@ -2520,6 +2530,8 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             n = int(self.headers.get("Content-Length") or 0)
+            if n < 0 or n > 2 * 1024 * 1024:
+                return self._send({"ok": False, "error": "请求体过大（上限 2MB）"}, 413)
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
             if not isinstance(body, dict):
                 raise ValueError("请求体必须是 JSON 对象")
@@ -2714,6 +2726,18 @@ class TLSThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     disable_nagle_algorithm = True
     ctx = None
+
+    def handle_error(self, request, client_address):
+        # BUG-033：对端直接断开/重置连接时不打印整段 Traceback，只记一行简短说明
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            try:
+                host = client_address[0] if client_address else "?"
+                print("[http] %s  对端断开连接 (%s)" % (host, type(exc).__name__), flush=True)
+            except Exception:
+                pass
+            return
+        super().handle_error(request, client_address)
 
     def process_request_thread(self, request, client_address):
         if self.ctx is not None:

@@ -1,0 +1,715 @@
+# -*- coding: utf-8 -*-
+"""网页版认证、细粒度权限（RBAC）与操作/RCON 审计模块（纯 Python 标准库 + SQLite）。
+
+设计要点：
+  1. 密码使用 stdlib hashlib.scrypt 加随机盐哈希，恒定时间比对（hmac.compare_digest），
+     代码中绝不硬编码任何真实明文密码。
+  2. 会话令牌 32 字节随机值（secrets.token_urlsafe），库里只存 SHA-256 哈希，支持随时吊销。
+  3. 登录防爆破：按「IP + 账号」滑动窗口限流，连续失败超限自动锁定冷却。
+  4. 现代风角色体系：
+     - superadmin（超级管理员）：默认 2779304136 / 273200529，拥有全部权限与账号管理权
+     - admin（管理员）
+     - moderator（协管员）
+     - viewer（观察员）
+  5. 7 项细粒度权限 + 房间级授权（["*"] 或指定房间列表）：
+     view / moderate / ban / room_ops / guard / deck_edit / rcon
+  6. 全量操作审计（audit_logs）与 RCON 指令专表（rcon_history），
+     自动对密码类指令脱敏（setsvar Password <redacted>）。
+"""
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from collections import deque
+
+# 现代风角色展示名
+ROLE_LABELS = {
+    "superadmin": "超级管理员",
+    "admin": "管理员",
+    "moderator": "协管员",
+    "viewer": "观察员",
+}
+
+VALID_ROLES = tuple(ROLE_LABELS.keys())
+
+# 7 项细粒度权限
+ALL_PERMISSIONS = (
+    "view",       # 查看面板、在线玩家、地图与卡组
+    "moderate",   # 踢出、跳边、改名
+    "ban",        # 封禁、解封、查看封禁名单
+    "room_ops",   # 换图、改轮换池、改游戏设置（仅 RCON）、重启房间
+    "guard",      # 开关卡组保安、增删黑名单
+    "deck_edit",  # 实时卡组编辑并推送
+    "rcon",       # 实时 RCON 控制台发指令
+)
+
+PERMISSION_LABELS = {
+    "view": "只读看板与卡组查看",
+    "moderate": "踢出 / 跳边 / 改名",
+    "ban": "封禁 / 解封管理",
+    "room_ops": "换图 / 设置 / 重启房间",
+    "guard": "卡组保安黑名单",
+    "deck_edit": "实时卡组编辑推送",
+    "rcon": "RCON 控制台指令",
+}
+
+# 创建子账号时的默认权限模板（创建时仍可逐项勾选微调）
+ROLE_DEFAULT_PERMS = {
+    "superadmin": list(ALL_PERMISSIONS),
+    "admin": ["view", "moderate", "ban", "room_ops", "guard", "deck_edit"],
+    "moderator": ["view", "moderate", "guard"],
+    "viewer": ["view"],
+}
+
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{2,32}$")
+ROOM_RE = re.compile(r"^(\*|[A-Za-z0-9_.-]{1,64})$")
+
+# 密码脱敏正则：匹配 setsvar Password <任意非空内容>
+_PW_CMD_RE = re.compile(r"(?i)^(\s*setsvar\s+password\s+)(.+)$")
+_PW_KEYS = frozenset({"password", "pw", "passwd", "rcon_password", "token", "secret"})
+
+# scrypt 参数（Python 3.13/3.14 标准库支持，单次约 30~60ms，兼顾安全与低内存）
+_SCRYPT_N = 16384
+_SCRYPT_R = 8
+_SCRYPT_P = 1
+_SCRYPT_DKLEN = 32
+
+
+def hash_password(password):
+    """生成 scrypt 密码哈希字符串。"""
+    if not isinstance(password, str) or len(password) < 6:
+        raise ValueError("密码长度不能少于 6 位")
+    if len(password) > 128:
+        raise ValueError("密码长度不能超过 128 位")
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=_SCRYPT_N,
+        r=_SCRYPT_R,
+        p=_SCRYPT_P,
+        dklen=_SCRYPT_DKLEN,
+    )
+    return "scrypt$%d$%d$%d$%s$%s" % (
+        _SCRYPT_N, _SCRYPT_R, _SCRYPT_P, salt.hex(), dk.hex()
+    )
+
+
+def verify_password(password, stored):
+    """恒定时间校验明文密码是否匹配存储哈希。"""
+    if not isinstance(password, str) or not isinstance(stored, str):
+        return False
+    parts = stored.split("$")
+    if len(parts) != 6 or parts[0] != "scrypt":
+        return False
+    try:
+        n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+        salt = bytes.fromhex(parts[4])
+        expected = bytes.fromhex(parts[5])
+        actual = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=n,
+            r=r,
+            p=p,
+            dklen=len(expected),
+        )
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+
+def hash_token(raw_token):
+    return hashlib.sha256((raw_token or "").encode("utf-8")).hexdigest()
+
+
+def redact_command(cmd):
+    """把 RCON 密码指令的明文值替换成 <redacted>。清除密码（无参数）原样保留。"""
+    if not isinstance(cmd, str):
+        return ""
+    m = _PW_CMD_RE.match(cmd)
+    if m:
+        return m.group(1) + "<redacted>"
+    return cmd
+
+
+def redact_detail(obj):
+    """递归脱敏审计详情中的敏感字段。"""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in _PW_KEYS or "password" in kl:
+                out[k] = "<redacted>" if v else ""
+            elif kl == "command" and isinstance(v, str):
+                out[k] = redact_command(v)
+            else:
+                out[k] = redact_detail(v)
+        return out
+    if isinstance(obj, list):
+        return [redact_detail(x) for x in obj]
+    return obj
+
+
+def normalize_permissions(perms, role="viewer"):
+    """校验并去重权限列表；superadmin 强制拥有全部权限。"""
+    if role == "superadmin":
+        return list(ALL_PERMISSIONS)
+    if perms is None:
+        perms = ROLE_DEFAULT_PERMS.get(role, ["view"])
+    if not isinstance(perms, (list, tuple, set)):
+        raise ValueError("permissions 必须是数组")
+    valid_set = set(ALL_PERMISSIONS)
+    out = []
+    seen = set()
+    for p in perms:
+        if not isinstance(p, str) or p not in valid_set:
+            raise ValueError("未知权限项: %r" % (p,))
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    # 只要有任意操作权限，自动确保包含 view（否则连界面都看不到）
+    if out and "view" not in seen:
+        out.insert(0, "view")
+    return out
+
+
+def normalize_rooms(rooms, role="viewer"):
+    """校验房间白名单；superadmin 强制全部房间 ['*']。"""
+    if role == "superadmin":
+        return ["*"]
+    if rooms is None:
+        return ["*"]
+    if not isinstance(rooms, (list, tuple, set)):
+        raise ValueError("allowed_rooms 必须是数组")
+    out = []
+    seen = set()
+    for r in rooms:
+        if not isinstance(r, str) or not ROOM_RE.match(r):
+            raise ValueError("房间名格式非法: %r" % (r,))
+        if r == "*":
+            return ["*"]
+        if r not in seen:
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+class LoginRateLimiter(object):
+    """滑动窗口登录防爆破限流器（内存级，线程安全）。"""
+
+    def __init__(self, max_attempts=5, window_s=300.0, lock_s=300.0):
+        self.max_attempts = int(max_attempts)
+        self.window_s = float(window_s)
+        self.lock_s = float(lock_s)
+        self._lock = threading.Lock()
+        self._fails = {}      # key -> deque[timestamps]
+        self._locked_until = {}  # key -> epoch
+
+    def _keys(self, ip, username):
+        return ("ip:" + str(ip or ""), "user:" + str(username or "").lower())
+
+    def check(self, ip, username, now=None):
+        """检查是否被锁定。返回 (allowed: bool, retry_after_s: int)。"""
+        now = time.time() if now is None else float(now)
+        with self._lock:
+            retry = 0
+            for k in self._keys(ip, username):
+                until = self._locked_until.get(k, 0.0)
+                if until > now:
+                    retry = max(retry, int(until - now) + 1)
+            return (retry == 0), retry
+
+    def record_failure(self, ip, username, now=None):
+        now = time.time() if now is None else float(now)
+        with self._lock:
+            for k in self._keys(ip, username):
+                dq = self._fails.setdefault(k, deque())
+                cutoff = now - self.window_s
+                while dq and dq[0] < cutoff:
+                    dq.popleft()
+                dq.append(now)
+                if len(dq) >= self.max_attempts:
+                    self._locked_until[k] = now + self.lock_s
+                    dq.clear()
+
+    def record_success(self, ip, username):
+        with self._lock:
+            for k in self._keys(ip, username):
+                self._fails.pop(k, None)
+                self._locked_until.pop(k, None)
+
+
+class AuthDB(object):
+    """SQLite 认证、权限与审计存储。线程安全。"""
+
+    def __init__(self, db_path, session_ttl_s=7 * 86400):
+        self.db_path = db_path
+        self.session_ttl_s = int(session_ttl_s)
+        self._lock = threading.RLock()
+        self.limiter = LoginRateLimiter()
+        parent = os.path.dirname(os.path.abspath(db_path))
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._init_schema()
+
+    def close(self):
+        with self._lock:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def _init_schema(self):
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                username TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL,
+                pw_hash TEXT NOT NULL,
+                permissions TEXT NOT NULL DEFAULT '["view"]',
+                allowed_rooms TEXT NOT NULL DEFAULT '["*"]',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                created_by TEXT NOT NULL DEFAULT 'system',
+                updated_at REAL NOT NULL,
+                last_login_at REAL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                ip TEXT NOT NULL DEFAULT '',
+                user_agent TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                last_seen_at REAL NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (username) REFERENCES users(username) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(username);
+
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at REAL NOT NULL,
+                username TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT '',
+                ip TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL,
+                room TEXT NOT NULL DEFAULT '',
+                target TEXT NOT NULL DEFAULT '',
+                detail_json TEXT NOT NULL DEFAULT '{}',
+                ok INTEGER NOT NULL DEFAULT 1,
+                result TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_logs(at DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(username);
+
+            CREATE TABLE IF NOT EXISTS rcon_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at REAL NOT NULL,
+                username TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT '',
+                ip TEXT NOT NULL DEFAULT '',
+                room TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'console',
+                command TEXT NOT NULL,
+                reply TEXT NOT NULL DEFAULT '',
+                ok INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE INDEX IF NOT EXISTS idx_rcon_at ON rcon_history(at DESC);
+            CREATE INDEX IF NOT EXISTS idx_rcon_user ON rcon_history(username);
+            CREATE INDEX IF NOT EXISTS idx_rcon_room ON rcon_history(room);
+        """)
+        self._conn.commit()
+
+    @staticmethod
+    def _row_to_user(row):
+        if row is None:
+            return None
+        role = row["role"]
+        try:
+            perms = json.loads(row["permissions"] or "[]")
+        except Exception:
+            perms = []
+        try:
+            rooms = json.loads(row["allowed_rooms"] or '["*"]')
+        except Exception:
+            rooms = []
+        if role == "superadmin":
+            perms = list(ALL_PERMISSIONS)
+            rooms = ["*"]
+        return {
+            "username": row["username"],
+            "display_name": row["display_name"] or row["username"],
+            "role": role,
+            "role_label": ROLE_LABELS.get(role, role),
+            "permissions": perms,
+            "allowed_rooms": rooms,
+            "enabled": bool(row["enabled"]),
+            "created_at": row["created_at"],
+            "created_by": row["created_by"],
+            "updated_at": row["updated_at"],
+            "last_login_at": row["last_login_at"],
+        }
+
+    # ---------------- 账号管理 ----------------
+    def create_user(self, username, password, role="viewer", display_name="",
+                    permissions=None, allowed_rooms=None, created_by="system",
+                    enabled=True):
+        if not isinstance(username, str) or not USERNAME_RE.match(username):
+            raise ValueError("用户名格式非法（仅支持 2-32 位字母/数字/._-）")
+        if role not in VALID_ROLES:
+            raise ValueError("未知角色: %s" % role)
+        perms = normalize_permissions(permissions, role=role)
+        rooms = normalize_rooms(allowed_rooms, role=role)
+        pw_hash = hash_password(password)
+        now = time.time()
+        with self._lock:
+            exists = self._conn.execute(
+                "SELECT 1 FROM users WHERE username=?", (username,)
+            ).fetchone()
+            if exists:
+                raise ValueError("用户名已存在: %s" % username)
+            self._conn.execute(
+                """INSERT INTO users
+                   (username, display_name, role, pw_hash, permissions, allowed_rooms,
+                    enabled, created_at, created_by, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (username, (display_name or username).strip()[:40], role, pw_hash,
+                 json.dumps(perms, ensure_ascii=False),
+                 json.dumps(rooms, ensure_ascii=False),
+                 1 if enabled else 0, now, created_by, now),
+            )
+            self._conn.commit()
+            return self.get_user(username)
+
+    def ensure_user(self, username, password, role="superadmin", display_name=""):
+        """幂等初始化账号（已存在则不覆盖密码）。返回 (user, created: bool)。"""
+        with self._lock:
+            existing = self.get_user(username)
+            if existing is not None:
+                return existing, False
+            return self.create_user(
+                username=username,
+                password=password,
+                role=role,
+                display_name=display_name or username,
+                created_by="bootstrap",
+            ), True
+
+    def get_user(self, username):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM users WHERE username=?", (username,)
+            ).fetchone()
+            return self._row_to_user(row)
+
+    def list_users(self):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM users ORDER BY (role='superadmin') DESC, created_at ASC"
+            ).fetchall()
+            return [self._row_to_user(r) for r in rows]
+
+    def update_user(self, username, display_name=None, role=None,
+                    permissions=None, allowed_rooms=None, enabled=None,
+                    password=None):
+        with self._lock:
+            cur = self.get_user(username)
+            if cur is None:
+                raise KeyError("账号不存在: %s" % username)
+            new_role = cur["role"] if role is None else role
+            if new_role not in VALID_ROLES:
+                raise ValueError("未知角色: %s" % new_role)
+            new_name = cur["display_name"] if display_name is None else str(display_name).strip()[:40]
+            new_perms = normalize_permissions(
+                cur["permissions"] if permissions is None else permissions,
+                role=new_role,
+            )
+            new_rooms = normalize_rooms(
+                cur["allowed_rooms"] if allowed_rooms is None else allowed_rooms,
+                role=new_role,
+            )
+            new_enabled = cur["enabled"] if enabled is None else bool(enabled)
+
+            # 保护底线：不允许禁用或降级最后一个启用的超级管理员
+            if cur["role"] == "superadmin" and (new_role != "superadmin" or not new_enabled):
+                active_sa = self._conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE role='superadmin' AND enabled=1"
+                ).fetchone()[0]
+                if active_sa <= 1:
+                    raise ValueError("不能禁用或降级最后一个启用的超级管理员")
+
+            now = time.time()
+            if password is not None:
+                pw_hash = hash_password(password)
+                self._conn.execute(
+                    """UPDATE users SET display_name=?, role=?, pw_hash=?,
+                       permissions=?, allowed_rooms=?, enabled=?, updated_at=?
+                       WHERE username=?""",
+                    (new_name or username, new_role, pw_hash,
+                     json.dumps(new_perms, ensure_ascii=False),
+                     json.dumps(new_rooms, ensure_ascii=False),
+                     1 if new_enabled else 0, now, username),
+                )
+            else:
+                self._conn.execute(
+                    """UPDATE users SET display_name=?, role=?,
+                       permissions=?, allowed_rooms=?, enabled=?, updated_at=?
+                       WHERE username=?""",
+                    (new_name or username, new_role,
+                     json.dumps(new_perms, ensure_ascii=False),
+                     json.dumps(new_rooms, ensure_ascii=False),
+                     1 if new_enabled else 0, now, username),
+                )
+            # 账号被禁用或改密码时，立刻吊销其所有现有会话
+            if (not new_enabled) or (password is not None):
+                self._conn.execute(
+                    "UPDATE sessions SET revoked=1 WHERE username=?", (username,)
+                )
+            self._conn.commit()
+            return self.get_user(username)
+
+    def delete_user(self, username):
+        with self._lock:
+            cur = self.get_user(username)
+            if cur is None:
+                raise KeyError("账号不存在: %s" % username)
+            if cur["role"] == "superadmin":
+                sa_cnt = self._conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE role='superadmin' AND enabled=1"
+                ).fetchone()[0]
+                if sa_cnt <= 1:
+                    raise ValueError("不能删除最后一个超级管理员")
+            self._conn.execute("DELETE FROM sessions WHERE username=?", (username,))
+            self._conn.execute("DELETE FROM users WHERE username=?", (username,))
+            self._conn.commit()
+
+    # ---------------- 登录与会话 ----------------
+    def authenticate(self, username, password, ip="", user_agent="", now=None):
+        """校验账号密码并签发会话。返回 dict: {ok, token, user, error, retry_after}。"""
+        now = time.time() if now is None else float(now)
+        username = str(username or "").strip()
+        allowed, retry = self.limiter.check(ip, username, now=now)
+        if not allowed:
+            return {"ok": False, "error": "登录失败次数过多，请 %d 秒后再试" % retry,
+                    "status": 429, "retry_after": retry}
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM users WHERE username=?", (username,)
+            ).fetchone()
+            if row is None or not verify_password(password, row["pw_hash"]):
+                self.limiter.record_failure(ip, username, now=now)
+                self.log_audit(username or "anonymous", "", ip, "login_failed",
+                               ok=False, result="用户名或密码错误")
+                return {"ok": False, "error": "用户名或密码错误", "status": 401}
+            if not row["enabled"]:
+                self.log_audit(username, row["role"], ip, "login_blocked",
+                               ok=False, result="账号已停用")
+                return {"ok": False, "error": "该账号已被停用，请联系超级管理员", "status": 403}
+
+            self.limiter.record_success(ip, username)
+            raw_token = secrets.token_urlsafe(32)
+            th = hash_token(raw_token)
+            exp = now + self.session_ttl_s
+            self._conn.execute(
+                """INSERT INTO sessions
+                   (token_hash, username, ip, user_agent, created_at, expires_at, last_seen_at, revoked)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 0)""",
+                (th, username, str(ip or "")[:64], str(user_agent or "")[:200],
+                 now, exp, now),
+            )
+            self._conn.execute(
+                "UPDATE users SET last_login_at=? WHERE username=?", (now, username)
+            )
+            self._conn.commit()
+            user = self.get_user(username)
+            self.log_audit(username, user["role"], ip, "login", ok=True, result="登录成功")
+            return {"ok": True, "token": raw_token, "expires_at": exp, "user": user}
+
+    def verify_session(self, raw_token, now=None):
+        """校验会话令牌，有效则返回最新 user dict（含最新权限），否则返回 None。"""
+        if not raw_token or not isinstance(raw_token, str):
+            return None
+        now = time.time() if now is None else float(now)
+        th = hash_token(raw_token)
+        with self._lock:
+            srow = self._conn.execute(
+                "SELECT username, expires_at, revoked FROM sessions WHERE token_hash=?",
+                (th,),
+            ).fetchone()
+            if srow is None or srow["revoked"] or srow["expires_at"] <= now:
+                return None
+            user = self.get_user(srow["username"])
+            if user is None or not user["enabled"]:
+                return None
+            self._conn.execute(
+                "UPDATE sessions SET last_seen_at=? WHERE token_hash=?", (now, th)
+            )
+            self._conn.commit()
+            return user
+
+    def revoke_session(self, raw_token):
+        if not raw_token:
+            return
+        th = hash_token(raw_token)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sessions SET revoked=1 WHERE token_hash=?", (th,)
+            )
+            self._conn.commit()
+
+    def revoke_user_sessions(self, username):
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sessions SET revoked=1 WHERE username=?", (username,)
+            )
+            self._conn.commit()
+
+    # ---------------- 权限判定 ----------------
+    @staticmethod
+    def can(user, perm, room=None):
+        """核心鉴权函数：判断用户是否拥有指定权限（以及指定房间授权）。"""
+        if not user or not user.get("enabled"):
+            return False
+        if user.get("role") == "superadmin":
+            return True
+        if perm == "superadmin":
+            return False
+        if perm not in (user.get("permissions") or ()):
+            return False
+        if room is not None:
+            allowed = user.get("allowed_rooms") or []
+            if "*" not in allowed and room not in allowed:
+                return False
+        return True
+
+    @staticmethod
+    def room_allowed(user, room):
+        if not user or not user.get("enabled"):
+            return False
+        if user.get("role") == "superadmin":
+            return True
+        allowed = user.get("allowed_rooms") or []
+        return ("*" in allowed) or (room in allowed)
+
+    # ---------------- 审计与 RCON 历史 ----------------
+    def log_audit(self, username, role, ip, action, room="", target="",
+                  detail=None, ok=True, result=""):
+        now = time.time()
+        safe_detail = redact_detail(detail or {})
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO audit_logs
+                   (at, username, role, ip, action, room, target, detail_json, ok, result)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (now, str(username or ""), str(role or ""), str(ip or "")[:64],
+                 str(action or ""), str(room or ""), str(target or "")[:128],
+                 json.dumps(safe_detail, ensure_ascii=False, separators=(",", ":")),
+                 1 if ok else 0, str(result or "")[:500]),
+            )
+            self._conn.commit()
+
+    def log_rcon(self, username, role, ip, room, command, reply="",
+                 source="console", ok=True):
+        """记录每一条 RCON 指令及其归属账号（自动脱敏密码）。"""
+        now = time.time()
+        safe_cmd = redact_command(str(command or ""))
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO rcon_history
+                   (at, username, role, ip, room, source, command, reply, ok)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (now, str(username or ""), str(role or ""), str(ip or "")[:64],
+                 str(room or ""), str(source or "console"),
+                 safe_cmd[:500], str(reply or "")[:1000], 1 if ok else 0),
+            )
+            self._conn.commit()
+
+    def query_audit(self, username=None, action=None, room=None, limit=100, offset=0):
+        limit = max(1, min(int(limit or 100), 500))
+        offset = max(0, int(offset or 0))
+        clauses, params = [], []
+        if username:
+            clauses.append("username=?")
+            params.append(username)
+        if action:
+            clauses.append("action=?")
+            params.append(action)
+        if room:
+            clauses.append("room=?")
+            params.append(room)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM audit_logs %s ORDER BY id DESC LIMIT ? OFFSET ?" % where,
+                params + [limit, offset],
+            ).fetchall()
+            out = []
+            for r in rows:
+                try:
+                    det = json.loads(r["detail_json"] or "{}")
+                except Exception:
+                    det = {}
+                out.append({
+                    "id": r["id"],
+                    "at": r["at"],
+                    "username": r["username"],
+                    "role": r["role"],
+                    "role_label": ROLE_LABELS.get(r["role"], r["role"]),
+                    "ip": r["ip"],
+                    "action": r["action"],
+                    "room": r["room"],
+                    "target": r["target"],
+                    "detail": det,
+                    "ok": bool(r["ok"]),
+                    "result": r["result"],
+                })
+            return out
+
+    def query_rcon_history(self, username=None, room=None, source=None,
+                           limit=100, offset=0):
+        limit = max(1, min(int(limit or 100), 500))
+        offset = max(0, int(offset or 0))
+        clauses, params = [], []
+        if username:
+            clauses.append("username=?")
+            params.append(username)
+        if room:
+            clauses.append("room=?")
+            params.append(room)
+        if source:
+            clauses.append("source=?")
+            params.append(source)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM rcon_history %s ORDER BY id DESC LIMIT ? OFFSET ?" % where,
+                params + [limit, offset],
+            ).fetchall()
+            return [{
+                "id": r["id"],
+                "at": r["at"],
+                "username": r["username"],
+                "role": r["role"],
+                "role_label": ROLE_LABELS.get(r["role"], r["role"]),
+                "ip": r["ip"],
+                "room": r["room"],
+                "source": r["source"],
+                "command": r["command"],
+                "reply": r["reply"],
+                "ok": bool(r["ok"]),
+            } for r in rows]
