@@ -131,6 +131,23 @@ const gridData = computed(() => {
   return { byCat, catSlots, catAp, descCounts, apUsed, apMax };
 });
 
+function unitUsedCount(u: DivisionUnit): number {
+  return gridData.value.descCounts[u.descriptor] || 0;
+}
+
+function isUnitAtCap(u: DivisionUnit, excludeDescriptor?: string): boolean {
+  return Boolean(
+    u.max_cards &&
+      u.max_cards > 0 &&
+      unitUsedCount(u) >= u.max_cards &&
+      u.descriptor !== excludeDescriptor
+  );
+}
+
+function isSlotOverAp(cost: number): boolean {
+  return gridData.value.apUsed + cost > gridData.value.apMax;
+}
+
 const selectedCard = computed(() => {
   if (selectedCardKey.value == null) return null;
   const card = draftCards.value.find((c) => c.key === selectedCardKey.value);
@@ -143,19 +160,22 @@ const sameCategoryUnits = computed(() => {
   const cat = selectedCard.value?.unit?.cat;
   if (!cat || !catalog.value) return [];
   const q = replaceSearch.value.trim().toLowerCase();
-  return catalog.value.units.filter(
-    (u) => u.cat === cat && (!q || u.name.toLowerCase().includes(q) || String(u.uid).includes(q))
-  );
+  const excludeDesc = selectedCard.value?.unit?.descriptor;
+  return catalog.value.units
+    .filter((u) => u.cat === cat && (!q || u.name.toLowerCase().includes(q) || String(u.uid).includes(q)))
+    .sort((a, b) => Number(isUnitAtCap(a, excludeDesc)) - Number(isUnitAtCap(b, excludeDesc)));
 });
 
 const pickerUnits = computed(() => {
   if (!pickerCategory.value || !catalog.value) return [];
   const q = pickerSearch.value.trim().toLowerCase();
-  return catalog.value.units.filter(
-    (u) =>
-      u.cat === pickerCategory.value &&
-      (!q || u.name.toLowerCase().includes(q) || String(u.uid).includes(q))
-  );
+  return catalog.value.units
+    .filter(
+      (u) =>
+        u.cat === pickerCategory.value &&
+        (!q || u.name.toLowerCase().includes(q) || String(u.uid).includes(q))
+    )
+    .sort((a, b) => Number(isUnitAtCap(a)) - Number(isUnitAtCap(b)));
 });
 
 function emptySlotCosts(cat: string): number[] {
@@ -261,7 +281,7 @@ function openCardEditor(key: number) {
 }
 
 function openSlotPicker(cat: string, cost: number) {
-  if (!canEdit.value) return;
+  if (!canEdit.value || isSlotOverAp(cost)) return;
   pickerCategory.value = cat;
   pickerSlotCost.value = cost;
   pickerSearch.value = "";
@@ -283,9 +303,7 @@ function setCardTid(tid: number) {
 
 function replaceSelectedUnit(u: DivisionUnit) {
   if (!selectedCard.value) return;
-  const curCards = gridData.value.descCounts[u.descriptor] || 0;
-  const isSameDesc = selectedCard.value.unit?.descriptor === u.descriptor;
-  if (u.max_cards && !isSameDesc && curCards >= u.max_cards) {
+  if (isUnitAtCap(u, selectedCard.value.unit?.descriptor)) {
     toast(`「${u.name}」已达该师最大可带卡数 (${u.max_cards})`, "error");
     return;
   }
@@ -317,8 +335,7 @@ function addUnitIntoSlot(u: DivisionUnit) {
     toast(`「${u.name}」当前没有可用老练度`, "error");
     return;
   }
-  const curCards = gridData.value.descCounts[u.descriptor] || 0;
-  if (u.max_cards && curCards >= u.max_cards) {
+  if (isUnitAtCap(u)) {
     toast(`「${u.name}」已达该师最大可带卡数 (${u.max_cards})`, "error");
     return;
   }
@@ -376,7 +393,7 @@ async function validateAndPush() {
   if (!props.player) return;
   const code = await validateDraft();
   if (!code) {
-    toast("卡组校验未通过，请先修正红字错误", "error");
+    toast("卡组校验未通过，请先修正错误提示", "error");
     return;
   }
   pushing.value = true;
@@ -413,55 +430,55 @@ watch(
 <template>
   <div
     v-if="player"
-    class="fixed inset-0 z-40 bg-black/80 flex items-center justify-center p-2 sm:p-4"
+    class="fixed inset-0 z-40 bg-black/55 flex items-center justify-center p-2 sm:p-5"
     @click.self="emit('close')"
   >
-    <div class="relative w-full max-w-[1340px] max-h-[94vh] rounded border border-[#2f323b] bg-[#111215] shadow-2xl flex flex-col overflow-hidden">
+    <div class="relative w-full max-w-[1360px] max-h-[94vh] rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] shadow-2xl flex flex-col overflow-hidden">
       <!-- 顶栏：师徽、玩家、换师、AP 计量 -->
-      <div class="px-4 py-3 border-b border-[#24262c] bg-[#15161a] flex flex-wrap items-center justify-between gap-3">
-        <div class="flex items-center gap-3 min-w-0">
+      <div class="px-6 py-4 border-b border-[var(--border)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-4">
+        <div class="flex items-center gap-3.5 min-w-0">
           <img
             v-if="!textOnly && draftDivision"
             :src="`/images/divisions/${draftDivision}.webp?v=${encodeURIComponent(dataVersion)}`"
             alt=""
-            class="w-11 h-11 rounded-sm border border-[#2c2f37] bg-[#0d0e10] object-contain shrink-0"
+            class="w-11 h-11 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] object-contain shrink-0"
             @error="($event.target as HTMLImageElement).style.display = 'none'"
           />
-          <div class="min-w-0 space-y-0.5">
+          <div class="min-w-0 space-y-1">
             <div class="flex items-center gap-2 flex-wrap">
-              <h2 class="text-sm font-semibold text-[#eceef2]">{{ player.name }}</h2>
-              <span class="font-mono text-[11px] text-[#6d727d]">#{{ player.id }}</span>
+              <h2 class="text-base font-semibold text-[var(--ink)]">{{ player.name }}</h2>
+              <span class="font-mono text-xs text-[var(--ink-3)]">#{{ player.id }}</span>
               <span
                 v-if="catalog"
-                class="px-1.5 py-0.5 rounded-sm text-[10px] font-medium border"
+                class="px-2 py-0.5 rounded-md text-[11px] font-medium border"
                 :class="
                   catalog.coal === 0
-                    ? 'bg-[#121a24] border-[#4a80b5]/50 text-[#7da9d4]'
-                    : 'bg-[#211415] border-[#bf5049]/50 text-[#d67a74]'
+                    ? 'bg-[var(--nato-soft)] border-[var(--nato-border)] text-[var(--nato)]'
+                    : 'bg-[var(--pact-soft)] border-[var(--pact-border)] text-[var(--pact)]'
                 "
               >
                 {{ catalog.coal_label }}
               </span>
               <span
                 v-if="decoded && decoded.hits > 0"
-                class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm bg-[#bf5049] text-[10px] font-semibold text-white"
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--pact)] text-[11px] font-semibold text-white"
               >
-                <ShieldAlert class="w-3 h-3" />禁卡×{{ decoded.hits }}
+                <ShieldAlert class="w-3 h-3" />禁卡 ×{{ decoded.hits }}
               </span>
             </div>
             <div class="flex items-center gap-2 flex-wrap text-xs">
               <select
                 v-if="canEdit && divisions.length"
                 :value="draftDivision"
-                class="rounded-sm border border-[#2c2f37] bg-[#0d0e10] px-2 py-0.5 text-xs text-[#eceef2] focus:border-[#c8a55a] focus:outline-none max-w-[300px]"
+                class="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1 text-xs text-[var(--ink)] focus:border-[var(--border-strong)] focus:outline-none max-w-[320px]"
                 @change="onSwitchDivision(Number(($event.target as HTMLSelectElement).value))"
               >
                 <option v-for="d in divisions" :key="d.id" :value="d.id">
                   [{{ d.coal_label }}] {{ d.zh }} ({{ d.name }})
                 </option>
               </select>
-              <span v-else class="text-[#b5bac4]">{{ catalog?.zh || decoded?.div_zh || "未知师" }}</span>
-              <span v-if="canEdit" class="text-[11px] text-[#6d727d]">
+              <span v-else class="text-[var(--ink-2)]">{{ catalog?.zh || decoded?.div_zh || "未知师" }}</span>
+              <span v-if="canEdit" class="text-xs text-[var(--ink-3)]">
                 · 点击任意卡片改单卡，点击空槽加同类别单位
               </span>
             </div>
@@ -469,31 +486,31 @@ watch(
         </div>
 
         <div class="flex items-center gap-2.5">
-          <div class="px-3 py-1 rounded-sm border border-[#2c2f37] bg-[#0d0e10] font-mono text-xs tabular-nums">
-            <span class="text-[#8e939e] mr-1.5">AP</span>
+          <div class="px-3.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] font-mono text-xs tabular-nums">
+            <span class="text-[var(--ink-2)] mr-1.5">AP</span>
             <span
-              class="font-bold"
-              :class="gridData.apUsed > gridData.apMax ? 'text-[#bf5049]' : 'text-[#c8a55a]'"
+              class="font-bold text-sm"
+              :class="gridData.apUsed > gridData.apMax ? 'text-[var(--pact)]' : 'text-[var(--ink)]'"
             >
               {{ gridData.apUsed }}
             </span>
-            <span class="text-[#5b606b]"> / {{ gridData.apMax }}</span>
+            <span class="text-[var(--ink-3)]"> / {{ gridData.apMax }}</span>
           </div>
 
           <button
             v-if="rawCode"
             type="button"
-            class="inline-flex items-center gap-1 rounded-sm border border-[#2a2d35] bg-[#191b20] hover:border-[#3a3d46] px-2.5 py-1.5 text-xs text-[#cfd3dc] cursor-pointer"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] cursor-pointer transition"
             @click="copyCode(previewCode || rawCode)"
           >
-            <Check v-if="copied" class="w-3.5 h-3.5 text-[#63a375]" />
-            <Copy v-else class="w-3.5 h-3.5" />
+            <Check v-if="copied" class="w-3.5 h-3.5 text-[var(--ok)]" />
+            <Copy v-else class="w-3.5 h-3.5 text-[var(--ink-2)]" />
             {{ copied ? "已复制" : "复制代码" }}
           </button>
 
           <button
             type="button"
-            class="rounded-sm border border-[#2a2d35] bg-[#191b20] hover:border-[#bf5049]/60 p-1.5 text-[#9ea4af] hover:text-[#eceef2] cursor-pointer"
+            class="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer transition"
             @click="emit('close')"
           >
             <X class="w-4 h-4" />
@@ -504,26 +521,26 @@ watch(
       <!-- 校验错误横幅 -->
       <div
         v-if="editErrors.length"
-        class="px-4 py-2.5 border-b border-[#4f2624] bg-[#1d1314] text-xs text-[#f0b4b0] flex items-start gap-2"
+        class="px-6 py-3 border-b border-[var(--pact-border)] bg-[var(--pact-soft)] text-xs text-[var(--pact)] flex items-start gap-2"
       >
-        <AlertTriangle class="w-4 h-4 text-[#bf5049] shrink-0 mt-0.5" />
-        <div class="flex flex-wrap gap-x-4 gap-y-0.5">
+        <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
+        <div class="flex flex-wrap gap-x-4 gap-y-1 font-medium">
           <span v-for="(err, idx) in editErrors" :key="idx">• {{ err }}</span>
         </div>
       </div>
 
       <!-- 主画布：WARNO / WARYES 原生 8 排卡槽网格 -->
-      <div class="flex-1 overflow-y-auto divide-y divide-[#1d1f25]">
-        <div v-if="loading" class="py-20 text-center text-xs text-[#8e939e] font-mono">
-          LOADING DIVISION RULES &amp; DECK CARDS...
+      <div class="flex-1 overflow-y-auto divide-y divide-[var(--border)] bg-[var(--bg-canvas)]">
+        <div v-if="loading" class="py-20 text-center text-xs text-[var(--ink-3)] font-mono">
+          正在加载师规则与卡组单位...
         </div>
 
         <div v-else-if="!draftCards.length && !catalog" class="py-20 text-center space-y-3">
-          <p class="text-sm text-[#8e939e]">该玩家当前尚未配置卡组。</p>
+          <p class="text-sm text-[var(--ink-2)]">该玩家当前尚未配置卡组。</p>
           <button
             v-if="canEdit && divisions.length"
             type="button"
-            class="rounded bg-[#c8a55a] hover:bg-[#d6b56c] px-4 py-2 text-xs font-semibold text-[#14110b] cursor-pointer"
+            class="rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer"
             @click="onSwitchDivision(divisions[0].id)"
           >
             从官方师创建新卡组
@@ -534,38 +551,38 @@ watch(
           <div
             v-for="cat in CATEGORY_ORDER"
             :key="cat"
-            class="flex flex-col sm:flex-row gap-3 px-4 py-3 hover:bg-[#131418]/70 transition"
+            class="flex flex-col sm:flex-row gap-4 px-6 py-4 hover:bg-[var(--bg-surface)]/60 transition"
           >
             <!-- 左侧分类栏 -->
-            <div class="sm:w-20 shrink-0 flex sm:flex-col items-center sm:items-start justify-between sm:justify-start gap-1 pt-0.5">
-              <div class="text-xs font-semibold text-[#cfd3dc] tracking-wide">{{ CATEGORY_LABELS[cat] }}</div>
-              <div class="font-mono text-[11px] text-[#6d727d] tabular-nums">
+            <div class="sm:w-24 shrink-0 flex sm:flex-col items-center sm:items-start justify-between sm:justify-start gap-1 pt-1">
+              <div class="text-xs font-semibold text-[var(--ink)]">{{ CATEGORY_LABELS[cat] }}</div>
+              <div class="font-mono text-xs text-[var(--ink-2)] tabular-nums">
                 {{ gridData.catSlots[cat] || 0 }}/{{ categoryRuleMap.get(cat)?.max_slots ?? 0 }} 格
               </div>
-              <div class="font-mono text-[10px] text-[#c8a55a] tabular-nums">
+              <div class="font-mono text-[11px] text-[var(--ink-3)] tabular-nums">
                 {{ gridData.catAp[cat] || 0 }} AP
               </div>
             </div>
 
             <!-- 右侧横向卡槽 -->
-            <div class="flex flex-wrap items-start gap-2.5 flex-1">
+            <div class="flex flex-wrap items-start gap-3 flex-1">
               <!-- 已填单位卡 -->
               <div
                 v-for="card in gridData.byCat[cat]"
                 :key="card.key"
-                class="w-[166px] rounded-sm border overflow-hidden transition flex flex-col"
+                class="w-[172px] rounded-xl border overflow-hidden transition flex flex-col bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)]"
                 :class="[
                   selectedCardKey === card.key
-                    ? 'border-[#c8a55a] ring-1 ring-[#c8a55a] bg-[#1a1914]'
+                    ? 'border-[var(--ink)] ring-2 ring-[var(--ink)]/20'
                     : bannedSet.has(card.uid) || (card.tid && bannedSet.has(card.tid))
-                    ? 'border-[#bf5049] bg-[#1c1314]'
-                    : 'border-[#2a2d35] bg-[#16181c]',
-                  canEdit ? 'cursor-pointer hover:border-[#c8a55a]/80' : '',
+                    ? 'border-[var(--pact)]'
+                    : 'border-[var(--border)]',
+                  canEdit ? 'cursor-pointer hover:border-[var(--border-strong)]' : '',
                 ]"
                 @click="openCardEditor(card.key)"
               >
-                <!-- 媒体区 -->
-                <div class="relative h-[84px] bg-[#0b0c0e]">
+                <!-- 媒体区（深色暗角保证图片上数字清晰） -->
+                <div class="relative h-[84px] bg-zinc-900">
                   <UnitThumb
                     :uid="card.uid"
                     :cat="cat"
@@ -574,64 +591,84 @@ watch(
                     :text-only="textOnly"
                     fill
                   />
-                  <span class="absolute top-1 right-1 rounded-sm bg-black/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#e4c47a] tabular-nums">
+                  <span class="absolute top-1.5 right-1.5 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white tabular-nums">
                     {{ card.unit?.price ?? "-" }}
                   </span>
-                  <div class="absolute right-1 top-6 rounded-sm bg-black/70 px-1 py-0.5">
+                  <div class="absolute right-1.5 top-7 rounded bg-black/65 px-1 py-0.5">
                     <VetIcon :xp="card.xp" size="sm" />
                   </div>
-                  <span class="absolute left-1 bottom-1 rounded-sm bg-black/85 border border-white/10 px-1.5 py-0.5 font-mono text-[11px] font-bold text-white tabular-nums">
+                  <span class="absolute left-1.5 bottom-1.5 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[11px] font-bold text-white tabular-nums">
                     ×{{ card.qty || "?" }}
                   </span>
                   <span
+                    v-if="card.unit?.max_cards && (gridData.descCounts[card.unit.descriptor] || 0) >= card.unit.max_cards"
+                    class="absolute right-1.5 bottom-1.5 rounded bg-[#52525b] px-1.5 py-0.5 text-[10px] font-semibold text-white"
+                  >
+                    已满 {{ gridData.descCounts[card.unit.descriptor] }}/{{ card.unit.max_cards }}
+                  </span>
+                  <span
                     v-if="bannedSet.has(card.uid) || (card.tid && bannedSet.has(card.tid))"
-                    class="absolute left-1 top-1 rounded-sm bg-[#bf5049] px-1 py-0.5 text-[9px] font-semibold text-white"
+                    class="absolute left-1.5 top-1.5 rounded bg-[var(--pact)] px-1.5 py-0.5 text-[10px] font-semibold text-white"
                   >
                     禁卡
                   </span>
                 </div>
 
                 <!-- 单位名与占用 AP -->
-                <div class="px-2 py-1.5 flex items-center justify-between gap-1">
-                  <span class="text-[11px] font-medium text-[#eceef2] truncate" :title="card.unit?.name">
+                <div class="px-2.5 py-2 flex items-center justify-between gap-1.5 bg-[var(--bg-surface)]">
+                  <span class="text-xs font-medium text-[var(--ink)] truncate" :title="card.unit?.name">
                     {{ card.unit?.name || unitNameById.get(card.uid)?.name || `#${card.uid}` }}
                   </span>
-                  <span class="font-mono text-[10px] text-[#6d727d] shrink-0">{{ card.slotCost }}AP</span>
+                  <span class="font-mono text-[11px] text-[var(--ink-3)] shrink-0">{{ card.slotCost }}AP</span>
                 </div>
 
                 <!-- 载具附着条 -->
                 <div
                   v-if="card.tid"
-                  class="border-t border-[#24272f] bg-[#111216] px-2 py-1 flex items-center justify-between gap-1 text-[10px]"
+                  class="border-t border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1 flex items-center justify-between gap-1 text-[11px]"
                 >
-                  <span class="text-[#8e939e] truncate">
+                  <span class="text-[var(--ink-2)] truncate">
                     + {{ unitNameById.get(card.tid)?.name || `#${card.tid}` }}
                   </span>
-                  <span class="font-mono text-[#c8a55a] shrink-0">
+                  <span class="font-mono text-[var(--ink-2)] shrink-0">
                     {{ unitNameById.get(card.tid)?.price ?? "-" }}
                   </span>
                 </div>
               </div>
 
-              <!-- 空槽（带对应格激活点） -->
+              <!-- 空槽（带对应格激活点，AP不足醒目灰显禁用） -->
               <button
                 v-for="(cost, sidx) in emptySlotCosts(cat)"
                 :key="`${cat}-empty-${sidx}`"
                 type="button"
-                :disabled="!canEdit"
-                class="w-[166px] h-[116px] rounded-sm border border-dashed border-[#292c34] bg-[#0f1013] flex flex-col items-center justify-center gap-1 transition"
+                :disabled="!canEdit || isSlotOverAp(cost)"
+                class="w-[172px] h-[118px] rounded-xl border border-dashed flex flex-col items-center justify-center gap-1.5 transition"
                 :class="
-                  canEdit
-                    ? 'hover:border-[#c8a55a]/70 hover:bg-[#171612] cursor-pointer group'
-                    : 'opacity-50 cursor-default'
+                  !canEdit
+                    ? 'border-[var(--border)] bg-[var(--bg-subtle)] opacity-50 cursor-default'
+                    : isSlotOverAp(cost)
+                    ? 'border-[var(--border)] bg-[var(--bg-subtle)] opacity-45 cursor-not-allowed'
+                    : 'border-[var(--border-strong)] bg-[var(--bg-surface)] hover:border-[var(--ink)] hover:bg-[var(--bg-hover)] cursor-pointer group'
                 "
                 @click="openSlotPicker(cat, cost)"
               >
-                <span class="font-mono text-base font-bold text-[#4d525e] group-hover:text-[#c8a55a] tabular-nums">
+                <span
+                  class="font-mono text-base font-semibold tabular-nums"
+                  :class="isSlotOverAp(cost) ? 'text-[var(--ink-3)]' : 'text-[var(--ink-2)] group-hover:text-[var(--ink)]'"
+                >
                   {{ cost }} AP
                 </span>
-                <span class="text-[10px] text-[#4d525e] group-hover:text-[#cfd3dc] flex items-center gap-0.5">
-                  <Plus v-if="canEdit" class="w-3 h-3" />
+                <span
+                  v-if="canEdit && isSlotOverAp(cost)"
+                  class="rounded bg-[#52525b] px-2 py-0.5 text-[10px] font-semibold text-white"
+                >
+                  AP 不足
+                </span>
+                <span
+                  v-else
+                  class="text-xs text-[var(--ink-3)] group-hover:text-[var(--ink)] flex items-center gap-1"
+                >
+                  <Plus v-if="canEdit" class="w-3.5 h-3.5" />
                   {{ canEdit ? `添 ${CATEGORY_LABELS[cat]}` : "空槽" }}
                 </span>
               </button>
@@ -643,12 +680,12 @@ watch(
       <!-- ========== 单卡轻编辑面板（点哪张卡就改那张） ========== -->
       <div
         v-if="selectedCard && canEdit"
-        class="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
+        class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
         @click.self="selectedCardKey = null"
       >
-        <div class="w-full max-w-md rounded border border-[#363944] bg-[#16181d] shadow-2xl overflow-hidden">
-          <div class="px-4 py-3 border-b border-[#26282e] bg-[#121317] flex items-center justify-between gap-2">
-            <div class="flex items-center gap-2.5 min-w-0">
+        <div class="w-full max-w-md rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] shadow-2xl overflow-hidden">
+          <div class="px-5 py-4 border-b border-[var(--border)] bg-[var(--bg-subtle)] flex items-center justify-between gap-3">
+            <div class="flex items-center gap-3 min-w-0">
               <UnitThumb
                 :uid="selectedCard.card.uid"
                 :cat="selectedCard.unit?.cat"
@@ -658,38 +695,38 @@ watch(
                 compact
               />
               <div class="min-w-0">
-                <div class="text-xs font-semibold text-[#eceef2] truncate">
+                <div class="text-sm font-semibold text-[var(--ink)] truncate">
                   {{ selectedCard.unit?.name || `#${selectedCard.card.uid}` }}
                 </div>
-                <div class="text-[11px] text-[#8e939e]">
+                <div class="text-xs text-[var(--ink-2)]">
                   {{ CATEGORY_LABELS[selectedCard.unit?.cat || ""] || "" }} · {{ selectedCard.unit?.price ?? "-" }} 分
                 </div>
               </div>
             </div>
             <button
               type="button"
-              class="text-[#8e939e] hover:text-[#eceef2] p-1 cursor-pointer"
+              class="rounded-lg p-1 text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--bg-hover)] cursor-pointer"
               @click="selectedCardKey = null"
             >
               <X class="w-4 h-4" />
             </button>
           </div>
 
-          <div class="p-4 space-y-4">
+          <div class="p-5 space-y-5">
             <!-- 1. 调老练度（WARYES 军衔杠） -->
-            <div class="space-y-1.5">
-              <div class="text-xs font-medium text-[#b5bac4]">老练度与数量</div>
-              <div class="grid grid-cols-4 gap-1.5">
+            <div class="space-y-2">
+              <div class="text-xs font-medium text-[var(--ink-2)]">老练度与数量</div>
+              <div class="grid grid-cols-4 gap-2">
                 <button
                   v-for="xp in ([0, 1, 2, 3] as const)"
                   :key="xp"
                   type="button"
                   :disabled="(selectedCard.unit?.vet_counts[xp] ?? 0) <= 0"
-                  class="flex flex-col items-center justify-center gap-1 rounded-sm border py-2 text-xs font-mono transition cursor-pointer disabled:opacity-25 disabled:cursor-not-allowed"
+                  class="flex flex-col items-center justify-center gap-1 rounded-xl border py-2.5 text-xs font-mono transition cursor-pointer disabled:opacity-25 disabled:cursor-not-allowed"
                   :class="
                     selectedCard.card.xp === xp
-                      ? 'border-[#c8a55a] bg-[#211d14] text-[#f0d592]'
-                      : 'border-[#2a2d35] bg-[#101114] text-[#9ea4af] hover:border-[#424652]'
+                      ? 'border-[var(--ink)] bg-[var(--cta-bg)] text-[var(--cta-fg)] font-semibold'
+                      : 'border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--ink-2)] hover:text-[var(--ink)] hover:border-[var(--border-strong)]'
                   "
                   @click="setCardXp(xp)"
                 >
@@ -702,12 +739,12 @@ watch(
             <!-- 2. 换载具 -->
             <div
               v-if="Array.isArray(selectedCard.unit?.transports) && (selectedCard.unit?.transports?.length || 0) > 0"
-              class="space-y-1.5"
+              class="space-y-2"
             >
-              <div class="text-xs font-medium text-[#b5bac4]">搭配载具</div>
+              <div class="text-xs font-medium text-[var(--ink-2)]">搭配载具</div>
               <select
                 :value="selectedCard.card.tid"
-                class="w-full rounded-sm border border-[#2a2d35] bg-[#0f1013] px-3 py-2 text-xs text-[#eceef2] focus:border-[#c8a55a] focus:outline-none"
+                class="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--ink)] focus:border-[var(--border-strong)] focus:outline-none"
                 @change="setCardTid(Number(($event.target as HTMLSelectElement).value))"
               >
                 <option
@@ -724,54 +761,76 @@ watch(
               </select>
             </div>
 
-            <!-- 3. 原位替换成同分类其他单位 -->
+            <!-- 3. 原位替换成同分类其他单位（达上限单位醒目灰显禁用） -->
             <div class="space-y-2">
               <button
                 type="button"
-                class="w-full rounded-sm border border-[#2a2d35] bg-[#111215] hover:border-[#c8a55a]/60 px-3 py-2 text-xs text-[#cfd3dc] text-left flex items-center justify-between cursor-pointer"
+                class="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-3.5 py-2.5 text-xs text-[var(--ink)] text-left flex items-center justify-between cursor-pointer transition"
                 @click="showReplaceList = !showReplaceList"
               >
-                <span>替换为「{{ CATEGORY_LABELS[selectedCard.unit?.cat || ""] }}」其他单位</span>
-                <span class="text-[#c8a55a]">{{ showReplaceList ? "收起" : "展开选择" }}</span>
+                <span class="font-medium">替换为「{{ CATEGORY_LABELS[selectedCard.unit?.cat || ""] }}」其他单位</span>
+                <span class="text-[var(--ink-2)]">{{ showReplaceList ? "收起" : "展开选择" }}</span>
               </button>
 
               <div v-if="showReplaceList" class="space-y-2">
                 <div class="relative">
-                  <Search class="w-3.5 h-3.5 text-[#5b606b] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <Search class="w-3.5 h-3.5 text-[var(--ink-3)] absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     v-model="replaceSearch"
                     type="text"
                     placeholder="搜同类别单位..."
-                    class="w-full rounded-sm border border-[#2a2d35] bg-[#0f1013] pl-8 pr-3 py-1.5 text-xs text-[#eceef2]"
+                    class="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
                   />
                 </div>
-                <div class="max-h-48 overflow-y-auto divide-y divide-[#22242a] border border-[#26282e] rounded-sm bg-[#101114]">
+                <div class="max-h-52 overflow-y-auto divide-y divide-[var(--border)] border border-[var(--border)] rounded-xl bg-[var(--bg-surface)]">
                   <button
                     v-for="u in sameCategoryUnits"
                     :key="u.uid"
                     type="button"
-                    class="w-full px-2.5 py-2 flex items-center justify-between gap-2 hover:bg-[#191b20] text-left text-xs cursor-pointer"
+                    :disabled="isUnitAtCap(u, selectedCard.unit?.descriptor)"
+                    class="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left text-xs transition"
+                    :class="
+                      isUnitAtCap(u, selectedCard.unit?.descriptor)
+                        ? 'grayscale opacity-55 bg-[var(--bg-subtle)] cursor-not-allowed'
+                        : 'hover:bg-[var(--bg-hover)] cursor-pointer'
+                    "
                     @click="replaceSelectedUnit(u)"
                   >
-                    <span class="text-[#eceef2] truncate">{{ u.name }}</span>
-                    <span class="font-mono text-[11px] text-[#c8a55a] shrink-0">{{ u.price ?? "-" }}分</span>
+                    <div class="flex items-center gap-2 min-w-0">
+                      <span class="text-[var(--ink)] font-medium truncate">{{ u.name }}</span>
+                      <span
+                        v-if="u.uid === selectedCard.card.uid"
+                        class="rounded bg-[var(--bg-subtle)] border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--ink-2)] shrink-0"
+                      >
+                        当前
+                      </span>
+                    </div>
+                    <div class="flex items-center gap-2 shrink-0">
+                      <span
+                        v-if="isUnitAtCap(u, selectedCard.unit?.descriptor)"
+                        class="rounded bg-[#52525b] px-2 py-0.5 text-[11px] font-semibold text-white"
+                      >
+                        已达上限 {{ unitUsedCount(u) }}/{{ u.max_cards }}
+                      </span>
+                      <span class="font-mono text-xs text-[var(--ink-2)]">{{ u.price ?? "-" }}分</span>
+                    </div>
                   </button>
                 </div>
               </div>
             </div>
           </div>
 
-          <div class="px-4 py-3 border-t border-[#26282e] bg-[#121317] flex items-center justify-between">
+          <div class="px-5 py-3.5 border-t border-[var(--border)] bg-[var(--bg-subtle)] flex items-center justify-between">
             <button
               type="button"
-              class="inline-flex items-center gap-1 rounded-sm border border-[#4f2624] bg-[#211313] hover:bg-[#bf5049] hover:text-white px-3 py-1.5 text-xs text-[#e08984] cursor-pointer transition"
+              class="inline-flex items-center gap-1.5 rounded-lg border border-[var(--pact-border)] bg-[var(--pact-soft)] hover:bg-[var(--pact)] hover:text-white px-3 py-1.5 text-xs font-medium text-[var(--pact)] cursor-pointer transition"
               @click="deleteSelectedCard"
             >
               <Trash2 class="w-3.5 h-3.5" />删除这张卡
             </button>
             <button
               type="button"
-              class="rounded-sm bg-[#c8a55a] hover:bg-[#d6b56c] px-4 py-1.5 text-xs font-semibold text-[#14110b] cursor-pointer"
+              class="rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-4 py-1.5 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer transition"
               @click="selectedCardKey = null"
             >
               完成
@@ -780,31 +839,31 @@ watch(
         </div>
       </div>
 
-      <!-- ========== 空槽单分类选卡面板（点空槽只看本类） ========== -->
+      <!-- ========== 空槽单分类选卡面板（达上限单位醒目灰显 + 已达上限 X/X） ========== -->
       <div
         v-if="pickerCategory && canEdit"
-        class="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
+        class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
         @click.self="pickerCategory = null"
       >
-        <div class="w-full max-w-2xl max-h-[82vh] rounded border border-[#363944] bg-[#16181d] shadow-2xl flex flex-col overflow-hidden">
-          <div class="px-4 py-3 border-b border-[#26282e] bg-[#121317] flex flex-wrap items-center justify-between gap-2">
-            <div class="text-xs font-semibold text-[#eceef2]">
+        <div class="w-full max-w-2xl max-h-[82vh] rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] shadow-2xl flex flex-col overflow-hidden">
+          <div class="px-5 py-4 border-b border-[var(--border)] bg-[var(--bg-subtle)] flex flex-wrap items-center justify-between gap-3">
+            <div class="text-sm font-semibold text-[var(--ink)]">
               添加到「{{ CATEGORY_LABELS[pickerCategory] }}」
-              <span class="ml-1.5 font-mono text-[#c8a55a]">（本槽消耗 {{ pickerSlotCost }} AP）</span>
+              <span class="ml-1.5 font-mono text-xs text-[var(--ink-2)]">（本槽消耗 {{ pickerSlotCost }} AP）</span>
             </div>
             <div class="flex items-center gap-2">
               <div class="relative">
-                <Search class="w-3.5 h-3.5 text-[#5b606b] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <Search class="w-3.5 h-3.5 text-[var(--ink-3)] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   v-model="pickerSearch"
                   type="text"
                   placeholder="搜本类单位..."
-                  class="rounded-sm border border-[#2a2d35] bg-[#0f1013] pl-8 pr-3 py-1 text-xs text-[#eceef2] w-44"
+                  class="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] w-48 focus:outline-none"
                 />
               </div>
               <button
                 type="button"
-                class="text-[#8e939e] hover:text-[#eceef2] p-1 cursor-pointer"
+                class="rounded-lg p-1 text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--bg-hover)] cursor-pointer"
                 @click="pickerCategory = null"
               >
                 <X class="w-4 h-4" />
@@ -812,12 +871,18 @@ watch(
             </div>
           </div>
 
-          <div class="flex-1 overflow-y-auto p-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <div class="flex-1 overflow-y-auto p-4 grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-[var(--bg-canvas)]">
             <button
               v-for="u in pickerUnits"
               :key="u.uid"
               type="button"
-              class="flex items-center gap-2.5 rounded-sm border border-[#26282e] bg-[#111215] hover:border-[#c8a55a] p-2 text-left transition cursor-pointer"
+              :disabled="isUnitAtCap(u)"
+              class="flex items-center gap-3 rounded-xl border p-2.5 text-left transition"
+              :class="
+                isUnitAtCap(u)
+                  ? 'grayscale opacity-55 border-[var(--border)] bg-[var(--bg-subtle)] cursor-not-allowed'
+                  : 'border-[var(--border)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] cursor-pointer'
+              "
               @click="addUnitIntoSlot(u)"
             >
               <UnitThumb
@@ -829,15 +894,21 @@ watch(
                 compact
               />
               <div class="min-w-0 flex-1">
-                <div class="text-xs font-medium text-[#eceef2] truncate">{{ u.name }}</div>
-                <div class="text-[11px] text-[#8e939e] flex items-center gap-2 mt-0.5 font-mono">
-                  <span class="text-[#c8a55a]">{{ u.price ?? "-" }}分</span>
-                  <span v-if="u.max_cards">
-                    {{ gridData.descCounts[u.descriptor] || 0 }}/{{ u.max_cards }}卡
+                <div class="text-xs font-semibold text-[var(--ink)] truncate">{{ u.name }}</div>
+                <div class="text-[11px] text-[var(--ink-2)] flex items-center gap-2 mt-1 font-mono">
+                  <span>{{ u.price ?? "-" }}分</span>
+                  <span v-if="u.max_cards && !isUnitAtCap(u)" class="text-[var(--ink-3)]">
+                    {{ unitUsedCount(u) }}/{{ u.max_cards }} 卡
                   </span>
                 </div>
               </div>
-              <Plus class="w-4 h-4 text-[#c8a55a] shrink-0" />
+              <span
+                v-if="isUnitAtCap(u)"
+                class="rounded-md bg-[#52525b] px-2 py-0.5 text-[11px] font-semibold text-white shrink-0"
+              >
+                已达上限 {{ unitUsedCount(u) }}/{{ u.max_cards }}
+              </span>
+              <Plus v-else class="w-4 h-4 text-[var(--ink-2)] shrink-0" />
             </button>
           </div>
         </div>
@@ -846,25 +917,29 @@ watch(
       <!-- 底部操作条 -->
       <div
         v-if="canEdit"
-        class="px-4 py-3 border-t border-[#24262c] bg-[#15161a] flex flex-wrap items-center justify-between gap-3"
+        class="px-6 py-4 border-t border-[var(--border)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-3"
       >
-        <div class="text-xs text-[#8e939e] flex items-center gap-2">
+        <div class="text-xs text-[var(--ink-2)] flex items-center gap-2.5">
           <span
-            class="px-2 py-0.5 rounded-sm text-[11px] font-mono"
-            :class="dirty ? 'bg-[#241f14] text-[#c8a55a]' : 'bg-[#191b20] text-[#6d727d]'"
+            class="px-2.5 py-0.5 rounded-md text-xs font-medium"
+            :class="
+              dirty
+                ? 'bg-[var(--warn-soft)] text-[var(--warn)]'
+                : 'bg-[var(--bg-subtle)] text-[var(--ink-3)]'
+            "
           >
             {{ dirty ? "已修改草稿" : "未修改" }}
           </span>
-          <span class="font-mono text-[11px] truncate max-w-md">
+          <span class="font-mono text-xs truncate max-w-md">
             {{ previewCode ? `已生成：${previewCode}` : `共 ${draftCards.length} 张单位卡` }}
           </span>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2.5">
           <button
             v-if="dirty && decoded"
             type="button"
-            class="inline-flex items-center gap-1 rounded-sm border border-[#2a2d35] bg-[#191b20] hover:border-[#424652] px-3 py-1.5 text-xs text-[#cfd3dc] cursor-pointer"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] px-3.5 py-2 text-xs font-medium text-[var(--ink)] cursor-pointer transition"
             @click="resetDraft"
           >
             <RotateCcw class="w-3.5 h-3.5" />还原
@@ -872,7 +947,7 @@ watch(
           <button
             type="button"
             :disabled="validating || !draftCards.length"
-            class="rounded-sm border border-[#2a2d35] bg-[#191b20] hover:border-[#424652] disabled:opacity-40 px-3.5 py-1.5 text-xs text-[#eceef2] cursor-pointer"
+            class="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] disabled:opacity-40 px-4 py-2 text-xs font-medium text-[var(--ink)] cursor-pointer transition"
             @click="validateDraft"
           >
             {{ validating ? "校验中..." : "仅校验生成" }}
@@ -880,7 +955,7 @@ watch(
           <button
             type="button"
             :disabled="validating || pushing || !draftCards.length"
-            class="inline-flex items-center gap-1.5 rounded-sm bg-[#c8a55a] hover:bg-[#d6b56c] disabled:opacity-40 px-4 py-1.5 text-xs font-semibold text-[#14110b] cursor-pointer"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] disabled:opacity-40 px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer transition"
             @click="validateAndPush"
           >
             <Send class="w-3.5 h-3.5" />

@@ -19,6 +19,7 @@ export interface ToastItem {
 }
 
 export type NavTab = "rooms" | "players" | "maps" | "settings" | "guard" | "rcon" | "admin";
+export type ThemeMode = "light" | "dark";
 
 const ROLE_LABELS_DEFAULT: Record<RoleKey, string> = {
   superadmin: "超级管理员",
@@ -43,6 +44,25 @@ const ROLE_DEFAULTS_FALLBACK: Record<RoleKey, PermKey[]> = {
   moderator: ["view", "moderate", "guard"],
   viewer: ["view"],
 };
+
+function readInitialTheme(): ThemeMode {
+  try {
+    const saved = localStorage.getItem("warno_theme");
+    if (saved === "dark" || saved === "light") return saved;
+  } catch {
+    // ignore
+  }
+  return "light";
+}
+
+function applyThemeClass(mode: ThemeMode) {
+  if (typeof document !== "undefined") {
+    document.documentElement.classList.toggle("dark", mode === "dark");
+  }
+}
+
+const theme = ref<ThemeMode>(readInitialTheme());
+applyThemeClass(theme.value);
 
 const authLoading = ref(true);
 const authEnabled = ref(true);
@@ -84,6 +104,16 @@ let pollTimer: ReturnType<typeof setInterval> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let sseFailures = 0;
 
+function toggleTheme() {
+  theme.value = theme.value === "light" ? "dark" : "light";
+  applyThemeClass(theme.value);
+  try {
+    localStorage.setItem("warno_theme", theme.value);
+  } catch {
+    // ignore
+  }
+}
+
 function toast(text: string, type: "success" | "error" | "info" = "info") {
   const id = toastSeq++;
   toasts.push({ id, text, type });
@@ -100,10 +130,10 @@ function toggleTextOnly() {
   try {
     localStorage.setItem("warno_text_only", textOnly.value ? "1" : "0");
   } catch {
-    // ignore storage errors
+    // ignore
   }
   toast(
-    textOnly.value ? "已开启极省流量纯文字模式（不加载单位图片）" : "已关闭纯文字模式（按需懒加载 WebP 单位卡）",
+    textOnly.value ? "已开启纯文字省流模式（不加载图片）" : "已关闭纯文字模式（按需加载 WebP 图片）",
     "info"
   );
 }
@@ -136,7 +166,11 @@ const currentRoom = computed<Room | null>(() => {
 
 function selectRoom(container: string, tab?: NavTab) {
   selectedRoomContainer.value = container;
-  if (tab) activeTab.value = tab;
+  if (tab) {
+    activeTab.value = tab;
+  } else if (activeTab.value === "rooms" || activeTab.value === "admin") {
+    activeTab.value = "players";
+  }
 }
 
 function stopRealtime() {
@@ -174,14 +208,14 @@ function handleIncomingEvent(raw: string) {
     if (ev.kind === "ping") return;
     state.value = applyEvent(state.value, ev);
     if (ev.kind === "data_version") {
-      toast(`游戏数据已热更新（${ev.data_version}），缓存已自动刷新`, "info");
+      toast(`游戏数据已热更新（${ev.data_version}），缓存已刷新`, "info");
       loadMetaCaches(true);
     }
     if (state.value.needSnapshot) {
       fetchSnapshot().catch(() => {});
     }
   } catch {
-    // ignore malformed frame
+    // ignore
   }
 }
 
@@ -350,6 +384,8 @@ async function logout() {
 
 export function useAppState() {
   return {
+    theme,
+    toggleTheme,
     authLoading,
     authEnabled,
     user,

@@ -181,15 +181,15 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="space-y-4">
-    <div class="flex flex-wrap items-center gap-2 border-b border-[#24262c] pb-3">
+  <div class="space-y-5">
+    <div class="flex flex-wrap items-center gap-2 border-b border-[var(--border)] pb-3.5">
       <button
         type="button"
-        class="inline-flex items-center gap-1.5 rounded-sm px-3 py-1.5 text-xs font-medium cursor-pointer border"
+        class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium cursor-pointer border transition"
         :class="
           subTab === 'users'
-            ? 'bg-[#c8a55a] border-[#c8a55a] text-[#14110b] font-semibold'
-            : 'bg-[#141518] border-[#26282e] text-[#9ea4af] hover:text-[#eceef2]'
+            ? 'bg-[var(--cta-bg)] border-[var(--cta-bg)] text-[var(--cta-fg)] font-semibold'
+            : 'bg-[var(--bg-surface)] border-[var(--border)] text-[var(--ink-2)] hover:text-[var(--ink)]'
         "
         @click="subTab = 'users'; loadUsers()"
       >
@@ -197,11 +197,11 @@ onMounted(() => {
       </button>
       <button
         type="button"
-        class="inline-flex items-center gap-1.5 rounded-sm px-3 py-1.5 text-xs font-medium cursor-pointer border"
+        class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium cursor-pointer border transition"
         :class="
           subTab === 'audit'
-            ? 'bg-[#c8a55a] border-[#c8a55a] text-[#14110b] font-semibold'
-            : 'bg-[#141518] border-[#26282e] text-[#9ea4af] hover:text-[#eceef2]'
+            ? 'bg-[var(--cta-bg)] border-[var(--cta-bg)] text-[var(--cta-fg)] font-semibold'
+            : 'bg-[var(--bg-surface)] border-[var(--border)] text-[var(--ink-2)] hover:text-[var(--ink)]'
         "
         @click="subTab = 'audit'; loadLogs()"
       >
@@ -209,11 +209,11 @@ onMounted(() => {
       </button>
       <button
         type="button"
-        class="inline-flex items-center gap-1.5 rounded-sm px-3 py-1.5 text-xs font-medium cursor-pointer border"
+        class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium cursor-pointer border transition"
         :class="
           subTab === 'traffic'
-            ? 'bg-[#c8a55a] border-[#c8a55a] text-[#14110b] font-semibold'
-            : 'bg-[#141518] border-[#26282e] text-[#9ea4af] hover:text-[#eceef2]'
+            ? 'bg-[var(--cta-bg)] border-[var(--cta-bg)] text-[var(--cta-fg)] font-semibold'
+            : 'bg-[var(--bg-surface)] border-[var(--border)] text-[var(--ink-2)] hover:text-[var(--ink)]'
         "
         @click="subTab = 'traffic'; loadTraffic()"
       >
@@ -221,15 +221,18 @@ onMounted(() => {
       </button>
     </div>
 
-    <div v-if="subTab === 'users'" class="rounded border border-[#26282e] bg-[#141518] overflow-hidden">
-      <div class="px-4 py-3 border-b border-[#24262c] flex items-center justify-between">
+    <div
+      v-if="subTab === 'users'"
+      class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] overflow-hidden"
+    >
+      <div class="px-5 py-4 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 class="text-sm font-semibold text-[#eceef2]">管理员与访客子账号</h2>
-          <p class="text-xs text-[#8e939e]">支持 4 级现代风角色、7 项权限复选框及房间级隔离，禁用即刻吊销会话</p>
+          <h2 class="text-sm font-semibold text-[var(--ink)]">管理员与访客子账号</h2>
+          <p class="text-xs text-[var(--ink-2)] mt-0.5">支持 4 级现代风角色、7 项权限复选框及房间级隔离，禁用即刻吊销会话</p>
         </div>
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-sm bg-[#c8a55a] hover:bg-[#d6b56c] px-3 py-1.5 text-xs font-semibold text-[#14110b] cursor-pointer"
+          class="inline-flex items-center gap-1.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-3.5 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer transition"
           @click="openCreateUser"
         >
           <Plus class="w-3.5 h-3.5" />新建账号
@@ -238,67 +241,67 @@ onMounted(() => {
 
       <div class="overflow-x-auto">
         <table class="w-full text-left text-xs">
-          <thead class="bg-[#101114] text-[#8e939e] border-b border-[#26282e]">
+          <thead class="bg-[var(--bg-subtle)] text-[var(--ink-2)] border-b border-[var(--border)]">
             <tr>
-              <th class="px-4 py-2.5">账号 / 昵称</th>
-              <th class="px-3 py-2.5">角色</th>
-              <th class="px-3 py-2.5">权限</th>
-              <th class="px-3 py-2.5">房间范围</th>
-              <th class="px-3 py-2.5">状态</th>
-              <th class="px-4 py-2.5 text-right">操作</th>
+              <th class="px-5 py-3 font-medium">账号 / 昵称</th>
+              <th class="px-4 py-3 font-medium">角色</th>
+              <th class="px-4 py-3 font-medium">权限</th>
+              <th class="px-4 py-3 font-medium">房间范围</th>
+              <th class="px-4 py-3 font-medium">状态</th>
+              <th class="px-5 py-3 font-medium text-right">操作</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-[#22242a]">
-            <tr v-for="u in users" :key="u.username" class="hover:bg-[#191b20]">
-              <td class="px-4 py-2.5">
-                <div class="font-medium text-[#eceef2]">{{ u.display_name || u.username }}</div>
-                <div class="font-mono text-[11px] text-[#6d727d]">{{ u.username }}</div>
+          <tbody class="divide-y divide-[var(--border)]">
+            <tr v-for="u in users" :key="u.username" class="hover:bg-[var(--bg-hover)] transition">
+              <td class="px-5 py-3">
+                <div class="font-medium text-sm text-[var(--ink)]">{{ u.display_name || u.username }}</div>
+                <div class="font-mono text-[11px] text-[var(--ink-3)]">{{ u.username }}</div>
               </td>
-              <td class="px-3 py-2.5">
+              <td class="px-4 py-3">
                 <span
-                  class="inline-flex items-center gap-1 rounded-sm px-2 py-0.5 text-[11px] font-medium border"
+                  class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium border"
                   :class="
                     u.role === 'superadmin'
-                      ? 'bg-[#211c12] border-[#c8a55a]/50 text-[#e4c47a]'
+                      ? 'bg-[var(--warn-soft)] border-[var(--border)] text-[var(--warn)]'
                       : u.role === 'admin'
-                      ? 'bg-[#121a24] border-[#4a80b5]/50 text-[#7da9d4]'
-                      : 'bg-[#181a1f] border-[#2a2d35] text-[#cfd3dc]'
+                      ? 'bg-[var(--nato-soft)] border-[var(--nato-border)] text-[var(--nato)]'
+                      : 'bg-[var(--bg-subtle)] border-[var(--border)] text-[var(--ink-2)]'
                   "
                 >
                   <Shield class="w-3 h-3" />
                   {{ roleLabels[u.role] || u.role }}
                 </span>
               </td>
-              <td class="px-3 py-2.5">
+              <td class="px-4 py-3">
                 <div class="flex flex-wrap gap-1 max-w-xs">
                   <span
                     v-for="p in u.permissions"
                     :key="p"
-                    class="px-1.5 py-0.2 rounded-sm bg-[#1c1e24] text-[10px] font-mono text-[#9ea4af]"
+                    class="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] border border-[var(--border)] text-[10px] font-mono text-[var(--ink-2)]"
                   >
                     {{ p }}
                   </span>
                 </div>
               </td>
-              <td class="px-3 py-2.5 font-mono text-[11px] text-[#cfd3dc]">
+              <td class="px-4 py-3 font-mono text-xs text-[var(--ink-2)]">
                 {{ u.allowed_rooms.includes("*") ? "全部房间 (*)" : u.allowed_rooms.join(", ") || "无" }}
               </td>
-              <td class="px-3 py-2.5">
-                <span :class="u.enabled ? 'text-[#63a375]' : 'text-[#bf5049]'">
+              <td class="px-4 py-3 font-medium">
+                <span :class="u.enabled ? 'text-[var(--ok)]' : 'text-[var(--pact)]'">
                   {{ u.enabled ? "启用" : "已禁用" }}
                 </span>
               </td>
-              <td class="px-4 py-2.5 text-right space-x-1.5">
+              <td class="px-5 py-3 text-right space-x-2">
                 <button
                   type="button"
-                  class="inline-flex items-center gap-1 rounded-sm border border-[#2a2d35] bg-[#181a1f] hover:border-[#424652] px-2 py-1 text-[#cfd3dc] cursor-pointer"
+                  class="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] px-2.5 py-1 text-xs text-[var(--ink)] cursor-pointer transition"
                   @click="openEditUser(u)"
                 >
                   <Edit2 class="w-3 h-3" />编辑
                 </button>
                 <button
                   type="button"
-                  class="inline-flex items-center gap-1 rounded-sm border border-[#4f2624] bg-[#211314] hover:bg-[#bf5049] hover:text-white px-2 py-1 text-[#e08984] cursor-pointer"
+                  class="inline-flex items-center gap-1 rounded-lg border border-[var(--pact-border)] bg-[var(--pact-soft)] hover:bg-[var(--pact)] hover:text-white px-2.5 py-1 text-xs text-[var(--pact)] cursor-pointer transition"
                   @click="removeUser(u.username)"
                 >
                   <Trash2 class="w-3 h-3" />删除
@@ -310,21 +313,32 @@ onMounted(() => {
       </div>
     </div>
 
-    <div v-if="subTab === 'audit'" class="rounded border border-[#26282e] bg-[#141518] p-4 space-y-3">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="inline-flex rounded border border-[#26282e] bg-[#0f1013] p-0.5 text-xs">
+    <div
+      v-if="subTab === 'audit'"
+      class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5 space-y-4"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="inline-flex rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] p-1 text-xs">
           <button
             type="button"
-            class="px-3 py-1 rounded-sm cursor-pointer flex items-center gap-1"
-            :class="logMode === 'rcon' ? 'bg-[#c8a55a] text-[#14110b] font-semibold' : 'text-[#8e939e]'"
+            class="px-3 py-1.5 rounded-md cursor-pointer flex items-center gap-1.5 transition"
+            :class="
+              logMode === 'rcon'
+                ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold shadow-xs'
+                : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+            "
             @click="logMode = 'rcon'; loadLogs()"
           >
             <Terminal class="w-3.5 h-3.5" />RCON 指令归属专表
           </button>
           <button
             type="button"
-            class="px-3 py-1 rounded-sm cursor-pointer flex items-center gap-1"
-            :class="logMode === 'audit' ? 'bg-[#c8a55a] text-[#14110b] font-semibold' : 'text-[#8e939e]'"
+            class="px-3 py-1.5 rounded-md cursor-pointer flex items-center gap-1.5 transition"
+            :class="
+              logMode === 'audit'
+                ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold shadow-xs'
+                : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+            "
             @click="logMode = 'audit'; loadLogs()"
           >
             <ScrollText class="w-3.5 h-3.5" />全量操作审计
@@ -336,24 +350,24 @@ onMounted(() => {
             v-model="filterUser"
             type="text"
             placeholder="操作账号"
-            class="rounded-sm border border-[#2a2d35] bg-[#0f1013] px-2.5 py-1 text-[#eceef2] w-32"
+            class="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[var(--ink)] placeholder-[var(--ink-3)] w-32 focus:outline-none"
           />
           <input
             v-model="filterRoom"
             type="text"
             placeholder="房间名"
-            class="rounded-sm border border-[#2a2d35] bg-[#0f1013] px-2.5 py-1 text-[#eceef2] w-32"
+            class="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[var(--ink)] placeholder-[var(--ink-3)] w-32 focus:outline-none"
           />
           <input
             v-if="logMode === 'rcon'"
             v-model="filterSource"
             type="text"
             placeholder="来源(action/guard/deck_edit/console)"
-            class="rounded-sm border border-[#2a2d35] bg-[#0f1013] px-2.5 py-1 text-[#eceef2] w-48"
+            class="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[var(--ink)] placeholder-[var(--ink-3)] w-52 focus:outline-none"
           />
           <button
             type="button"
-            class="inline-flex items-center gap-1 rounded-sm border border-[#2a2d35] bg-[#181a1f] hover:border-[#424652] px-3 py-1 text-[#cfd3dc] cursor-pointer"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] px-3 py-1.5 text-[var(--ink)] cursor-pointer transition"
             @click="loadLogs"
           >
             <RefreshCw class="w-3.5 h-3.5" />查询
@@ -361,30 +375,30 @@ onMounted(() => {
         </div>
       </div>
 
-      <div class="overflow-x-auto max-h-[500px] border border-[#26282e] rounded-sm">
+      <div class="overflow-x-auto max-h-[520px] border border-[var(--border)] rounded-xl">
         <table v-if="logMode === 'rcon'" class="w-full text-left text-xs">
-          <thead class="bg-[#101114] text-[#8e939e] sticky top-0">
+          <thead class="bg-[var(--bg-subtle)] text-[var(--ink-2)] sticky top-0 border-b border-[var(--border)]">
             <tr>
-              <th class="px-3 py-2">时间</th>
-              <th class="px-3 py-2">操作人</th>
-              <th class="px-3 py-2">房间 / 来源</th>
-              <th class="px-3 py-2">下发 RCON 指令</th>
-              <th class="px-3 py-2">返回</th>
+              <th class="px-4 py-2.5 font-medium">时间</th>
+              <th class="px-4 py-2.5 font-medium">操作人</th>
+              <th class="px-4 py-2.5 font-medium">房间 / 来源</th>
+              <th class="px-4 py-2.5 font-medium">下发 RCON 指令</th>
+              <th class="px-4 py-2.5 font-medium">返回</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-[#22242a]">
-            <tr v-for="row in rconItems" :key="row.id" class="hover:bg-[#191b20]">
-              <td class="px-3 py-2 font-mono text-[11px] text-[#6d727d] whitespace-nowrap">{{ fmtTs(row.ts) }}</td>
-              <td class="px-3 py-2">
-                <span class="font-medium text-[#eceef2]">{{ row.username }}</span>
-                <span class="text-[10px] text-[#6d727d] ml-1">{{ row.ip }}</span>
+          <tbody class="divide-y divide-[var(--border)]">
+            <tr v-for="row in rconItems" :key="row.id" class="hover:bg-[var(--bg-hover)]">
+              <td class="px-4 py-2.5 font-mono text-[11px] text-[var(--ink-3)] whitespace-nowrap">{{ fmtTs(row.ts) }}</td>
+              <td class="px-4 py-2.5">
+                <span class="font-medium text-[var(--ink)]">{{ row.username }}</span>
+                <span class="text-[11px] text-[var(--ink-3)] ml-1">{{ row.ip }}</span>
               </td>
-              <td class="px-3 py-2 font-mono text-[11px]">
-                <span class="text-[#cfd3dc]">{{ row.room }}</span>
-                <span class="ml-1.5 px-1.5 py-0.2 rounded-sm bg-[#1c1e24] text-[#8e939e]">{{ row.source }}</span>
+              <td class="px-4 py-2.5 font-mono text-[11px]">
+                <span class="text-[var(--ink)]">{{ row.room }}</span>
+                <span class="ml-1.5 px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] border border-[var(--border)] text-[var(--ink-2)]">{{ row.source }}</span>
               </td>
-              <td class="px-3 py-2 font-mono text-[11px] text-[#e4c47a] break-all max-w-md">{{ row.command }}</td>
-              <td class="px-3 py-2 text-[11px]" :class="row.ok ? 'text-[#63a375]' : 'text-[#bf5049]'">
+              <td class="px-4 py-2.5 font-mono text-[11px] text-[var(--ink)] break-all max-w-md">{{ row.command }}</td>
+              <td class="px-4 py-2.5 text-[11px] font-medium" :class="row.ok ? 'text-[var(--ok)]' : 'text-[var(--pact)]'">
                 {{ row.reply || (row.ok ? "Ok" : "Error") }}
               </td>
             </tr>
@@ -392,24 +406,24 @@ onMounted(() => {
         </table>
 
         <table v-else class="w-full text-left text-xs">
-          <thead class="bg-[#101114] text-[#8e939e] sticky top-0">
+          <thead class="bg-[var(--bg-subtle)] text-[var(--ink-2)] sticky top-0 border-b border-[var(--border)]">
             <tr>
-              <th class="px-3 py-2">时间</th>
-              <th class="px-3 py-2">操作人</th>
-              <th class="px-3 py-2">动作 / 房间</th>
-              <th class="px-3 py-2">目标 / 详情</th>
-              <th class="px-3 py-2">状态</th>
+              <th class="px-4 py-2.5 font-medium">时间</th>
+              <th class="px-4 py-2.5 font-medium">操作人</th>
+              <th class="px-4 py-2.5 font-medium">动作 / 房间</th>
+              <th class="px-4 py-2.5 font-medium">目标 / 详情</th>
+              <th class="px-4 py-2.5 font-medium">状态</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-[#22242a]">
-            <tr v-for="row in auditItems" :key="row.id" class="hover:bg-[#191b20]">
-              <td class="px-3 py-2 font-mono text-[11px] text-[#6d727d] whitespace-nowrap">{{ fmtTs(row.ts) }}</td>
-              <td class="px-3 py-2 font-medium text-[#eceef2]">{{ row.username }}</td>
-              <td class="px-3 py-2 font-mono text-[11px] text-[#cfd3dc]">{{ row.action }} · {{ row.room || "-" }}</td>
-              <td class="px-3 py-2 font-mono text-[11px] text-[#8e939e] break-all max-w-md">
+          <tbody class="divide-y divide-[var(--border)]">
+            <tr v-for="row in auditItems" :key="row.id" class="hover:bg-[var(--bg-hover)]">
+              <td class="px-4 py-2.5 font-mono text-[11px] text-[var(--ink-3)] whitespace-nowrap">{{ fmtTs(row.ts) }}</td>
+              <td class="px-4 py-2.5 font-medium text-[var(--ink)]">{{ row.username }}</td>
+              <td class="px-4 py-2.5 font-mono text-[11px] text-[var(--ink-2)]">{{ row.action }} · {{ row.room || "-" }}</td>
+              <td class="px-4 py-2.5 font-mono text-[11px] text-[var(--ink-2)] break-all max-w-md">
                 {{ row.target ? `[${row.target}] ` : "" }}{{ row.detail }}
               </td>
-              <td class="px-3 py-2" :class="row.ok ? 'text-[#63a375]' : 'text-[#bf5049]'">
+              <td class="px-4 py-2.5 font-medium" :class="row.ok ? 'text-[var(--ok)]' : 'text-[var(--pact)]'">
                 {{ row.ok ? "成功" : "失败" }}
               </td>
             </tr>
@@ -418,44 +432,44 @@ onMounted(() => {
       </div>
     </div>
 
-    <div v-if="subTab === 'traffic' && traffic" class="space-y-4">
-      <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
-        <div class="rounded border border-[#26282e] bg-[#141518] p-4">
-          <div class="text-xs text-[#8e939e]">今日出站流量</div>
-          <div class="mt-2 text-2xl font-bold font-mono text-[#eceef2] tabular-nums">{{ formatBytes(traffic.today_bytes) }}</div>
+    <div v-if="subTab === 'traffic' && traffic" class="space-y-5">
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5">
+          <div class="text-xs text-[var(--ink-2)]">今日出站流量</div>
+          <div class="mt-2.5 text-2xl font-semibold font-mono text-[var(--ink)] tabular-nums">{{ formatBytes(traffic.today_bytes) }}</div>
         </div>
-        <div class="rounded border border-[#26282e] bg-[#141518] p-4">
-          <div class="text-xs text-[#8e939e]">本月累计（对比 {{ traffic.budget_gb }} GB 额度）</div>
-          <div class="mt-2 flex items-baseline gap-2 tabular-nums font-mono">
-            <span class="text-2xl font-bold text-[#c8a55a]">{{ formatBytes(traffic.month_bytes) }}</span>
-            <span class="text-xs text-[#8e939e]">占比 {{ traffic.month_pct }}%</span>
+        <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5">
+          <div class="text-xs text-[var(--ink-2)]">本月累计（对比 {{ traffic.budget_gb }} GB 额度）</div>
+          <div class="mt-2.5 flex items-baseline gap-2.5 tabular-nums font-mono">
+            <span class="text-2xl font-semibold text-[var(--ink)]">{{ formatBytes(traffic.month_bytes) }}</span>
+            <span class="text-xs text-[var(--ink-2)]">占比 {{ traffic.month_pct }}%</span>
           </div>
-          <div class="mt-2 h-1.5 bg-[#1e2026] overflow-hidden">
-            <div class="h-full bg-[#c8a55a]" :style="{ width: `${Math.min(100, Math.max(1, traffic.month_pct))}%` }" />
+          <div class="mt-3 h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+            <div class="h-full bg-[var(--cta-bg)] rounded-full" :style="{ width: `${Math.min(100, Math.max(1, traffic.month_pct))}%` }" />
           </div>
         </div>
-        <div class="rounded border border-[#26282e] bg-[#141518] p-4">
-          <div class="text-xs text-[#8e939e]">本次启动总请求 / 出站</div>
-          <div class="mt-2 text-xl font-bold font-mono text-[#eceef2] tabular-nums">
+        <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5">
+          <div class="text-xs text-[var(--ink-2)]">本次启动总请求 / 出站</div>
+          <div class="mt-2.5 text-xl font-semibold font-mono text-[var(--ink)] tabular-nums">
             {{ formatBytes(traffic.total_bytes) }}
-            <span class="text-xs font-normal text-[#8e939e]">({{ traffic.total_requests }} 次)</span>
+            <span class="text-xs font-normal text-[var(--ink-2)]">({{ traffic.total_requests }} 次)</span>
           </div>
         </div>
       </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div class="rounded border border-[#26282e] bg-[#141518] p-4 space-y-2">
-          <h3 class="text-xs font-semibold text-[#eceef2]">按类型分布</h3>
-          <div v-for="(val, cat) in traffic.by_category" :key="cat" class="flex justify-between text-xs py-1 border-b border-[#22242a]">
-            <span class="font-mono text-[#cfd3dc]">{{ cat }}</span>
-            <span class="font-mono text-[#c8a55a] tabular-nums">{{ formatBytes(val) }}</span>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
+        <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5 space-y-2.5">
+          <h3 class="text-sm font-semibold text-[var(--ink)]">按类型分布</h3>
+          <div v-for="(val, cat) in traffic.by_category" :key="cat" class="flex justify-between text-xs py-1.5 border-b border-[var(--border)] last:border-0">
+            <span class="font-mono text-[var(--ink-2)]">{{ cat }}</span>
+            <span class="font-mono font-medium text-[var(--ink)] tabular-nums">{{ formatBytes(val) }}</span>
           </div>
         </div>
-        <div class="rounded border border-[#26282e] bg-[#141518] p-4 space-y-2">
-          <h3 class="text-xs font-semibold text-[#eceef2]">按账号消耗</h3>
-          <div v-for="(stat, uname) in traffic.by_user" :key="uname" class="flex justify-between text-xs py-1 border-b border-[#22242a]">
-            <span class="text-[#eceef2]">{{ uname }}</span>
-            <span class="font-mono text-[#63a375] tabular-nums">{{ formatBytes(stat.bytes) }} · {{ stat.requests }} 次</span>
+        <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5 space-y-2.5">
+          <h3 class="text-sm font-semibold text-[var(--ink)]">按账号消耗</h3>
+          <div v-for="(stat, uname) in traffic.by_user" :key="uname" class="flex justify-between text-xs py-1.5 border-b border-[var(--border)] last:border-0">
+            <span class="text-[var(--ink)] font-medium">{{ uname }}</span>
+            <span class="font-mono text-[var(--ok)] tabular-nums">{{ formatBytes(stat.bytes) }} · {{ stat.requests }} 次</span>
           </div>
         </div>
       </div>
@@ -463,47 +477,47 @@ onMounted(() => {
 
     <div
       v-if="userModalOpen"
-      class="fixed inset-0 z-40 bg-black/75 flex items-center justify-center p-4"
+      class="fixed inset-0 z-40 bg-black/50 flex items-center justify-center p-4"
       @click.self="userModalOpen = false"
     >
-      <div class="w-full max-w-lg rounded border border-[#323640] bg-[#141518] p-5 space-y-4 max-h-[90vh] overflow-y-auto">
-        <h3 class="text-sm font-semibold text-[#eceef2]">
+      <div class="w-full max-w-lg rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] shadow-xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+        <h3 class="text-base font-semibold text-[var(--ink)]">
           {{ editingUsername ? `编辑账号：${editingUsername}` : "创建新管理员 / 观察员账号" }}
         </h3>
 
         <div class="grid grid-cols-2 gap-3 text-xs">
           <div>
-            <label class="block text-[#b5bac4] mb-1">登录账号</label>
+            <label class="block text-[var(--ink-2)] mb-1">登录账号</label>
             <input
               v-model="form.username"
               :disabled="Boolean(editingUsername)"
               type="text"
               placeholder="2-32位字母/数字"
-              class="w-full rounded-sm border border-[#2a2d35] bg-[#0f1013] px-3 py-1.5 text-[#eceef2] disabled:opacity-50"
+              class="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-[var(--ink)] disabled:opacity-50"
             />
           </div>
           <div>
-            <label class="block text-[#b5bac4] mb-1">显示昵称</label>
+            <label class="block text-[var(--ink-2)] mb-1">显示昵称</label>
             <input
               v-model="form.display_name"
               type="text"
               placeholder="如：协管小王"
-              class="w-full rounded-sm border border-[#2a2d35] bg-[#0f1013] px-3 py-1.5 text-[#eceef2]"
+              class="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-[var(--ink)]"
             />
           </div>
           <div>
-            <label class="block text-[#b5bac4] mb-1">{{ editingUsername ? "重置密码（留空不改）" : "初始密码（≥6位）" }}</label>
+            <label class="block text-[var(--ink-2)] mb-1">{{ editingUsername ? "重置密码（留空不改）" : "初始密码（≥6位）" }}</label>
             <input
               v-model="form.password"
               type="password"
-              class="w-full rounded-sm border border-[#2a2d35] bg-[#0f1013] px-3 py-1.5 text-[#eceef2]"
+              class="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-[var(--ink)]"
             />
           </div>
           <div>
-            <label class="block text-[#b5bac4] mb-1">角色定位</label>
+            <label class="block text-[var(--ink-2)] mb-1">角色定位</label>
             <select
               v-model="form.role"
-              class="w-full rounded-sm border border-[#2a2d35] bg-[#0f1013] px-3 py-1.5 text-[#eceef2]"
+              class="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-[var(--ink)]"
               @change="onRoleChange"
             >
               <option v-for="r in ALL_ROLES" :key="r" :value="r">{{ roleLabels[r] || r }}</option>
@@ -511,24 +525,24 @@ onMounted(() => {
           </div>
         </div>
 
-        <div class="space-y-1.5 text-xs">
-          <label class="block text-[#b5bac4] font-medium">7 项细粒度权限勾选</label>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+        <div class="space-y-2 text-xs">
+          <label class="block text-[var(--ink-2)] font-medium">7 项细粒度权限勾选</label>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <label
               v-for="p in ALL_PERMS"
               :key="p"
-              class="flex items-center gap-2 rounded-sm border border-[#26282e] bg-[#0f1013] px-2.5 py-1.5 cursor-pointer"
+              class="flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 cursor-pointer"
             >
               <input type="checkbox" :checked="form.permissions.includes(p)" @change="togglePerm(p)" />
-              <span class="text-[#eceef2]">{{ permLabels[p] || p }}</span>
+              <span class="text-[var(--ink)]">{{ permLabels[p] || p }}</span>
             </label>
           </div>
         </div>
 
-        <div class="space-y-1.5 text-xs">
+        <div class="space-y-2 text-xs">
           <div class="flex items-center justify-between">
-            <label class="text-[#b5bac4] font-medium">可操作房间范围</label>
-            <label class="flex items-center gap-1.5 text-[#c8a55a] cursor-pointer">
+            <label class="text-[var(--ink-2)] font-medium">可操作房间范围</label>
+            <label class="flex items-center gap-1.5 text-[var(--ink)] font-medium cursor-pointer">
               <input v-model="form.allRooms" type="checkbox" />
               全部房间 (*)
             </label>
@@ -538,11 +552,11 @@ onMounted(() => {
               v-for="r in rooms"
               :key="r.container"
               type="button"
-              class="rounded-sm px-2.5 py-1 border cursor-pointer"
+              class="rounded-lg px-2.5 py-1 border cursor-pointer transition"
               :class="
                 form.selectedRooms.includes(r.container)
-                  ? 'bg-[#211c12] border-[#c8a55a] text-[#e4c47a]'
-                  : 'bg-[#0f1013] border-[#2a2d35] text-[#8e939e]'
+                  ? 'bg-[var(--cta-bg)] border-[var(--cta-bg)] text-[var(--cta-fg)] font-medium'
+                  : 'bg-[var(--bg-subtle)] border-[var(--border)] text-[var(--ink-2)]'
               "
               @click="toggleRoomScope(r.container)"
             >
@@ -551,7 +565,7 @@ onMounted(() => {
           </div>
         </div>
 
-        <label class="flex items-center gap-2 text-xs text-[#eceef2] cursor-pointer">
+        <label class="flex items-center gap-2 text-xs text-[var(--ink)] cursor-pointer">
           <input v-model="form.enabled" type="checkbox" />
           账号启用中（取消勾选立即强制下线）
         </label>
@@ -559,14 +573,14 @@ onMounted(() => {
         <div class="flex justify-end gap-2 pt-2">
           <button
             type="button"
-            class="rounded-sm border border-[#2a2d35] bg-[#181a1f] px-3 py-1.5 text-xs text-[#b5bac4] cursor-pointer"
+            class="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs text-[var(--ink-2)] cursor-pointer"
             @click="userModalOpen = false"
           >
             取消
           </button>
           <button
             type="button"
-            class="rounded-sm bg-[#c8a55a] hover:bg-[#d6b56c] px-4 py-1.5 text-xs font-semibold text-[#14110b] cursor-pointer"
+            class="rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer"
             @click="saveUser"
           >
             保存账号

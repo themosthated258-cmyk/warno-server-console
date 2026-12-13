@@ -11,10 +11,10 @@ const props = withDefaults(
 );
 
 const META: Record<number, { label: string; rank: string; color: string; bg: string }> = {
-  0: { label: "新兵", rank: "列兵（横杠）", color: "#cbd5e1", bg: "bg-slate-800/90 border-slate-600/60 text-slate-200" },
-  1: { label: "受训", rank: "下士（单杠）", color: "#fde047", bg: "bg-amber-950/70 border-amber-500/40 text-amber-200" },
-  2: { label: "老兵", rank: "中士（双杠）", color: "#fbbf24", bg: "bg-amber-950/80 border-amber-400/50 text-amber-200" },
-  3: { label: "精英", rank: "上士（三杠）", color: "#f59e0b", bg: "bg-orange-950/80 border-amber-400/70 text-amber-100" },
+  0: { label: "新兵", rank: "列兵（横杠）", color: "#94a3b8", bg: "bg-[var(--bg-subtle)] border-[var(--border)] text-[var(--ink-2)]" },
+  1: { label: "受训", rank: "下士（单杠）", color: "#fde047", bg: "bg-[var(--warn-soft)] border-[var(--border)] text-[var(--ink)]" },
+  2: { label: "老兵", rank: "中士（双杠）", color: "#fbbf24", bg: "bg-[var(--warn-soft)] border-[var(--border)] text-[var(--ink)]" },
+  3: { label: "精英", rank: "上士（三杠）", color: "#f59e0b", bg: "bg-[var(--warn-soft)] border-[var(--border-strong)] text-[var(--ink)]" },
 };
 
 const level = computed(() => Math.min(3, Math.max(0, Math.round(Number(props.xp) || 0))));

@@ -5,7 +5,7 @@ import { api } from "../api";
 import { GAME_FIELDS, type GameFieldSpec } from "../gamefields";
 import { useAppState } from "../composables/useAppState";
 
-const { rooms, currentRoom, selectRoom, can, toast } = useAppState();
+const { currentRoom, can, toast } = useAppState();
 
 const values = reactive<Record<string, string | number>>(
   Object.fromEntries(GAME_FIELDS.map((f) => [f.var, f.defaultVal]))
@@ -55,29 +55,21 @@ async function doRestart() {
 </script>
 
 <template>
-  <div class="space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex flex-wrap items-center gap-1.5">
-        <button
-          v-for="r in rooms"
-          :key="r.container"
-          type="button"
-          class="px-3 py-1.5 rounded text-xs font-medium border transition cursor-pointer"
-          :class="
-            currentRoom?.container === r.container
-              ? 'bg-[#1b1d22] border-[#c8a55a]/70 text-[#eceef2]'
-              : 'bg-[#141518] border-[#26282e] text-[#8e939e] hover:border-[#3a3d46]'
-          "
-          @click="selectRoom(r.container)"
-        >
-          {{ r.name || r.container }}
-        </button>
+  <div v-if="currentRoom" class="space-y-5">
+    <div class="rounded-xl border border-[var(--border)] border-l-[3px] border-l-[var(--warn)] bg-[var(--warn-soft)] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+      <div class="flex items-start gap-2.5 text-[var(--ink)] flex-1 min-w-[260px]">
+        <AlertTriangle class="w-4 h-4 text-[var(--warn)] shrink-0 mt-0.5" />
+        <div>
+          <span class="font-semibold">安全铁律（BUG-022 防护）：</span>
+          本页全部 21 项设置严格通过 RCON <code class="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border)]">setsvar</code> 实时下发，<strong>绝不修改服务器 variables.ini 文件</strong>。改动立即生效，重启房间后恢复安全默认。
+        </div>
       </div>
+
       <button
-        v-if="currentRoom && can('room_ops', currentRoom.container)"
+        v-if="can('room_ops', currentRoom.container)"
         type="button"
         :disabled="restarting"
-        class="inline-flex items-center gap-1.5 rounded border border-[#4f2624] bg-[#211314] hover:bg-[#bf5049] hover:text-white px-3 py-1.5 text-xs font-medium text-[#e08984] cursor-pointer transition"
+        class="inline-flex items-center gap-1.5 rounded-lg border border-[var(--pact-border)] bg-[var(--pact-soft)] hover:bg-[var(--pact)] hover:text-white px-3.5 py-2 text-xs font-semibold text-[var(--pact)] cursor-pointer transition shrink-0"
         @click="doRestart"
       >
         <RotateCcw class="w-3.5 h-3.5" :class="restarting ? 'animate-spin' : ''" />
@@ -85,30 +77,26 @@ async function doRestart() {
       </button>
     </div>
 
-    <div class="rounded border border-[#4a3a1e] border-l-[3px] border-l-[#c8a55a] bg-[#1a1711] px-4 py-3 flex items-start gap-2.5 text-xs text-[#e7d19d]">
-      <AlertTriangle class="w-4 h-4 text-[#c8a55a] shrink-0 mt-0.5" />
-      <div>
-        <span class="font-semibold">安全铁律（BUG-022 防护）：</span>
-        本页全部 21 项设置严格通过 RCON <code class="px-1 rounded bg-black/40">setsvar</code> 实时下发，<strong>绝不修改服务器 variables.ini 文件</strong>。改动立即生效，重启房间后自动恢复安全默认配置。
-      </div>
-    </div>
-
-    <div v-if="currentRoom" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+    <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
       <div
         v-for="f in GAME_FIELDS"
         :key="f.var"
-        class="rounded border p-3.5 flex flex-col justify-between gap-2.5"
-        :class="f.risky ? 'border-[#4f2624] bg-[#181314]' : 'border-[#26282e] bg-[#141518]'"
+        class="rounded-xl border p-4 flex flex-col justify-between gap-3 [box-shadow:var(--shadow-card)]"
+        :class="
+          f.risky
+            ? 'border-[var(--pact-border)] bg-[var(--pact-soft)]'
+            : 'border-[var(--border)] bg-[var(--bg-surface)]'
+        "
       >
         <div class="space-y-1">
           <div class="flex items-center justify-between gap-2">
-            <label class="text-xs font-semibold text-[#eceef2] flex items-center gap-1.5">
-              <Sliders class="w-3.5 h-3.5 text-[#c8a55a]" />
+            <label class="text-xs font-semibold text-[var(--ink)] flex items-center gap-1.5">
+              <Sliders class="w-3.5 h-3.5 text-[var(--ink-2)]" />
               {{ f.label }}
             </label>
-            <span class="font-mono text-[10px] text-[#6d727d]">{{ f.var }}</span>
+            <span class="font-mono text-[11px] text-[var(--ink-3)]">{{ f.var }}</span>
           </div>
-          <p v-if="f.hint" class="text-[11px]" :class="f.risky ? 'text-[#d67a74]' : 'text-[#8e939e]'">
+          <p v-if="f.hint" class="text-xs" :class="f.risky ? 'text-[var(--pact)]' : 'text-[var(--ink-2)]'">
             {{ f.hint }}
           </p>
         </div>
@@ -117,7 +105,7 @@ async function doRestart() {
           <select
             v-if="f.kind === 'enum'"
             v-model.number="values[f.var]"
-            class="flex-1 rounded-sm border border-[#2a2d35] bg-[#0f1013] px-2.5 py-1.5 text-xs text-[#eceef2] focus:border-[#c8a55a] focus:outline-none"
+            class="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs text-[var(--ink)] focus:border-[var(--border-strong)] focus:outline-none"
           >
             <option v-for="[optVal, optLabel] in f.options" :key="optVal" :value="optVal">
               {{ optLabel }}
@@ -129,20 +117,20 @@ async function doRestart() {
             type="number"
             :min="f.lo"
             :max="f.hi"
-            class="flex-1 rounded-sm border border-[#2a2d35] bg-[#0f1013] px-2.5 py-1.5 text-xs text-[#eceef2] font-mono tabular-nums focus:border-[#c8a55a] focus:outline-none"
+            class="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs text-[var(--ink)] font-mono tabular-nums focus:border-[var(--border-strong)] focus:outline-none"
           />
           <input
             v-else
             v-model="values[f.var]"
             :type="f.secret ? 'password' : 'text'"
             :placeholder="f.secret ? '留空取消密码' : '输入文本'"
-            class="flex-1 rounded-sm border border-[#2a2d35] bg-[#0f1013] px-2.5 py-1.5 text-xs text-[#eceef2] focus:border-[#c8a55a] focus:outline-none"
+            class="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs text-[var(--ink)] focus:border-[var(--border-strong)] focus:outline-none"
           />
           <button
             v-if="can('room_ops', currentRoom.container)"
             type="button"
             :disabled="busyVar === f.var"
-            class="inline-flex items-center gap-1 rounded-sm border border-[#c8a55a]/45 bg-[#1e1a12] hover:bg-[#c8a55a] hover:text-[#14110b] px-2.5 py-1.5 text-xs text-[#e4c47a] shrink-0 cursor-pointer transition"
+            class="inline-flex items-center gap-1 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-3 py-1.5 text-xs font-medium text-[var(--cta-fg)] shrink-0 cursor-pointer transition"
             @click="applyField(f)"
           >
             <Send class="w-3 h-3" />应用

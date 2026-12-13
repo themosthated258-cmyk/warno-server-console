@@ -1,23 +1,66 @@
 @import "tailwindcss";
 
-@layer base {
-  :root {
-    --cw-canvas: #0d0e10;
-    --cw-surface: #141518;
-    --cw-raised: #1b1d22;
-    --cw-inset: #0f1013;
-    --cw-line: #26282e;
-    --cw-line-strong: #3a3d46;
-    --cw-nato: #4a80b5;
-    --cw-pact: #bf5049;
-    --cw-brass: #c8a55a;
-    --cw-sage: #63a375;
-  }
+:root {
+  --bg-canvas: #f6f7f9;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f1f3f6;
+  --bg-hover: #eceff3;
+  --border: #e5e7ec;
+  --border-strong: #cfd4dd;
+  --ink: #111318;
+  --ink-2: #5b6270;
+  --ink-3: #9299a6;
+  --cta-bg: #111318;
+  --cta-fg: #ffffff;
+  --cta-hover: #262a34;
+  --nato: #2563eb;
+  --nato-soft: rgba(37, 99, 235, 0.08);
+  --nato-border: rgba(37, 99, 235, 0.25);
+  --pact: #dc2626;
+  --pact-soft: rgba(220, 38, 38, 0.08);
+  --pact-border: rgba(220, 38, 38, 0.25);
+  --ok: #16a34a;
+  --ok-soft: rgba(22, 163, 74, 0.1);
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.1);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 1px rgba(15, 23, 42, 0.02);
+  color-scheme: light;
+}
 
+html.dark {
+  --bg-canvas: #09090b;
+  --bg-surface: #111114;
+  --bg-subtle: #18181c;
+  --bg-hover: #202026;
+  --border: #23232a;
+  --border-strong: #35353f;
+  --ink: #f4f4f6;
+  --ink-2: #9898a6;
+  --ink-3: #5e5e6b;
+  --cta-bg: #f4f4f6;
+  --cta-fg: #09090b;
+  --cta-hover: #e2e2e8;
+  --nato: #3b82f6;
+  --nato-soft: rgba(59, 130, 246, 0.12);
+  --nato-border: rgba(59, 130, 246, 0.3);
+  --pact: #ef4444;
+  --pact-soft: rgba(239, 68, 68, 0.12);
+  --pact-border: rgba(239, 68, 68, 0.3);
+  --ok: #22c55e;
+  --ok-soft: rgba(34, 197, 94, 0.12);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.12);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35);
+  color-scheme: dark;
+}
+
+@layer base {
   html,
   body {
-    background-color: #0d0e10;
-    color: #eceef2;
+    background-color: var(--bg-canvas);
+    color: var(--ink);
+    font-size: 14px;
+    line-height: 1.5;
     font-family: "Inter", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
   }
 
@@ -31,12 +74,12 @@
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #111215;
+  background: var(--bg-subtle);
 }
 ::-webkit-scrollbar-thumb {
-  background: #2e3139;
+  background: var(--border-strong);
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #424651;
+  background: var(--ink-3);
 }

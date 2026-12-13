@@ -13,7 +13,7 @@ interface RconLine {
   ok: boolean;
 }
 
-const { rooms, currentRoom, selectRoom, can, toast } = useAppState();
+const { currentRoom, can, toast } = useAppState();
 const command = ref("");
 const busy = ref(false);
 const history = ref<RconLine[]>([]);
@@ -60,82 +60,63 @@ async function sendCmd() {
 </script>
 
 <template>
-  <div class="space-y-4">
-    <div class="flex flex-wrap items-center gap-1.5">
+  <div v-if="currentRoom" class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5 space-y-4">
+    <div>
+      <h2 class="text-sm font-semibold text-[var(--ink)] flex items-center gap-2">
+        <Terminal class="w-4 h-4 text-[var(--ink-2)]" />
+        RCON 实时控制台（{{ currentRoom.container }}）
+      </h2>
+      <p class="text-xs text-[var(--ink-2)] mt-0.5">
+        仅允许安全白名单指令；每条指令均绑定当前账号写入 RCON 审计专表（密码自动脱敏）
+      </p>
+    </div>
+
+    <div class="flex flex-wrap gap-2">
       <button
-        v-for="r in rooms"
-        :key="r.container"
+        v-for="tpl in TEMPLATES"
+        :key="tpl"
         type="button"
-        class="px-3 py-1.5 rounded text-xs font-medium border transition cursor-pointer"
-        :class="
-          currentRoom?.container === r.container
-            ? 'bg-[#1b1d22] border-[#c8a55a]/70 text-[#eceef2]'
-            : 'bg-[#141518] border-[#26282e] text-[#8e939e] hover:border-[#3a3d46]'
-        "
-        @click="selectRoom(r.container)"
+        class="rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] border border-[var(--border)] px-3 py-1.5 text-xs font-mono text-[var(--ink)] cursor-pointer transition"
+        @click="command = tpl"
       >
-        {{ r.name || r.container }}
+        {{ tpl }}
       </button>
     </div>
 
-    <div v-if="currentRoom" class="rounded border border-[#26282e] bg-[#141518] p-4 space-y-3">
-      <div>
-        <h2 class="text-sm font-semibold text-[#eceef2] flex items-center gap-2">
-          <Terminal class="w-4 h-4 text-[#c8a55a]" />
-          RCON 实时控制台（{{ currentRoom.container }}）
-        </h2>
-        <p class="text-xs text-[#8e939e] mt-0.5">
-          仅允许安全白名单指令；每条指令均绑定当前账号写入 RCON 审计专表（密码自动脱敏）
-        </p>
-      </div>
+    <div class="flex gap-2.5">
+      <input
+        v-model="command"
+        type="text"
+        :disabled="!can('rcon', currentRoom.container)"
+        placeholder="输入白名单 RCON 指令（如 display_all_clients）..."
+        class="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3.5 py-2 text-xs font-mono text-[var(--ink)] placeholder-[var(--ink-3)] focus:border-[var(--border-strong)] focus:outline-none"
+        @keyup.enter="sendCmd"
+      />
+      <button
+        type="button"
+        :disabled="busy || !command.trim() || !can('rcon', currentRoom.container)"
+        class="inline-flex items-center gap-1.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] disabled:opacity-40 px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer transition"
+        @click="sendCmd"
+      >
+        <Send class="w-3.5 h-3.5" />
+        {{ busy ? "发送中..." : "执行" }}
+      </button>
+    </div>
 
-      <div class="flex flex-wrap gap-1.5">
-        <button
-          v-for="tpl in TEMPLATES"
-          :key="tpl"
-          type="button"
-          class="rounded-sm bg-[#0f1013] hover:bg-[#1b1d22] border border-[#2a2d35] px-2.5 py-1 text-[11px] font-mono text-[#cfd3dc] cursor-pointer"
-          @click="command = tpl"
-        >
-          {{ tpl }}
-        </button>
-      </div>
-
-      <div class="flex gap-2">
-        <input
-          v-model="command"
-          type="text"
-          :disabled="!can('rcon', currentRoom.container)"
-          placeholder="输入白名单 RCON 指令（如 display_all_clients）..."
-          class="flex-1 rounded-sm border border-[#2a2d35] bg-[#0a0b0d] px-3 py-2 text-xs font-mono text-[#c8a55a] placeholder-[#5b606b] focus:border-[#c8a55a] focus:outline-none"
-          @keyup.enter="sendCmd"
-        />
-        <button
-          type="button"
-          :disabled="busy || !command.trim() || !can('rcon', currentRoom.container)"
-          class="inline-flex items-center gap-1.5 rounded-sm bg-[#c8a55a] hover:bg-[#d6b56c] disabled:opacity-40 px-4 py-2 text-xs font-semibold text-[#14110b] cursor-pointer"
-          @click="sendCmd"
-        >
-          <Send class="w-3.5 h-3.5" />
-          {{ busy ? "发送中..." : "执行" }}
-        </button>
-      </div>
-
-      <div class="rounded-sm border border-[#26282e] bg-[#0a0b0d] p-3 font-mono text-xs min-h-[260px] max-h-[420px] overflow-y-auto space-y-2.5">
-        <div v-for="item in history" :key="item.id" class="border-b border-[#1d1f25] pb-2 last:border-0">
-          <div class="flex items-center gap-2 text-[11px] text-[#6d727d]">
-            <span>{{ item.at }}</span>
-            <span class="text-[#c8a55a]">[{{ item.room }}]</span>
-            <span class="text-[#eceef2]">$ {{ item.cmd }}</span>
-          </div>
-          <pre
-            class="mt-1 whitespace-pre-wrap break-words text-[11px]"
-            :class="item.ok ? 'text-[#7cc28f]' : 'text-[#e08984]'"
-          >{{ item.reply }}</pre>
+    <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-4 font-mono text-xs min-h-[280px] max-h-[440px] overflow-y-auto space-y-3">
+      <div v-for="item in history" :key="item.id" class="border-b border-[var(--border)] pb-2.5 last:border-0">
+        <div class="flex items-center gap-2 text-[11px] text-[var(--ink-3)]">
+          <span>{{ item.at }}</span>
+          <span class="text-[var(--ink-2)] font-semibold">[{{ item.room }}]</span>
+          <span class="text-[var(--ink)]">$ {{ item.cmd }}</span>
         </div>
-        <div v-if="!history.length" class="py-12 text-center text-[#5b606b]">
-          等待输入 RCON 指令...
-        </div>
+        <pre
+          class="mt-1.5 whitespace-pre-wrap break-words text-xs"
+          :class="item.ok ? 'text-[var(--ok)]' : 'text-[var(--pact)]'"
+        >{{ item.reply }}</pre>
+      </div>
+      <div v-if="!history.length" class="py-16 text-center text-[var(--ink-3)]">
+        等待输入 RCON 指令...
       </div>
     </div>
   </div>
