@@ -88,6 +88,13 @@ export interface Room {
   password_set?: boolean;
   /** 采集器观察到的服务器启动次数，增长即代表房间重启过 */
   boot_count?: number;
+  /** BUG-042：服务器真实 maps.ini 里的地图轮换池（采集器解析后下发） */
+  rotation?: string[];
+  /** rotation 的来源：maps.ini = 直接读落盘文件；log = 旧采集器按日志推导 */
+  rotation_source?: string;
+  rotation_at?: number | null;
+  maps_ini_ok?: boolean;
+  maps_ini_error?: string;
 }
 
 export interface SiteStatus {

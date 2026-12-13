@@ -235,11 +235,39 @@ export const api = {
       { method: "POST", body: JSON.stringify({ map }) }
     ),
 
-  setRotation: (room: string, maps: string[]) =>
-    req<{ ok: boolean; count: number; note?: string }>(
-      `/api/rooms/${encodeURIComponent(room)}/rotation`,
-      { method: "POST", body: JSON.stringify({ maps }) }
-    ),
+  /** BUG-042：直接读服务器真实 maps.ini，打开页面/冲突后刷新都用它 */
+  getRotation: (room: string) =>
+    req<{
+      ok: boolean;
+      room: string;
+      maps: string[];
+      source?: string;
+      maps_ini_ok?: boolean;
+      warning?: string;
+    }>(`/api/rooms/${encodeURIComponent(room)}/rotation`),
+
+  /** expect = 打开页面时看到的轮换池；采集器比对不一致会返回 409（ApiError） */
+  setRotation: (
+    room: string,
+    maps: string[],
+    opts?: { expect?: string[]; confirmDrop?: boolean }
+  ) => {
+    const payload: { maps: string[]; expect?: string[]; confirm_drop?: boolean } = { maps };
+    if (opts && opts.expect !== undefined) payload.expect = opts.expect;
+    if (opts && opts.confirmDrop) payload.confirm_drop = true;
+    return req<{
+      ok: boolean;
+      count: number;
+      maps?: string[];
+      dropped?: string[];
+      note?: string;
+      code?: string;
+      error?: string;
+    }>(`/api/rooms/${encodeURIComponent(room)}/rotation`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
 
   applySetting: (room: string, key: string, value: string | number) =>
     req<{ ok: boolean; command: string; reply: string; persisted: boolean }>(

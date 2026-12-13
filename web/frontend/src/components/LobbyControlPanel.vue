@@ -17,7 +17,7 @@ import {
   X,
   Zap,
 } from "lucide-vue-next";
-import { api } from "../api";
+import { ApiError, api } from "../api";
 import { useAppState, type LobbySideTab } from "../composables/useAppState";
 import { GAME_FIELDS, type GameFieldSpec } from "../gamefields";
 import type { BanDetail, GuardConfig, GuardUnit } from "../types";
@@ -25,6 +25,7 @@ import UnitThumb from "./UnitThumb.vue";
 import { formatMapTitle, parseMapMeta, type MapSizeFilter } from "../utils/mapMeta";
 import { formatRemainingDays } from "../utils/banTime";
 import { matchesFuzzyQuery } from "../utils/playerSearch";
+import { droppedMaps, normalizeRotation, sameRotation } from "../utils/rotationPool";
 
 const {
   state,
@@ -114,27 +115,118 @@ async function switchNow(code: string) {
   }
 }
 
+// BUG-042：rotationPool 是编辑草稿，rotationBaseline 是打开页面时
+// 服务器 maps.ini 的真实值。保存时把 baseline 当 expect 发给后端，
+// 服务器值变了就 409，防止旧页面覆盖别人的修改。
+const rotationBaseline = ref<string[]>([]);
+const rotationDirty = ref(false);
+const rotationStale = ref(false);
+const rotationSource = computed(() => currentRoom.value?.rotation_source || "log");
+
+function applyServerRotation(force = false) {
+  const server = normalizeRotation(currentRoom.value?.rotation);
+  if (!force) {
+    if (rotationDirty.value) {
+      // 正在编辑：不覆盖用户草稿，只提示服务器已被别人改过
+      if (!sameRotation(server, rotationBaseline.value)) rotationStale.value = true;
+      return;
+    }
+    if (sameRotation(server, rotationBaseline.value)) return;
+  }
+  rotationPool.value = server.slice();
+  rotationBaseline.value = server.slice();
+  rotationDirty.value = false;
+  rotationStale.value = false;
+}
+
+/** 强制重新读服务器真实 maps.ini（打开页面时快照可能来自旧采集器） */
+async function refreshRotation(showToast = false) {
+  const r = currentRoom.value;
+  if (!r) return;
+  mapBusy.value = "rot-refresh";
+  try {
+    const res = await api.getRotation(r.id);
+    const server = normalizeRotation(res.maps);
+    rotationPool.value = server.slice();
+    rotationBaseline.value = server.slice();
+    rotationDirty.value = false;
+    rotationStale.value = false;
+    if (showToast) {
+      toast(
+        res.source === "maps.ini"
+          ? `已重新读取服务器 maps.ini（${server.length} 张）`
+          : `已刷新轮换池（${server.length} 张，${res.warning || "采集器未返回 maps.ini"}）`,
+        res.maps_ini_ok === false ? "info" : "success"
+      );
+    }
+  } catch (e: any) {
+    if (showToast) toast(e?.message || "读取服务器轮换池失败", "error");
+  } finally {
+    mapBusy.value = "";
+  }
+}
+
 function addToRotation(code: string) {
-  if (!rotationPool.value.includes(code)) rotationPool.value = [...rotationPool.value, code];
+  if (!rotationPool.value.includes(code)) {
+    rotationPool.value = [...rotationPool.value, code];
+    rotationDirty.value = true;
+  }
 }
 
 function removeFromRotation(code: string) {
+  if (!rotationPool.value.includes(code)) return;
   rotationPool.value = rotationPool.value.filter((x) => x !== code);
+  rotationDirty.value = true;
 }
 
 async function saveRotation() {
   const r = currentRoom.value;
   if (!r || !rotationPool.value.length) return;
+  const dropped = droppedMaps(rotationBaseline.value, rotationPool.value);
+  if (dropped.length) {
+    // 明确告知会从服务器轮换池移除哪些图，确认后才带 confirm_drop
+    const names = dropped.slice(0, 5).join("、");
+    const more = dropped.length > 5 ? ` 等 ${dropped.length} 张` : "";
+    const ok = await askConfirm(
+      `保存后将从服务器轮换池移除：${names}${more}。\n` +
+        "这会影响轮换顺序，确认覆盖请点确定。"
+    );
+    if (!ok) return;
+  }
   mapBusy.value = "save-rot";
   try {
-    const res = await api.setRotation(r.id, rotationPool.value);
+    const res = await api.setRotation(r.id, rotationPool.value, {
+      expect: rotationBaseline.value.slice(),
+      confirmDrop: dropped.length > 0,
+    });
+    const saved = normalizeRotation(res.maps || rotationPool.value);
+    rotationPool.value = saved.slice();
+    rotationBaseline.value = saved.slice();
+    rotationDirty.value = false;
+    rotationStale.value = false;
     toast(`已保存 ${res.count} 张轮换地图（${res.note || "重启房间后生效"}）`, "success");
   } catch (e: any) {
-    toast(e?.message || "保存轮换池失败", "error");
+    const details = e instanceof ApiError ? (e.details as any) : null;
+    if (details && details.code === "conflict") {
+      // 别人刚改过：刷新成服务器的真实值，让用户基于新值重新编辑
+      await refreshRotation(false);
+      toast("服务器上的轮换池已被修改，已刷新为最新值，请确认后重新保存", "info");
+    } else if (details && details.code === "would_drop") {
+      toast(details.error || "保存会移除现有地图，请确认后再保存", "info");
+    } else {
+      toast(e?.message || "保存轮换池失败", "error");
+    }
   } finally {
     mapBusy.value = "";
   }
 }
+
+// 房间切换：强制按新房间真实值回填；轮询更新：非编辑状态才回填
+watch(
+  () => [currentRoom.value?.id, JSON.stringify(currentRoom.value?.rotation || [])],
+  () => applyServerRotation(false),
+  { immediate: true }
+);
 
 // ---- 游戏参数（RCON setsvar） ----
 const fieldSearch = ref("");
@@ -567,6 +659,10 @@ function formatEndTs(tsStr: string) {
 
 function resetRoomLocalDrafts(container?: string) {
   rotationPool.value = [];
+  rotationBaseline.value = [];
+  rotationDirty.value = false;
+  rotationStale.value = false;
+  applyServerRotation(true);
   guardEnabled.value = false;
   guardBanned.value = [];
   lastRescan.value = null;
@@ -654,6 +750,10 @@ watch(activeSubTab, (t) => {
 
 onMounted(async () => {
   resetRoomLocalDrafts(currentRoom.value?.id);
+  // 老快照没有 rotation 字段（旧采集器），主动向采集器要一次真实 maps.ini
+  if (currentRoom.value && currentRoom.value.rotation === undefined) {
+    void refreshRotation(false);
+  }
   ensureAllUnits().catch(() => {});
   loadGuard();
   if (activeSubTab.value === "bans") loadBans();
@@ -778,17 +878,50 @@ onMounted(async () => {
         </div>
 
         <div class="pt-3 border-t border-[var(--border)] space-y-2">
-          <div class="flex items-center justify-between">
-            <span class="font-semibold text-[var(--ink)]">轮换池（{{ rotationPool.length }}）</span>
-            <button
-              v-if="can('room_ops', currentRoom.id) && rotationPool.length"
-              type="button"
-              :disabled="mapBusy === 'save-rot'"
-              class="inline-flex items-center gap-1 rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)] px-2.5 py-1 text-[11px] font-semibold cursor-pointer"
-              @click="saveRotation"
-            >
-              <Save class="w-3 h-3" />写入 maps.ini
-            </button>
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-semibold text-[var(--ink)] flex items-center gap-1.5">
+              轮换池（{{ rotationPool.length }}）
+              <span
+                v-if="rotationDirty"
+                class="rounded px-1 py-0.5 text-[10px] font-normal bg-[var(--bg-subtle)] text-[var(--ink-3)]"
+                title="草稿尚未写入服务器"
+              >未保存</span>
+            </span>
+            <div class="flex items-center gap-1">
+              <button
+                type="button"
+                :disabled="mapBusy === 'rot-refresh'"
+                class="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] px-2 py-1 text-[11px] text-[var(--ink-2)] cursor-pointer disabled:opacity-50"
+                title="重新读取服务器真实 maps.ini"
+                @click="refreshRotation(true)"
+              >
+                <RefreshCw class="w-3 h-3" :class="mapBusy === 'rot-refresh' ? 'animate-spin' : ''" />刷新
+              </button>
+              <button
+                v-if="can('room_ops', currentRoom.id) && rotationPool.length"
+                type="button"
+                :disabled="mapBusy === 'save-rot' || (currentRoom.maps_ini_ok === false && Boolean(currentRoom.maps_ini_error))"
+                class="inline-flex items-center gap-1 rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)] px-2.5 py-1 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                @click="saveRotation"
+              >
+                <Save class="w-3 h-3" />写入 maps.ini
+              </button>
+            </div>
+          </div>
+          <div class="text-[10px] leading-snug text-[var(--ink-3)]">
+            <template v-if="rotationSource === 'maps.ini'">已读取服务器真实 maps.ini</template>
+            <template v-else>当前为旧采集器按日志推导的列表，升级采集器后读取真实 maps.ini</template>
+            <span v-if="currentRoom.maps_ini_ok === false && currentRoom.maps_ini_error">
+              （{{ currentRoom.maps_ini_error }}）
+            </span>
+          </div>
+          <div
+            v-if="rotationStale"
+            class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-[var(--ink-2)]"
+          >
+            服务器上的轮换池已被其他人修改，请先
+            <button type="button" class="font-semibold underline cursor-pointer" @click="refreshRotation(true)">刷新</button>
+            再编辑，否则保存会被拒绝。
           </div>
           <div v-if="rotationPool.length" class="space-y-1 max-h-32 overflow-y-auto">
             <div
@@ -797,7 +930,12 @@ onMounted(async () => {
               class="flex items-center justify-between rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1.5"
             >
               <span class="truncate">{{ idx + 1 }}. {{ formatMapTitle(maps[code] || code, code) }}</span>
-              <button type="button" class="text-[var(--ink-3)] hover:text-[var(--pact)] cursor-pointer" @click="removeFromRotation(code)">
+              <button
+                v-if="can('room_ops', currentRoom.id)"
+                type="button"
+                class="text-[var(--ink-3)] hover:text-[var(--pact)] cursor-pointer"
+                @click="removeFromRotation(code)"
+              >
                 <Trash2 class="w-3.5 h-3.5" />
               </button>
             </div>

@@ -617,3 +617,16 @@ con.py 等）已正式退役并作为历史资产冻结在本仓库内，不再�
   1. VPS1 `/opt/warno_agent/deck_guard.json`（`warno-server2/8`）与 VPS3 `/opt/warno_agent/deck_guard.json`（`warno-server4`）当前**全服 14 房保安开关均处于 `enabled: false` 关闭状态**，因此未触发拦截属正常；可在网页端「保安」页签开启开关并配置禁卡单位后即刻生效。
   2. **代码排查出 1 个真实漏拦漏洞并已修复**：实机日志证实游戏服有时只记录 `client_req`（`Client <id> request command : setpvar <id> PlayerDeckContent <code...>`）而不回显 `client_var`，旧版 `maybe_guard` 只挂在 `client_var` 上会导致漏拦。`v0.2.3` 已在 `client_req` 分支补挂 `maybe_guard` 净化回推（且严格禁止 `rcon_cmd` 触发，零回声循环），补齐单测并上线。
 - **后续计划**：明日 WARNO 游戏更新后执行 `sync_game_data.cmd` 更新卡组解析器与保安规则（适配新补丁单位卡数、老练等级与平衡补丁）。
+
+---
+
+### BUG-042 网页端地图轮换池永远显示 0 / 保存可能覆盖服务器真实 `maps.ini`（2026-12-13 登记 · **P1 · 状态：fixed（本地 `v0.2.4` / `v0.3.3`，待部署）**）
+- **现象**：网页端任意房间「地图」页签的「轮换池」始终是 0 张，即使服务器 `settings/maps.ini` 里明明配置了整份轮换表；点「写入 maps.ini」还可能用过期的空列表把原配置整份覆盖。
+- **根因（两层）**：
+  1. 采集器只靠日志 `Reading Map list` / `Adding map` 重建 `rotation`，而这两类行只在开服时回放一次。采集器晚启动、日志轮转或房间重启过就永远收不到，`rotation` 一直为空；网页端 `public_room()` 也没把 `rotation` 下发，前端 `rotationPool` 只能从 `[]` 起步。
+  2. 保存路径是「整份替换」：不做版本/内容比对，空池或旧页面直接覆盖服务器落盘的 `maps.ini`，没有备份提示也没有二次确认。
+- **修复结果**：
+  1. 采集器 `v0.2.4` 新增 `read_maps_ini()` / `load_maps_ini()`：启动、`server_boot`、日志 `Reading Map list`、房间快照刷新、`follow` 回扫、重启后都会直读 `<settings>/maps.ini`（BOM / 注释 / 重复行 / 非 `map` 键均可解析），并新增 `GET /maps` 直接返回真实轮换表及 `rotation_source` / `maps_ini_ok` / `maps_ini_error`。日志推导仅作为旧采集器兜底。
+  2. 写保护：`POST /maps` 新增 `expect`（前端打开页面时看到的池子）与 `confirm_drop`。现有文件读不出来一律拒绝写（`read_failed`）；`expect` 与落盘内容不一致返回 `409 conflict`；新列表会移除现有地图且未确认返回 `409 would_drop`；确认后才整份写入并保留 `.bak`。桌面端等不传 `expect` 的旧调用保持原行为。
+  3. 网页端 `v0.3.3`：`public_room()` 下发 `rotation` 与来源/错误信息；新增 `GET /api/rooms/<room>/rotation`；`POST .../rotation` 透传 `expect` / `confirm_drop`，冲突返回 409、离线返回 502，成功才自动快照。前端 `LobbyControlPanel.vue` 打开页面/切房即回填真实池，支持手动刷新、未保存标记、服务器已变更提示；缩池保存前必须二次确认，遇到 409 自动刷新为服务器最新值，绝不再用旧页面覆盖。
+- **回归测试**：`agent/tests/test_maps_ini_bug042.py`（20 项：解析 / 回填 / 冲突 / 丢图 / 读失败拒写 / 状态联动）、`tests/test_rotation_bug042.py`（17 项：`public_room` / Demo / AgentClient / 409 透传）、`tests/test_web_v2_e2e.py::test_bug042_rotation_get_and_stale_expect_conflict`（真实 HTTP 409/502 与缩池确认链路）、`web/frontend/src/utils/rotationPool.test.ts`。

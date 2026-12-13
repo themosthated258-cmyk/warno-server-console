@@ -111,12 +111,18 @@ class AgentClient(object):
                     raw = resp.read()
                     self.last_latency = time.time() - t0
                     if resp.status >= 400:
+                        info = {}
                         try:
                             info = json.loads(raw.decode("utf-8"))
                             msg = info.get("error") or ("HTTP %d" % resp.status)
                         except Exception:
                             msg = "HTTP %d" % resp.status
-                        raise AgentError(msg)
+                        err = AgentError(msg)
+                        # BUG-042：保留状态码和结构化响应，网页端才能把
+                        # 409（轮换池冲突/需要二次确认）原样转给浏览器。
+                        err.status = resp.status
+                        err.data = info if isinstance(info, dict) else {}
+                        raise err
                     return json.loads(raw.decode("utf-8"))
                 except AgentError:
                     raise
@@ -199,8 +205,23 @@ class AgentClient(object):
     def set_empty_restart(self, enabled):
         return self._post("/emptyrestart", {"enabled": enabled})
 
-    def set_maps(self, room, codes):
-        return self._post("/maps", {"room": room, "maps": list(codes)})
+    def maps(self, room):
+        """BUG-042：直接读服务器真实 maps.ini（旧采集器没有这个接口，会 404）。"""
+        return self._get("/maps?container=" + quote(room))
+
+    def set_maps(self, room, codes, expect=None, confirm_drop=False):
+        """整份替换 maps.ini。
+
+        expect: 前端打开页面时看到的轮换池。带上它，采集器会先和落盘文件比对，
+                不一致就返回 409（防止用过期的池子覆盖别人的修改）。
+        confirm_drop: 确认允许移除现有地图（用户二次确认后由网页端带上）。
+        """
+        body = {"room": room, "maps": list(codes)}
+        if expect is not None:
+            body["expect"] = list(expect or [])
+        if confirm_drop:
+            body["confirm_drop"] = True
+        return self._post("/maps", body)
 
     def bans(self, room):
         """读一个房间的封禁名单。"""

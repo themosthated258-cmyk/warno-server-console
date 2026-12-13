@@ -35,7 +35,7 @@ from collections import OrderedDict, deque
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.3"   # 2026-12-13：BUG-041 卡组 Fh 头修复 + BUG-036 卡组同步 + BUG-037 重启重置 + BUG-038 批量 /states
+VERSION = "0.2.4"   # 2026-12-13：BUG-042 地图轮换池改读 maps.ini + 写入前冲突/丢图保护；含 BUG-041/036/037/038
 # 打包时刻：用来确认服务器上跑的到底是不是最新这一份
 BUILD = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime())
 
@@ -359,6 +359,10 @@ class State:
             "time_left_unlimited": None,
             "players_count": 0, "session_id": None, "public_addr": None,
             "version": None, "settings": {}, "rotation": [], "password_set": False,
+            # BUG-042：rotation 以服务器落盘的 maps.ini 为准（日志只在开服回放，
+            # 采集器晚启动时看不到那几行，之前就只能一直是 0）。
+            "rotation_source": "log", "rotation_at": None,
+            "maps_ini_ok": False, "maps_ini_error": "", "maps_ini_at": None,
             "container_present": True,
             "container_running": True,
             "boot_count": 0, "last_event_at": None,
@@ -804,7 +808,11 @@ def parse_line(st, line, ts=None):
                 break
 
             if kind == "map_reading":
-                st.server["rotation"] = []
+                # BUG-042：日志说"从某个文件读地图表"，那就直接读 maps.ini。
+                # 文件读不到（刚启动还没落盘/路径不对）才退回清空，让后面的
+                # Adding map 行重建，避免把已知轮换表误清空。
+                if not load_maps_ini(st):
+                    st.server["rotation"] = []
                 st.emit("rotation", "读取服务器地图轮换表")
                 matched_kind = kind
                 break
@@ -817,6 +825,7 @@ def parse_line(st, line, ts=None):
                 st.server["settings"] = {}
                 st.server["password_set"] = False
                 load_settings_ini(st, only_missing=False)
+                load_maps_ini(st, only_missing=False)   # BUG-042：开服即对齐 maps.ini
                 st.emit("boot", "服务器正在启动")
                 matched_kind = kind
                 break
@@ -922,6 +931,8 @@ def refresh_container_state(container, st):
         mark_container_down(st)
     else:
         load_settings_ini(st)          # 别人手改了 variables.ini 也能跟上（日志值优先）
+        load_maps_ini(st)              # BUG-042：maps.ini 被手改也能跟上
+
 
 
 def container_info(container):
@@ -1489,6 +1500,7 @@ def supervise(states, image_filter, tail, interval=15):
                 # fail-closed 语义：校验通过才覆盖 + 元表缺失强制关闭。
                 apply_guard_cfg({name: st})
                 load_settings_ini(st)      # 日志还没回放时先用 variables.ini 兜底（房间名不再显示"房间 6"）
+                load_maps_ini(st)          # BUG-042：日志没有开服轮换行时也能拿到真实地图池
                 threading.Thread(target=follow, args=(name, tail, st), daemon=True).start()
                 print("[agent] 发现房间并开始监听: %s" % name, flush=True)
                 missing_reported = False
@@ -1500,6 +1512,8 @@ def supervise(states, image_filter, tail, interval=15):
 def follow(container, tail, st, on_line=None):
     """回扫历史重建状态，然后实时跟随。先完成历史回扫再起 RCON 轮询，防止历史回放冲掉首轮播种。"""
     backfill(container, tail, st)
+    # BUG-042：历史回放可能没有开服那几行轮换日志，回扫完以 maps.ini 为准。
+    load_maps_ini(st)
     threading.Thread(target=rcon_poller, args=(container, st), daemon=True).start()
     info = container_info(container)
     path = info.get("log_path")
@@ -1716,6 +1730,69 @@ def write_text_atomic(path, text):
         return True, ""
     except Exception as e:
         return False, str(e)
+
+
+def read_maps_ini(container):
+    """读 settings/maps.ini 成地图代号列表。
+
+    BUG-042：地图轮换表以前只靠日志里的 "Reading Map list" / "Adding map"
+    重建，而服务器只在开服时回放一次；采集器晚启动、日志被轮转或重启过，
+    就会一直显示 0。maps.ini 是服务器自己读的落盘配置，才是真实来源。
+
+    返回 (codes, error)。文件不存在也算 error（error 里说明原因），
+    调用方据此决定是否保留日志推导出来的旧值。
+    """
+    d = settings_dir(container)
+    if not d:
+        return [], "找不到 settings 目录"
+    path = os.path.join(d, "maps.ini")
+    if not os.path.exists(path):
+        return [], "maps.ini 不存在"
+    codes = []
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s[0] in "#;":
+                    continue
+                if "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                if k.strip().lower() != "map":
+                    continue
+                code = v.strip()
+                # 同一张图在 maps.ini 里重复出现没有意义，保留首次顺序即可
+                if code and code not in codes:
+                    codes.append(code)
+    except Exception as e:
+        return [], str(e)
+    return codes, ""
+
+
+def load_maps_ini(st, only_missing=False):
+    """把 maps.ini 的真实轮换表读进 st.server["rotation"]（BUG-042）。
+
+    读不到时不动内存里的旧值（日志回放出来的只是近期增量，丢了更糟），
+    只记录 maps_ini_ok/error 供前端提示。返回是否读取成功。
+    """
+    codes, err = read_maps_ini(st.container)
+    now = time.time()
+    with st.lock:
+        if err:
+            st.server["maps_ini_ok"] = False
+            st.server["maps_ini_error"] = err
+            return False
+        if only_missing and st.server.get("rotation"):
+            return True
+        old = list(st.server.get("rotation") or [])
+        st.server["rotation"] = list(codes)
+        st.server["rotation_source"] = "maps.ini"
+        st.server["maps_ini_ok"] = True
+        st.server["maps_ini_error"] = ""
+        st.server["maps_ini_at"] = now
+        if old != codes:
+            st.server["rotation_at"] = now
+    return True
 
 
 # ============================================================
@@ -2300,19 +2377,77 @@ def op_admins(room, entries, states):
     return {"ok": ok, "error": err, "count": len(entries)}
 
 
-def op_maps(room, codes, states):
-    """整份替换 maps.ini。改完必须重启房间才生效。"""
+def _clean_map_codes(codes):
+    """校验并去重地图代号；返回 (codes, error)。"""
+    if not isinstance(codes, list) or not codes:
+        return None, "地图列表不能为空"
+    out, bad = [], []
+    for c in codes:
+        if not isinstance(c, str):
+            bad.append(repr(c))
+            continue
+        code = c.strip()
+        if not VALID_MAP.match(code):
+            bad.append(code or repr(c))
+            continue
+        if code not in out:
+            out.append(code)
+    if bad:
+        return None, "地图代号不合法: %s" % bad[:3]
+    if not out:
+        return None, "地图列表不能为空"
+    return out, ""
+
+
+def op_maps(room, codes, states, expect=None, confirm_drop=False):
+    """整份替换 maps.ini。改完必须重启房间才生效。
+
+    BUG-042：写入前先读现有 maps.ini，堵住"用界面里那份空/过期的池子
+    覆盖服务器配置"的路：
+      * 文件存在但读不出来 → 直接拒绝写（不能拿读不懂的配置去覆盖）；
+      * expect 是前端打开页面时看到的列表，和文件不一致 → conflict；
+      * 新列表会丢掉现有地图且没显式确认 → would_drop，让用户二次确认。
+    """
     d = settings_dir(room)
     if not d:
         return {"ok": False, "error": "找不到 settings 目录"}
-    if not isinstance(codes, list) or not codes:
-        return {"ok": False, "error": "地图列表不能为空"}
-    bad = [c for c in codes if not isinstance(c, str) or not VALID_MAP.match(c)]
-    if bad:
-        return {"ok": False, "error": "地图代号不合法: %s" % bad[:3]}
-    text = "".join("map = %s%s" % (c, chr(10)) for c in codes)
-    ok, err = write_text_atomic(os.path.join(d, "maps.ini"), text)
-    return {"ok": ok, "error": err, "count": len(codes)}
+    new_codes, err = _clean_map_codes(codes)
+    if err:
+        return {"ok": False, "error": err}
+    path = os.path.join(d, "maps.ini")
+    exists = os.path.exists(path)
+    current = []
+    if exists:
+        current, read_err = read_maps_ini(room)
+        if read_err:
+            return {"ok": False, "code": "read_failed",
+                    "error": "现有 maps.ini 读取失败，为避免覆盖已拒绝写入：%s" % read_err}
+    if expect is not None:
+        if not isinstance(expect, list) or [str(x) for x in expect] != current:
+            return {"ok": False, "code": "conflict",
+                    "error": "服务器上的轮换池已经变了，请刷新后再保存",
+                    "current": current}
+    dropped = [c for c in current if c not in new_codes]
+    # 只有带 expect 的调用方（网页端总会带）才启用丢图保护；桌面端等旧调用
+    # 方不传 expect，保持原有的"整份替换"行为，免得升级采集器后旧客户端缩池失败。
+    if dropped and not confirm_drop and expect is not None:
+        return {"ok": False, "code": "would_drop",
+                "error": "新列表会移除现有 %d 张地图（%s），确认要覆盖请再次提交"
+                         % (len(dropped), "、".join(dropped[:3])),
+                "current": current, "dropped": dropped}
+    text = "".join("map = %s%s" % (c, chr(10)) for c in new_codes)
+    ok, err = write_text_atomic(path, text)
+    if not ok:
+        return {"ok": False, "error": err}
+    st = (states or {}).get(room)
+    if st is not None:
+        try:
+            load_maps_ini(st, only_missing=False)
+        except Exception:
+            pass
+    return {"ok": True, "error": "", "count": len(new_codes),
+            "maps": new_codes, "previous": current, "dropped": dropped,
+            "created": not exists, "backup": (path + ".bak") if exists else ""}
 
 
 VALID_VAR = re.compile(r"^[A-Za-z][A-Za-z0-9_]{1,40}$")
@@ -2640,6 +2775,7 @@ def op_restart(rooms, states):
                         st.server["settings"] = {}
                         st.server["password_set"] = False
                     load_settings_ini(st, only_missing=False)
+                    load_maps_ini(st, only_missing=False)   # BUG-042：重启后地图池同样对齐
                 except Exception:
                     pass
     return results
@@ -2780,6 +2916,26 @@ class Handler(BaseHTTPRequestHandler):
             # 空房自动重启总开关。内存即真相，落盘 empty_restart.json。
             self._send({"ok": True, "enabled": bool(EMPTY_RESTART_ENABLED),
                         "path": EMPTY_RESTART_PATH})
+
+        elif path == "/maps":
+            # BUG-042：直接读服务器落盘的 maps.ini，网页端打开页面时拿到的是
+            # 真实轮换池（不再依赖"采集器有没有赶上开服日志"）。
+            name = want or next(iter(self.states), None)
+            st = self.states.get(name)
+            if not st:
+                return self._send({"ok": False, "error": "未知容器"}, 404)
+            codes, err = read_maps_ini(name)
+            if err:
+                # 读不到文件时退回内存值（日志推导），并明确告知来源
+                with st.lock:
+                    codes = list(st.server.get("rotation") or [])
+                    source = st.server.get("rotation_source") or "log"
+                return self._send({"ok": True, "container": name, "agent": VERSION,
+                                   "maps": codes, "source": source,
+                                   "maps_ini_ok": False, "error": err})
+            return self._send({"ok": True, "container": name, "agent": VERSION,
+                               "maps": codes, "source": "maps.ini",
+                               "maps_ini_ok": True, "error": ""})
 
         elif path == "/deckguard":
             # 全房卡组保安配置。内存即真相：POST 改完会同步落盘 + 更新 states。
@@ -2945,12 +3101,19 @@ class Handler(BaseHTTPRequestHandler):
             room = body.get("room")
             if not isinstance(room, str) or room not in states:
                 return self._send({"ok": False, "error": "room 未知"}, 400)
-            res = op_maps(room, body.get("maps"), states)
+            res = op_maps(room, body.get("maps"), states,
+                          expect=body.get("expect"),
+                          confirm_drop=bool(body.get("confirm_drop")))
             audit("maps", {"from": who, "room": room, "maps": body.get("maps"),
+                           "expect": body.get("expect"),
+                           "confirm_drop": bool(body.get("confirm_drop")),
                            "result": res})
+            # 冲突/需要二次确认用 409，前端据此刷新并弹确认框
+            code = 200 if res.get("ok") else (
+                409 if res.get("code") in ("conflict", "would_drop") else 400)
             return self._send({"ok": bool(res.get("ok")), "action": "maps",
                                "result": res, "note": "改完要重启房间才生效"},
-                              200 if res.get("ok") else 400)
+                              code)
 
         # ---- BUG-022 铁律：严禁通过采集器写 variables.ini，所有参数改走 RCON setsvar ----
         if path == "/vars":

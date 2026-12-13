@@ -944,8 +944,9 @@ class TestWebV2EndToEnd(unittest.TestCase):
         self.assertFalse(self.db.get_user("extra_u")["enabled"])
         self.assertTrue(self.db.get_user("2779304136")["enabled"])
 
-        # 4. 采集器版本握手告警逻辑
-        self.assertEqual(W._agent_version_warning("0.2.1"), "")
+        # 4. 采集器版本握手告警逻辑（0.2.4 起支持地图池映射，旧版本提示升级）
+        self.assertEqual(W._agent_version_warning(W.REC_AGENT_VERSION), "")
+        self.assertIn("推荐升级", W._agent_version_warning("0.2.1"))
         self.assertIn("推荐升级", W._agent_version_warning("0.1.5"))
         self.assertIn("过旧", W._agent_version_warning("0.0.9"))
 
@@ -978,6 +979,82 @@ class TestWebV2EndToEnd(unittest.TestCase):
         self.assertEqual(r2.status, 304)
         self.assertEqual(b2, b"")
         conn.close()
+
+    def test_bug042_rotation_get_and_stale_expect_conflict(self):
+        """网页端必须能读到服务器真实轮换池，且旧页面不能覆盖新配置。"""
+        owner = _Client(self.port)
+        st, _, _ = owner.req("POST", "/api/auth/login",
+                             {"username": "2779304136", "password": "OwnerSecret#1"})
+        self.assertEqual(st, 200)
+
+        # 未登录不能读轮换池
+        anon = _Client(self.port)
+        st, _, _ = anon.req("GET", "/api/rooms/warno-server1/rotation")
+        self.assertEqual(st, 401)
+        # 只读账号能看轮换池（地图页签可见），但没有写入权限
+        st, _, _ = owner.req("POST", "/api/admin/users", {
+            "username": "rot_viewer", "password": "ViewerPass#1", "role": "viewer",
+            "permissions": ["view"], "allowed_rooms": ["*"],
+        })
+        self.assertEqual(st, 201)
+        viewer = _Client(self.port)
+        st, _, _ = viewer.req("POST", "/api/auth/login",
+                              {"username": "rot_viewer", "password": "ViewerPass#1"})
+        self.assertEqual(st, 200)
+
+        st, _, _ = owner.req("POST", "/api/rooms/warno-server1/rotation",
+                             {"maps": ["_2x2_Hesse_2vs2_CONQ"], "expect": []})
+        self.assertEqual(st, 200)
+        st, _, got = owner.req("GET", "/api/rooms/warno-server1/rotation")
+        self.assertEqual(st, 200)
+        self.assertEqual(got["maps"], ["_2x2_Hesse_2vs2_CONQ"])
+        self.assertEqual(got["source"], "demo")
+        st, _, vgot = viewer.req("GET", "/api/rooms/warno-server1/rotation")
+        self.assertEqual(st, 200)
+        self.assertEqual(vgot["maps"], ["_2x2_Hesse_2vs2_CONQ"])
+        st, _, _ = viewer.req("POST", "/api/rooms/warno-server1/rotation",
+                              {"maps": ["_2x2_Hesse_2vs2_CONQ"], "expect": ["_2x2_Hesse_2vs2_CONQ"]})
+        self.assertEqual(st, 403)
+
+        # 打开页面时看到空池，之后别人改成了 Hesse：保存必须 409，不许覆盖
+        st, _, stale = owner.req("POST", "/api/rooms/warno-server1/rotation",
+                                 {"maps": ["_4x2_DarkStream_10vs10_CONQ"], "expect": []})
+        self.assertEqual(st, 409)
+        self.assertEqual(stale["code"], "conflict")
+        self.assertEqual(stale["current"], ["_2x2_Hesse_2vs2_CONQ"])
+        self.assertEqual(self.ops.get_rotation("warno-server1")["maps"],
+                         ["_2x2_Hesse_2vs2_CONQ"])
+
+        # expect 正确但会缩池：先 409 would_drop，二次确认后才写入
+        st, _, drop = owner.req("POST", "/api/rooms/warno-server1/rotation", {
+            "maps": ["_4x2_DarkStream_10vs10_CONQ"],
+            "expect": ["_2x2_Hesse_2vs2_CONQ"],
+        })
+        self.assertEqual(st, 409)
+        self.assertEqual(drop["code"], "would_drop")
+        self.assertEqual(drop["dropped"], ["_2x2_Hesse_2vs2_CONQ"])
+        st, _, saved = owner.req("POST", "/api/rooms/warno-server1/rotation", {
+            "maps": ["_4x2_DarkStream_10vs10_CONQ"],
+            "expect": ["_2x2_Hesse_2vs2_CONQ"],
+            "confirm_drop": True,
+        })
+        self.assertEqual(st, 200)
+        self.assertTrue(saved["ok"])
+        self.assertEqual(self.ops.get_rotation("warno-server1")["maps"],
+                         ["_4x2_DarkStream_10vs10_CONQ"])
+
+        # 读取失败/离线走 502 而不是把连接弄断
+        def _offline(rm):
+            raise RuntimeError("采集器离线")
+        broken = O.AgentClientOpsBackend(_offline)
+        self.httpd.RequestHandlerClass.ops = broken
+        try:
+            st, _, err = owner.req("POST", "/api/rooms/warno-server1/rotation",
+                                   {"maps": ["_2x2_Hesse_2vs2_CONQ"]})
+            self.assertEqual(st, 502)
+            self.assertFalse(err["ok"])
+        finally:
+            self.httpd.RequestHandlerClass.ops = self.ops
 
 
 if __name__ == "__main__":

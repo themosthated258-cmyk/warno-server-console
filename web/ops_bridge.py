@@ -103,7 +103,7 @@ class BaseOpsBackend(object):
     def get_rotation(self, room):
         return {"ok": True, "room": room, "maps": []}
 
-    def set_rotation(self, room, maps):
+    def set_rotation(self, room, maps, expect=None, confirm_drop=False):
         raise NotImplementedError
 
     def restart_rooms(self, rooms):
@@ -428,17 +428,30 @@ class DemoOpsBackend(BaseOpsBackend):
 
     def get_rotation(self, room):
         with self._lock:
-            return {"ok": True, "room": room, "maps": list(self.rotations.get(room, []))}
+            return {"ok": True, "room": room, "maps": list(self.rotations.get(room, [])),
+                    "source": "demo"}
 
-    def set_rotation(self, room, maps):
+    def set_rotation(self, room, maps, expect=None, confirm_drop=False):
         if not isinstance(maps, list) or not maps:
             raise ValueError("地图轮换池不能为空")
         for m in maps:
             if not isinstance(m, str) or not R.VALID_MAP_RE.match(m):
                 raise ValueError("地图代号不合法: %r" % (m,))
         with self._lock:
+            cur = list(self.rotations.get(room, []))
+            if expect is not None and list(expect) != cur:
+                return {"ok": False, "code": "conflict", "room": room,
+                        "error": "服务器上的轮换池已经变了，请刷新后再保存",
+                        "current": cur}
+            dropped = [m for m in cur if m not in maps]
+            if dropped and not confirm_drop and expect is not None:
+                return {"ok": False, "code": "would_drop", "room": room,
+                        "error": "新列表会移除现有 %d 张地图，确认要覆盖请再次提交" % len(dropped),
+                        "current": cur, "dropped": dropped}
             self.rotations[room] = list(maps)
-        return {"ok": True, "room": room, "count": len(maps), "note": "改完需重启房间生效"}
+        return {"ok": True, "room": room, "count": len(maps),
+                "maps": list(maps), "previous": cur, "dropped": dropped,
+                "note": "改完需重启房间生效"}
 
     def restart_rooms(self, rooms):
         with self._lock:
@@ -648,19 +661,52 @@ class AgentClientOpsBackend(BaseOpsBackend):
         return res
 
     def get_rotation(self, room):
+        """BUG-042：优先让采集器直读 maps.ini；旧采集器没有 /maps 就退回快照。"""
         c, bare = self._split_room(room)
+        warn = ""
+        try:
+            res = c.maps(bare)
+            if isinstance(res, dict) and res.get("ok"):
+                return {"ok": True, "room": str(room),
+                        "maps": list(res.get("maps") or []),
+                        "source": str(res.get("source") or "maps.ini"),
+                        "maps_ini_ok": bool(res.get("maps_ini_ok", True)),
+                        "warning": str(res.get("error") or "")}
+            warn = str((res or {}).get("error") or "") if isinstance(res, dict) else ""
+        except Exception as e:
+            # 旧版采集器 /maps 404：退回 /state 里日志推导的 rotation
+            warn = str(e)
         detail = c.room(bare, full=False)
         srv = (detail.get("server") or {}) if isinstance(detail, dict) else {}
-        return {"ok": True, "room": str(room), "maps": list(srv.get("rotation") or [])}
+        return {"ok": True, "room": str(room), "maps": list(srv.get("rotation") or []),
+                "source": str(srv.get("rotation_source") or "log"),
+                "maps_ini_ok": bool(srv.get("maps_ini_ok", False)),
+                "warning": warn}
 
-    def set_rotation(self, room, maps):
+    def set_rotation(self, room, maps, expect=None, confirm_drop=False):
         if not isinstance(maps, list) or not maps:
             raise ValueError("地图轮换池不能为空")
         for m in maps:
             if not isinstance(m, str) or not R.VALID_MAP_RE.match(m):
                 raise ValueError("地图代号不合法: %r" % (m,))
         c, bare = self._split_room(room)
-        return c.set_maps(bare, maps)
+        try:
+            return c.set_maps(bare, maps, expect=expect, confirm_drop=confirm_drop)
+        except Exception as e:
+            # 采集器用 409 表示"池子被改过/需要二次确认"，把结构化结果转给上层；
+            # 其它错误（离线、超时）继续抛，让路由回 502。
+            data = getattr(e, "data", None) or {}
+            if getattr(e, "status", None) in (400, 409) and isinstance(data, dict):
+                inner = data.get("result")
+                merged = dict(inner) if isinstance(inner, dict) else {}
+                for k, v in data.items():
+                    if k != "result":
+                        merged.setdefault(k, v)
+                merged.setdefault("ok", False)
+                merged.setdefault("error", str(e))
+                merged.setdefault("room", str(room))
+                return merged
+            raise
 
     def restart_rooms(self, rooms):
         if not rooms:

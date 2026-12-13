@@ -32,9 +32,10 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 MIN_AGENT_VERSION = "0.1.0"
-REC_AGENT_VERSION = "0.2.0"
+# BUG-042：地图轮换池要读服务器真实 maps.ini，需要采集器 v0.2.4+（旧的自动退回日志值）
+REC_AGENT_VERSION = "0.2.4"
 PROTOCOL = 1          # 浏览器和这个服务约定好的协议版本；对不上时网页会提示刷新
 HEARTBEAT_S = 15      # 推送连接多久发一次心跳（防运营商把空闲连接掐掉）
 SEND_TIMEOUT_S = 30   # 往浏览器写数据最多等多久
@@ -132,6 +133,14 @@ def public_room(raw, site, site_name=None):
         if str(k).strip().lower() == "password":
             continue
         safe_settings[str(k)] = v
+    # BUG-042：把服务器真实 maps.ini 轮换池下发给前端。之前前端自己维护
+    # 一份永远从 [] 开始的 rotationPool，界面上永远显示 0 张。
+    rotation = []
+    raw_rotation = server.get("rotation")
+    if isinstance(raw_rotation, list):
+        for code in raw_rotation:
+            if isinstance(code, str) and code and code not in rotation:
+                rotation.append(code)
     return {
         "id": "%s/%s" % (site, container),
         "site": site_name or site,
@@ -151,6 +160,11 @@ def public_room(raw, site, site_name=None):
         "settings": safe_settings,
         "password_set": bool(server.get("password_set")),
         "boot_count": _int(server.get("boot_count"), 0),
+        "rotation": rotation,
+        "rotation_source": str(server.get("rotation_source") or "log"),
+        "rotation_at": server.get("rotation_at"),
+        "maps_ini_ok": bool(server.get("maps_ini_ok")),
+        "maps_ini_error": str(server.get("maps_ini_error") or ""),
     }
 
 
@@ -912,6 +926,23 @@ class Handler(BaseHTTPRequestHandler):
                 except (OSError, RuntimeError, TimeoutError):
                     return self._json({"ok": False, "error": "采集器暂时离线或响应超时，请稍后重试"}, 502, user=user)
 
+            if len(segs) == 2 and segs[1] == "rotation":
+                # BUG-042：打开页面/保存冲突时直接向采集器要真实 maps.ini。
+                # 只读接口用 view 权限（与地图页签可见性一致），保存才要 room_ops。
+                room = segs[0]
+                user, err = self._require_auth("view", room=room)
+                if err:
+                    return
+                if self.ops is None:
+                    return self._json({"ok": False, "error": "操作后端未挂载"}, 503, user=user)
+                try:
+                    res = self.ops.get_rotation(room)
+                except KeyError as e:
+                    return self._json({"ok": False, "error": str(e)}, 404, user=user)
+                except (OSError, RuntimeError, TimeoutError):
+                    return self._json({"ok": False, "error": "采集器暂时离线或响应超时，请稍后重试"}, 502, user=user)
+                return self._json(res, user=user)
+
             if len(segs) == 3 and segs[1] == "deck":
                 room, pid = segs[0], segs[2]
                 user, err = self._require_auth("view", room=room)
@@ -1164,7 +1195,8 @@ class Handler(BaseHTTPRequestHandler):
                             )
                     except Exception:
                         pass
-                    res_detail = self.ops.set_rotation(room, maps_target)
+                    # 回滚是用户显式选择的历史版本，允许缩小轮换池
+                    res_detail = self.ops.set_rotation(room, maps_target, confirm_drop=True)
                     if not res_detail.get("ok"):
                         return self._json({"ok": False, "error": res_detail.get("error") or "回滚轮换池失败"}, 400, user=user)
                 else:
@@ -1429,13 +1461,31 @@ class Handler(BaseHTTPRequestHandler):
                 maps = body.get("maps")
                 if not isinstance(maps, list) or not maps:
                     return self._json({"ok": False, "error": "地图轮换池必须是非空数组"}, 400, user=user)
+                # BUG-042：expect = 前端打开页面时看到的那份轮换池。
+                # 采集器写入前会和服务器 maps.ini 比对，不一致就 409，
+                # 防止把别人刚改好的配置用旧页面覆盖掉。
+                expect = body.get("expect")
+                if expect is not None:
+                    if not isinstance(expect, list) or not all(isinstance(x, str) for x in expect):
+                        return self._json({"ok": False, "error": "expect 必须是地图代号数组"}, 400, user=user)
+                confirm_drop = bool(body.get("confirm_drop"))
                 prev_maps = []
                 if self.auth_db:
                     try:
                         prev_maps = list((self.ops.get_rotation(room) or {}).get("maps") or [])
                     except Exception:
                         prev_maps = []
-                res = self.ops.set_rotation(room, maps)
+                try:
+                    res = self.ops.set_rotation(room, maps, expect=expect,
+                                                confirm_drop=confirm_drop)
+                except KeyError as e:
+                    return self._json({"ok": False, "error": str(e)}, 404, user=user)
+                except ValueError as e:
+                    return self._json({"ok": False, "error": str(e)}, 400, user=user)
+                except (OSError, RuntimeError, TimeoutError):
+                    return self._json({"ok": False, "error": "采集器暂时离线或响应超时，轮换池未修改"}, 502, user=user)
+                if not isinstance(res, dict):
+                    res = {"ok": False, "error": "操作后端返回异常"}
                 if self.auth_db and res.get("ok") and prev_maps:
                     try:
                         self.auth_db.save_snapshot(
@@ -1445,10 +1495,15 @@ class Handler(BaseHTTPRequestHandler):
                         )
                     except Exception:
                         pass
-                _audit("set_rotation", detail={"count": len(maps)},
-                       ok=bool(res.get("ok")), result=str(res.get("note") or ""))
+                _audit("set_rotation",
+                       detail={"count": len(maps), "expect": expect,
+                               "confirm_drop": confirm_drop,
+                               "dropped": res.get("dropped")},
+                       ok=bool(res.get("ok")), result=str(res.get("note") or res.get("error") or ""))
                 self._poke_room(room)
-                return self._json(res, 200 if res.get("ok") else 400, user=user)
+                status = 200 if res.get("ok") else (
+                    409 if res.get("code") in ("conflict", "would_drop", "read_failed") else 400)
+                return self._json(res, status, user=user)
 
             if action == "setting":
                 key = body.get("key")
