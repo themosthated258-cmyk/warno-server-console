@@ -223,7 +223,7 @@ onMounted(() => {
 
     <div
       v-if="subTab === 'users'"
-      class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] overflow-hidden"
+      class="surface-card rounded-2xl overflow-hidden"
     >
       <div class="px-5 py-4 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -315,7 +315,7 @@ onMounted(() => {
 
     <div
       v-if="subTab === 'audit'"
-      class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5 space-y-4"
+      class="surface-card rounded-2xl p-5 space-y-4"
     >
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="inline-flex rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] p-1 text-xs">
@@ -434,11 +434,11 @@ onMounted(() => {
 
     <div v-if="subTab === 'traffic' && traffic" class="space-y-5">
       <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5">
+        <div class="surface-card rounded-2xl p-5">
           <div class="text-xs text-[var(--ink-2)]">今日出站流量</div>
           <div class="mt-2.5 text-2xl font-semibold font-mono text-[var(--ink)] tabular-nums">{{ formatBytes(traffic.today_bytes) }}</div>
         </div>
-        <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5">
+        <div class="surface-card rounded-2xl p-5">
           <div class="text-xs text-[var(--ink-2)]">本月累计（对比 {{ traffic.budget_gb }} GB 额度）</div>
           <div class="mt-2.5 flex items-baseline gap-2.5 tabular-nums font-mono">
             <span class="text-2xl font-semibold text-[var(--ink)]">{{ formatBytes(traffic.month_bytes) }}</span>
@@ -448,7 +448,7 @@ onMounted(() => {
             <div class="h-full bg-[var(--cta-bg)] rounded-full" :style="{ width: `${Math.min(100, Math.max(1, traffic.month_pct))}%` }" />
           </div>
         </div>
-        <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5">
+        <div class="surface-card rounded-2xl p-5">
           <div class="text-xs text-[var(--ink-2)]">本次启动总请求 / 出站</div>
           <div class="mt-2.5 text-xl font-semibold font-mono text-[var(--ink)] tabular-nums">
             {{ formatBytes(traffic.total_bytes) }}
@@ -458,14 +458,14 @@ onMounted(() => {
       </div>
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
-        <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5 space-y-2.5">
+        <div class="surface-card rounded-2xl p-5 space-y-2.5">
           <h3 class="text-sm font-semibold text-[var(--ink)]">按类型分布</h3>
           <div v-for="(val, cat) in traffic.by_category" :key="cat" class="flex justify-between text-xs py-1.5 border-b border-[var(--border)] last:border-0">
             <span class="font-mono text-[var(--ink-2)]">{{ cat }}</span>
             <span class="font-mono font-medium text-[var(--ink)] tabular-nums">{{ formatBytes(val) }}</span>
           </div>
         </div>
-        <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5 space-y-2.5">
+        <div class="surface-card rounded-2xl p-5 space-y-2.5">
           <h3 class="text-sm font-semibold text-[var(--ink)]">按账号消耗</h3>
           <div v-for="(stat, uname) in traffic.by_user" :key="uname" class="flex justify-between text-xs py-1.5 border-b border-[var(--border)] last:border-0">
             <span class="text-[var(--ink)] font-medium">{{ uname }}</span>
@@ -480,7 +480,7 @@ onMounted(() => {
       class="fixed inset-0 z-40 bg-black/50 flex items-center justify-center p-4"
       @click.self="userModalOpen = false"
     >
-      <div class="w-full max-w-lg rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] shadow-xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+      <div class="surface-card w-full max-w-lg rounded-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
         <h3 class="text-base font-semibold text-[var(--ink)]">
           {{ editingUsername ? `编辑账号：${editingUsername}` : "创建新管理员 / 观察员账号" }}
         </h3>

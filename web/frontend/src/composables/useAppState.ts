@@ -19,6 +19,7 @@ export interface ToastItem {
 }
 
 export type NavTab = "rooms" | "players" | "maps" | "settings" | "guard" | "rcon" | "admin";
+export type LobbySideTab = "maps" | "settings" | "guard" | "rcon" | "bans";
 export type ThemeMode = "light" | "dark";
 
 const ROLE_LABELS_DEFAULT: Record<RoleKey, string> = {
@@ -72,7 +73,9 @@ const permLabels = ref<Record<PermKey, string>>(PERM_LABELS_DEFAULT);
 const roleDefaults = ref<Record<RoleKey, PermKey[]>>(ROLE_DEFAULTS_FALLBACK);
 
 const activeTab = ref<NavTab>("rooms");
+const lobbySideTab = ref<LobbySideTab>("maps");
 const selectedRoomContainer = ref<string>("");
+let hasAutoLanded = false;
 const textOnly = ref<boolean>(
   typeof localStorage !== "undefined" && localStorage.getItem("warno_text_only") === "1"
 );
@@ -166,9 +169,12 @@ const currentRoom = computed<Room | null>(() => {
 
 function selectRoom(container: string, tab?: NavTab) {
   selectedRoomContainer.value = container;
-  if (tab) {
+  if (tab === "maps" || tab === "settings" || tab === "guard" || tab === "rcon") {
+    lobbySideTab.value = tab;
+    activeTab.value = "players";
+  } else if (tab) {
     activeTab.value = tab;
-  } else if (activeTab.value === "rooms" || activeTab.value === "admin") {
+  } else {
     activeTab.value = "players";
   }
 }
@@ -197,6 +203,10 @@ async function fetchSnapshot() {
   if (!selectedRoomContainer.value) {
     const first = allRooms(state.value)[0];
     if (first) selectedRoomContainer.value = first.container;
+  }
+  if (!hasAutoLanded && allRooms(state.value).length > 0 && activeTab.value === "rooms") {
+    hasAutoLanded = true;
+    activeTab.value = "players";
   }
   lastHeartbeatAt.value = Date.now();
 }
@@ -393,6 +403,7 @@ export function useAppState() {
     permLabels,
     roleDefaults,
     activeTab,
+    lobbySideTab,
     selectedRoomContainer,
     currentRoom,
     rooms,

@@ -1,0 +1,692 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref, watch } from "vue";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Map as MapIcon,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Sliders,
+  Terminal,
+  Trash2,
+  Zap,
+} from "lucide-vue-next";
+import { api } from "../api";
+import { useAppState, type LobbySideTab } from "../composables/useAppState";
+import { GAME_FIELDS, type GameFieldSpec } from "../gamefields";
+import type { GuardConfig, GuardUnit } from "../types";
+
+interface RconLine {
+  id: number;
+  at: string;
+  room: string;
+  cmd: string;
+  reply: string;
+  ok: boolean;
+}
+
+const { currentRoom, lobbySideTab, mapsList, maps, can, toast, allUnits, ensureAllUnits } = useAppState();
+
+const tabs = computed<Array<{ key: LobbySideTab; label: string; show: boolean }>>(() => {
+  const c = currentRoom.value?.container;
+  const raw: Array<{ key: LobbySideTab; label: string; show: boolean }> = [
+    { key: "maps", label: "地图", show: true },
+    { key: "settings", label: "参数", show: true },
+    { key: "guard", label: "保安", show: true },
+    { key: "rcon", label: "RCON", show: can("rcon", c) },
+    { key: "bans", label: "封禁", show: can("ban", c) },
+  ];
+  return raw.filter((t) => t.show);
+});
+
+const activeSubTab = computed<LobbySideTab>({
+  get() {
+    if (tabs.value.some((t) => t.key === lobbySideTab.value)) return lobbySideTab.value;
+    return "maps";
+  },
+  set(v) {
+    lobbySideTab.value = v;
+  },
+});
+
+// ---- 地图与轮换 ----
+const mapSearch = ref("");
+const modeFilter = ref<"ALL" | "CONQ" | "DEST">("ALL");
+const rotationPool = ref<string[]>([]);
+const mapBusy = ref("");
+
+const filteredMaps = computed(() => {
+  const q = mapSearch.value.trim().toLowerCase();
+  return mapsList.value.filter((m) => {
+    if (modeFilter.value !== "ALL" && m.mode !== modeFilter.value) return false;
+    if (!q) return true;
+    return m.zh.toLowerCase().includes(q) || m.name.toLowerCase().includes(q) || m.code.toLowerCase().includes(q);
+  });
+});
+
+async function switchNow(code: string) {
+  const r = currentRoom.value;
+  if (!r) return;
+  mapBusy.value = code;
+  try {
+    await api.changeMap(r.container, code);
+    toast(`已向 ${r.container} 下发换图：${maps.value[code] || code}`, "success");
+  } catch (e: any) {
+    toast(e?.message || "换图失败", "error");
+  } finally {
+    mapBusy.value = "";
+  }
+}
+
+function addToRotation(code: string) {
+  if (!rotationPool.value.includes(code)) rotationPool.value = [...rotationPool.value, code];
+}
+
+function removeFromRotation(code: string) {
+  rotationPool.value = rotationPool.value.filter((x) => x !== code);
+}
+
+async function saveRotation() {
+  const r = currentRoom.value;
+  if (!r || !rotationPool.value.length) return;
+  mapBusy.value = "save-rot";
+  try {
+    const res = await api.setRotation(r.container, rotationPool.value);
+    toast(`已保存 ${res.count} 张轮换地图（${res.note || "重启房间后生效"}）`, "success");
+  } catch (e: any) {
+    toast(e?.message || "保存轮换池失败", "error");
+  } finally {
+    mapBusy.value = "";
+  }
+}
+
+// ---- 游戏参数（RCON setsvar） ----
+const fieldSearch = ref("");
+const values = reactive<Record<string, string | number>>(
+  Object.fromEntries(GAME_FIELDS.map((f) => [f.var, f.defaultVal]))
+);
+const busyVar = ref("");
+const restarting = ref(false);
+
+const filteredFields = computed(() => {
+  const q = fieldSearch.value.trim().toLowerCase();
+  if (!q) return GAME_FIELDS;
+  return GAME_FIELDS.filter(
+    (f) => f.label.toLowerCase().includes(q) || f.var.toLowerCase().includes(q) || f.hint.toLowerCase().includes(q)
+  );
+});
+
+async function applyField(f: GameFieldSpec) {
+  const r = currentRoom.value;
+  if (!r) return;
+  const val = values[f.var];
+  if (f.kind === "int") {
+    const n = Number(val);
+    if (!Number.isInteger(n) || (f.lo != null && n < f.lo) || (f.hi != null && n > f.hi)) {
+      toast(`${f.label} 必须是 ${f.lo} ~ ${f.hi} 之间的整数`, "error");
+      return;
+    }
+  }
+  if (f.risky && !confirm(`「${f.label}」属于实测高风险设置，改错可能导致房间中断，确定继续吗？`)) return;
+  busyVar.value = f.var;
+  try {
+    await api.applySetting(r.container, f.var, val);
+    toast(`已下发 setsvar ${f.var}`, "success");
+  } catch (e: any) {
+    toast(e?.message || `设置 ${f.label} 失败`, "error");
+  } finally {
+    busyVar.value = "";
+  }
+}
+
+async function doRestart() {
+  const r = currentRoom.value;
+  if (!r) return;
+  if (!confirm(`确定要重启房间 ${r.container} 吗？当前房内玩家会断开连接。`)) return;
+  restarting.value = true;
+  try {
+    await api.restartRoom(r.container);
+    toast(`已向 ${r.container} 发送重启指令`, "success");
+  } catch (e: any) {
+    toast(e?.message || "重启房间失败", "error");
+  } finally {
+    restarting.value = false;
+  }
+}
+
+// ---- 卡组保安 ----
+const guardLoading = ref(false);
+const guardSaving = ref(false);
+const guardEnabled = ref(false);
+const guardBanned = ref<GuardUnit[]>([]);
+const unitSearch = ref("");
+const lastRescan = ref<GuardConfig["rescan"] | null>(null);
+
+const bannedIds = computed(() => new Set(guardBanned.value.map((b) => b.id)));
+const unitResults = computed(() => {
+  const q = unitSearch.value.trim().toLowerCase();
+  if (!q) return allUnits.value.slice(0, 25);
+  return allUnits.value
+    .filter((u) => u.name.toLowerCase().includes(q) || String(u.id).includes(q) || u.cat_label.includes(q))
+    .slice(0, 40);
+});
+
+async function loadGuard() {
+  const r = currentRoom.value;
+  if (!r) return;
+  guardLoading.value = true;
+  lastRescan.value = null;
+  try {
+    const res = await api.getGuard(r.container);
+    guardEnabled.value = Boolean(res.enabled);
+    guardBanned.value = Array.isArray(res.banned) ? [...res.banned] : [];
+  } catch {
+    // non-fatal
+  } finally {
+    guardLoading.value = false;
+  }
+}
+
+function addBanned(id: number, name: string) {
+  if (!bannedIds.value.has(id)) guardBanned.value = [...guardBanned.value, { id, name }];
+}
+
+function removeBanned(id: number) {
+  guardBanned.value = guardBanned.value.filter((b) => b.id !== id);
+}
+
+async function saveGuard() {
+  const r = currentRoom.value;
+  if (!r) return;
+  guardSaving.value = true;
+  try {
+    const res = await api.saveGuard(r.container, guardEnabled.value, guardBanned.value);
+    guardEnabled.value = Boolean(res.enabled);
+    guardBanned.value = res.banned || [];
+    lastRescan.value = res.rescan || null;
+    const pushedCount = res.rescan?.pushed?.length || 0;
+    toast(
+      guardEnabled.value ? `已保存并回推 ${pushedCount} 名玩家卡组` : "保安配置已保存（当前已关闭）",
+      "success"
+    );
+  } catch (e: any) {
+    toast(e?.message || "保存保安配置失败", "error");
+  } finally {
+    guardSaving.value = false;
+  }
+}
+
+// ---- RCON 控制台 ----
+const command = ref("");
+const rconBusy = ref(false);
+const history = ref<RconLine[]>([]);
+let lineId = 1;
+const TEMPLATES = ["display_all_clients", "launch_game", "cancel_launch", "setsvar WarmupCountdown 15"];
+
+async function sendCmd() {
+  const r = currentRoom.value;
+  const cmd = command.value.trim();
+  if (!r || !cmd) return;
+  rconBusy.value = true;
+  try {
+    const res = await api.rcon(r.container, cmd);
+    history.value.unshift({
+      id: lineId++,
+      at: new Date().toLocaleTimeString("zh-CN"),
+      room: r.container,
+      cmd: res.command || cmd,
+      reply: res.reply || "Ok.",
+      ok: res.ok,
+    });
+    command.value = "";
+  } catch (e: any) {
+    history.value.unshift({
+      id: lineId++,
+      at: new Date().toLocaleTimeString("zh-CN"),
+      room: r.container,
+      cmd,
+      reply: e?.message || "执行失败",
+      ok: false,
+    });
+    toast(e?.message || "RCON 执行失败", "error");
+  } finally {
+    rconBusy.value = false;
+  }
+}
+
+// ---- 持久化封禁 ----
+const bansMap = ref<Record<string, string>>({});
+const bansLoading = ref(false);
+
+async function loadBans() {
+  const r = currentRoom.value;
+  if (!r || !can("ban", r.container)) return;
+  bansLoading.value = true;
+  try {
+    const res = await api.getBans(r.container);
+    bansMap.value = res.bans || {};
+  } catch (e: any) {
+    toast(e?.message || "读取封禁名单失败", "error");
+  } finally {
+    bansLoading.value = false;
+  }
+}
+
+async function doUnban(pid: string) {
+  const r = currentRoom.value;
+  if (!r) return;
+  try {
+    await api.unban(r.container, pid, [r.container]);
+    toast(`已解封 #${pid}`, "success");
+    await loadBans();
+  } catch (e: any) {
+    toast(e?.message || "解封失败", "error");
+  }
+}
+
+function formatEndTs(tsStr: string) {
+  const n = Number(tsStr);
+  if (!Number.isFinite(n) || n <= 0) return tsStr;
+  return new Date(n * 1000).toLocaleString("zh-CN");
+}
+
+watch(
+  () => currentRoom.value?.container,
+  () => {
+    loadGuard();
+    if (activeSubTab.value === "bans") loadBans();
+  }
+);
+
+watch(activeSubTab, (t) => {
+  if (t === "bans") loadBans();
+});
+
+onMounted(async () => {
+  ensureAllUnits().catch(() => {});
+  loadGuard();
+});
+</script>
+
+<template>
+  <aside v-if="currentRoom" class="surface-card rounded-2xl overflow-hidden xl:sticky xl:top-20">
+    <!-- 顶部紧凑分段条 -->
+    <div
+      class="bg-[var(--bg-subtle)] p-1.5 grid gap-1 text-xs"
+      :style="{ gridTemplateColumns: `repeat(${tabs.length}, minmax(0, 1fr))` }"
+    >
+      <button
+        v-for="t in tabs"
+        :key="t.key"
+        type="button"
+        class="py-2 rounded-lg font-medium cursor-pointer transition text-center"
+        :class="
+          activeSubTab === t.key
+            ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold shadow-xs'
+            : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+        "
+        @click="activeSubTab = t.key"
+      >
+        {{ t.label }}
+      </button>
+    </div>
+
+    <div class="p-4 space-y-4 text-xs">
+      <!-- 1. 地图与轮换 -->
+      <template v-if="activeSubTab === 'maps'">
+        <div class="space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-semibold text-[var(--ink)] flex items-center gap-1.5">
+              <MapIcon class="w-3.5 h-3.5 text-[var(--ink-2)]" />
+              快速切图
+            </span>
+            <div class="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[11px]">
+              <button
+                v-for="m in (['ALL', 'CONQ', 'DEST'] as const)"
+                :key="m"
+                type="button"
+                class="px-2 py-0.5 rounded-md cursor-pointer transition"
+                :class="modeFilter === m ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold' : 'text-[var(--ink-2)]'"
+                @click="modeFilter = m"
+              >
+                {{ m === "ALL" ? "全" : m }}
+              </button>
+            </div>
+          </div>
+
+          <div class="relative">
+            <Search class="w-3.5 h-3.5 text-[var(--ink-3)] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              v-model="mapSearch"
+              type="text"
+              placeholder="搜地图名 / 代码..."
+              class="surface-control w-full rounded-lg pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+            />
+          </div>
+
+          <div class="max-h-[300px] overflow-y-auto divide-y divide-[var(--border)] rounded-xl bg-[var(--bg-subtle)]/40">
+            <div
+              v-for="m in filteredMaps"
+              :key="m.code"
+              class="px-3 py-2 flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] transition"
+            >
+              <div class="min-w-0">
+                <div class="font-medium text-[var(--ink)] truncate">{{ m.zh }}</div>
+                <div class="text-[11px] font-mono text-[var(--ink-3)] truncate">{{ m.mode }} · {{ m.code }}</div>
+              </div>
+              <div v-if="can('room_ops', currentRoom.container)" class="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  class="rounded-md bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] px-2 py-1 text-[11px] text-[var(--ink-2)] cursor-pointer"
+                  @click="addToRotation(m.code)"
+                >
+                  +轮换
+                </button>
+                <button
+                  type="button"
+                  :disabled="mapBusy === m.code"
+                  class="inline-flex items-center gap-1 rounded-md bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-2.5 py-1 text-[11px] font-medium text-[var(--cta-fg)] cursor-pointer"
+                  @click="switchNow(m.code)"
+                >
+                  <Zap class="w-3 h-3" />切图
+                </button>
+              </div>
+            </div>
+            <div v-if="!filteredMaps.length" class="p-6 text-center text-[var(--ink-3)]">无匹配地图</div>
+          </div>
+        </div>
+
+        <div class="pt-3 border-t border-[var(--border)] space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold text-[var(--ink)]">轮换池（{{ rotationPool.length }}）</span>
+            <button
+              v-if="can('room_ops', currentRoom.container) && rotationPool.length"
+              type="button"
+              :disabled="mapBusy === 'save-rot'"
+              class="inline-flex items-center gap-1 rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)] px-2.5 py-1 text-[11px] font-semibold cursor-pointer"
+              @click="saveRotation"
+            >
+              <Save class="w-3 h-3" />写入 maps.ini
+            </button>
+          </div>
+          <div v-if="rotationPool.length" class="space-y-1 max-h-32 overflow-y-auto">
+            <div
+              v-for="(code, idx) in rotationPool"
+              :key="code"
+              class="flex items-center justify-between rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1.5"
+            >
+              <span class="truncate">{{ idx + 1 }}. {{ maps[code] || code }}</span>
+              <button type="button" class="text-[var(--ink-3)] hover:text-[var(--pact)] cursor-pointer" @click="removeFromRotation(code)">
+                <Trash2 class="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+          <div v-else class="text-[11px] text-[var(--ink-3)]">点击上方「+轮换」加入列表</div>
+        </div>
+      </template>
+
+      <!-- 2. 游戏参数（RCON setsvar） -->
+      <template v-else-if="activeSubTab === 'settings'">
+        <div class="rounded-xl bg-[var(--warn-soft)] px-3 py-2.5 flex items-start gap-2 text-[11px] text-[var(--ink)]">
+          <AlertTriangle class="w-3.5 h-3.5 text-[var(--warn)] shrink-0 mt-0.5" />
+          <span>仅通过 RCON <code>setsvar</code> 实时生效，绝不写 <code>variables.ini</code>。</span>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <div class="relative flex-1">
+            <Search class="w-3.5 h-3.5 text-[var(--ink-3)] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              v-model="fieldSearch"
+              type="text"
+              placeholder="搜 21 项房间参数..."
+              class="surface-control w-full rounded-lg pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+            />
+          </div>
+          <button
+            v-if="can('room_ops', currentRoom.container)"
+            type="button"
+            :disabled="restarting"
+            class="inline-flex items-center gap-1 rounded-lg bg-[var(--pact-soft)] hover:bg-[var(--pact)] hover:text-white px-2.5 py-1.5 text-xs font-medium text-[var(--pact)] cursor-pointer transition shrink-0"
+            @click="doRestart"
+          >
+            <RotateCcw class="w-3.5 h-3.5" :class="restarting ? 'animate-spin' : ''" />重启
+          </button>
+        </div>
+
+        <div class="max-h-[430px] overflow-y-auto space-y-2.5 pr-0.5">
+          <div
+            v-for="f in filteredFields"
+            :key="f.var"
+            class="rounded-xl p-3 space-y-2"
+            :class="f.risky ? 'bg-[var(--pact-soft)]' : 'bg-[var(--bg-subtle)]/70'"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-medium text-[var(--ink)] flex items-center gap-1.5">
+                <Sliders class="w-3 h-3 text-[var(--ink-2)]" />{{ f.label }}
+              </span>
+              <span class="font-mono text-[10px] text-[var(--ink-3)]">{{ f.var }}</span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <select
+                v-if="f.kind === 'enum'"
+                v-model.number="values[f.var]"
+                class="flex-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink)] focus:outline-none"
+              >
+                <option v-for="[ov, ol] in f.options" :key="ov" :value="ov">{{ ol }}</option>
+              </select>
+              <input
+                v-else-if="f.kind === 'int'"
+                v-model.number="values[f.var]"
+                type="number"
+                :min="f.lo"
+                :max="f.hi"
+                class="flex-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-mono text-[var(--ink)] focus:outline-none"
+              />
+              <input
+                v-else
+                v-model="values[f.var]"
+                :type="f.secret ? 'password' : 'text'"
+                :placeholder="f.secret ? '留空取消密码' : '输入文本'"
+                class="flex-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink)] focus:outline-none"
+              />
+              <button
+                v-if="can('room_ops', currentRoom.container)"
+                type="button"
+                :disabled="busyVar === f.var"
+                class="rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--cta-fg)] cursor-pointer shrink-0"
+                @click="applyField(f)"
+              >
+                应用
+              </button>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <!-- 3. 卡组保安 -->
+      <template v-else-if="activeSubTab === 'guard'">
+        <div class="flex items-center justify-between gap-2 pb-3 border-b border-[var(--border)]">
+          <div>
+            <div class="font-semibold text-[var(--ink)] flex items-center gap-1.5">
+              <ShieldCheck class="w-4 h-4 text-[var(--ok)]" />自动合规卡组保安
+            </div>
+            <div class="text-[11px] text-[var(--ink-2)] mt-0.5">保存后全房复扫并自动回推</div>
+          </div>
+          <button
+            v-if="can('guard', currentRoom.container)"
+            type="button"
+            role="switch"
+            :aria-checked="guardEnabled"
+            class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors"
+            :class="guardEnabled ? 'bg-[var(--ok)]' : 'bg-[var(--border-strong)]'"
+            @click="guardEnabled = !guardEnabled"
+          >
+            <span
+              class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition"
+              :class="guardEnabled ? 'translate-x-5' : 'translate-x-0'"
+            />
+          </button>
+        </div>
+
+        <div class="space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="font-medium text-[var(--ink-2)]">黑名单（{{ guardBanned.length }}）</span>
+            <span v-if="guardLoading" class="text-[var(--ink-3)]">加载中...</span>
+          </div>
+          <div v-if="guardBanned.length" class="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+            <span
+              v-for="b in guardBanned"
+              :key="b.id"
+              class="inline-flex items-center gap-1 rounded-lg bg-[var(--pact-soft)] px-2 py-1 text-[11px] text-[var(--pact)]"
+            >
+              <span>{{ b.name }}</span>
+              <button
+                v-if="can('guard', currentRoom.container)"
+                type="button"
+                class="cursor-pointer hover:opacity-70"
+                @click="removeBanned(b.id)"
+              >
+                ×
+              </button>
+            </span>
+          </div>
+          <div v-else class="text-[11px] text-[var(--ink-3)]">暂无禁用单位</div>
+        </div>
+
+        <div class="space-y-2">
+          <div class="relative">
+            <Search class="w-3.5 h-3.5 text-[var(--ink-3)] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              v-model="unitSearch"
+              type="text"
+              placeholder="搜单位添加至黑名单..."
+              class="surface-control w-full rounded-lg pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+            />
+          </div>
+          <div class="max-h-44 overflow-y-auto divide-y divide-[var(--border)] rounded-xl bg-[var(--bg-subtle)]/40">
+            <div
+              v-for="u in unitResults"
+              :key="u.id"
+              class="px-3 py-2 flex items-center justify-between gap-2"
+            >
+              <div class="min-w-0">
+                <div class="text-[var(--ink)] font-medium truncate">{{ u.name }}</div>
+                <div class="text-[10px] font-mono text-[var(--ink-3)]">{{ u.cat_label }} · {{ u.price ?? "-" }}分</div>
+              </div>
+              <button
+                v-if="can('guard', currentRoom.container)"
+                type="button"
+                :disabled="bannedIds.has(u.id)"
+                class="rounded-md px-2 py-1 text-[11px] shrink-0 cursor-pointer disabled:opacity-40"
+                :class="bannedIds.has(u.id) ? 'bg-[var(--bg-subtle)] text-[var(--ink-3)]' : 'bg-[var(--pact-soft)] text-[var(--pact)]'"
+                @click="addBanned(u.id, u.name)"
+              >
+                {{ bannedIds.has(u.id) ? "已禁" : "+禁用" }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <button
+          v-if="can('guard', currentRoom.container)"
+          type="button"
+          :disabled="guardSaving"
+          class="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] disabled:opacity-50 px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer transition"
+          @click="saveGuard"
+        >
+          <Save class="w-3.5 h-3.5" />
+          {{ guardSaving ? "复扫推送中..." : "保存并全房复扫推送" }}
+        </button>
+
+        <div v-if="lastRescan" class="rounded-xl bg-[var(--ok-soft)] p-3 text-[11px] text-[var(--ok)] space-y-1">
+          <div class="font-semibold flex items-center gap-1">
+            <CheckCircle2 class="w-3.5 h-3.5" />
+            扫描 {{ lastRescan.scanned }} 人，回推 {{ lastRescan.pushed?.length || 0 }} 人
+          </div>
+        </div>
+      </template>
+
+      <!-- 4. RCON 控制台 -->
+      <template v-else-if="activeSubTab === 'rcon'">
+        <div class="flex flex-wrap gap-1.5">
+          <button
+            v-for="tpl in TEMPLATES"
+            :key="tpl"
+            type="button"
+            class="rounded-md bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-2 py-1 text-[11px] font-mono text-[var(--ink-2)] cursor-pointer"
+            @click="command = tpl"
+          >
+            {{ tpl }}
+          </button>
+        </div>
+
+        <div class="flex gap-1.5">
+          <input
+            v-model="command"
+            type="text"
+            placeholder="输入 RCON 指令..."
+            class="surface-control flex-1 rounded-lg px-3 py-1.5 text-xs font-mono text-[var(--ink)] focus:outline-none"
+            @keyup.enter="sendCmd"
+          />
+          <button
+            type="button"
+            :disabled="rconBusy || !command.trim()"
+            class="inline-flex items-center gap-1 rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)] disabled:opacity-40 px-3 py-1.5 text-xs font-semibold cursor-pointer"
+            @click="sendCmd"
+          >
+            <Send class="w-3 h-3" />执行
+          </button>
+        </div>
+
+        <div class="rounded-xl bg-[var(--bg-subtle)] p-3 font-mono text-[11px] min-h-[220px] max-h-[340px] overflow-y-auto space-y-2">
+          <div v-for="item in history" :key="item.id" class="border-b border-[var(--border)] pb-2 last:border-0">
+            <div class="text-[var(--ink-2)]">$ {{ item.cmd }}</div>
+            <pre class="mt-1 whitespace-pre-wrap break-words" :class="item.ok ? 'text-[var(--ok)]' : 'text-[var(--pact)]'">{{ item.reply }}</pre>
+          </div>
+          <div v-if="!history.length" class="py-12 text-center text-[var(--ink-3)] flex flex-col items-center gap-1.5">
+            <Terminal class="w-4 h-4" />
+            <span>等待输入 RCON 指令...</span>
+          </div>
+        </div>
+      </template>
+
+      <!-- 5. 封禁名单 -->
+      <template v-else>
+        <div class="flex items-center justify-between">
+          <span class="font-semibold text-[var(--pact)] flex items-center gap-1.5">
+            <ShieldAlert class="w-4 h-4" />持久化封禁名单
+          </span>
+          <button type="button" class="text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer" @click="loadBans">
+            <RefreshCw class="w-3.5 h-3.5" :class="bansLoading ? 'animate-spin' : ''" />
+          </button>
+        </div>
+        <div v-if="!Object.keys(bansMap).length" class="py-10 text-center text-[var(--ink-3)]">当前封禁名单为空</div>
+        <div v-else class="space-y-2 max-h-[380px] overflow-y-auto">
+          <div
+            v-for="(endTs, pid) in bansMap"
+            :key="pid"
+            class="flex items-center justify-between rounded-xl bg-[var(--bg-subtle)] px-3 py-2"
+          >
+            <div>
+              <div class="font-mono font-medium text-[var(--ink)]">#{{ pid }}</div>
+              <div class="text-[11px] text-[var(--ink-3)]">到期：{{ formatEndTs(endTs) }}</div>
+            </div>
+            <button
+              type="button"
+              class="rounded-lg bg-[var(--ok-soft)] px-2.5 py-1 text-xs font-medium text-[var(--ok)] cursor-pointer"
+              @click="doUnban(pid)"
+            >
+              解封
+            </button>
+          </div>
+        </div>
+      </template>
+    </div>
+  </aside>
+</template>

@@ -10,7 +10,7 @@ const { toasts, dismissToast } = useAppState();
     <div
       v-for="t in toasts"
       :key="t.id"
-      class="pointer-events-auto flex items-start gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] px-4 py-3 text-xs text-[var(--ink)] shadow-lg"
+      class="surface-card pointer-events-auto flex items-start gap-2.5 rounded-xl px-4 py-3 text-xs text-[var(--ink)] shadow-lg"
     >
       <CheckCircle2 v-if="t.type === 'success'" class="w-4 h-4 mt-0.5 text-[var(--ok)] shrink-0" />
       <AlertTriangle v-else-if="t.type === 'error'" class="w-4 h-4 mt-0.5 text-[var(--pact)] shrink-0" />

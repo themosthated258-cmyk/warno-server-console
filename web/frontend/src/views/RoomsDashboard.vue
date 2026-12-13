@@ -29,7 +29,7 @@ function mapLabel(code: string) {
   <div class="space-y-6">
     <!-- 顶部指标条 -->
     <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
-      <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5">
+      <div class="surface-card rounded-2xl p-5">
         <div class="flex items-center justify-between text-xs text-[var(--ink-2)]">
           <span>授权房间数</span>
           <Server class="w-4 h-4 text-[var(--ink-3)]" />
@@ -40,7 +40,7 @@ function mapLabel(code: string) {
         </div>
       </div>
 
-      <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5">
+      <div class="surface-card rounded-2xl p-5">
         <div class="flex items-center justify-between text-xs text-[var(--ink-2)]">
           <span>全服在线人数</span>
           <Users class="w-4 h-4 text-[var(--ink-3)]" />
@@ -51,7 +51,7 @@ function mapLabel(code: string) {
         </div>
       </div>
 
-      <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5">
+      <div class="surface-card rounded-2xl p-5">
         <div class="flex items-center justify-between text-xs text-[var(--ink-2)]">
           <span>节点健康与延迟</span>
           <Radio class="w-4 h-4 text-[var(--ink-3)]" />
@@ -76,7 +76,7 @@ function mapLabel(code: string) {
         </div>
       </div>
 
-      <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5">
+      <div class="surface-card rounded-2xl p-5">
         <div class="flex items-center justify-between text-xs text-[var(--ink-2)]">
           <span>同步序号与版本</span>
           <Activity class="w-4 h-4 text-[var(--ink-3)]" />
@@ -107,7 +107,7 @@ function mapLabel(code: string) {
           <div
             v-for="r in rooms"
             :key="r.id"
-            class="rounded-xl border border-[var(--border)] hover:border-[var(--border-strong)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] transition p-5 flex flex-col justify-between gap-4"
+            class="surface-card rounded-2xl transition p-5 flex flex-col justify-between gap-4"
           >
             <div class="space-y-3">
               <div class="flex items-start justify-between gap-2">
@@ -143,7 +143,7 @@ function mapLabel(code: string) {
               </div>
 
               <!-- 地图与人数进度 -->
-              <div class="rounded-lg bg-[var(--bg-subtle)] border border-[var(--border)] px-3.5 py-2.5 space-y-2">
+              <div class="rounded-xl bg-[var(--bg-subtle)] px-3.5 py-2.5 space-y-2">
                 <div class="flex items-center justify-between text-xs gap-2">
                   <span class="text-[var(--ink)] font-medium truncate" :title="r.map">
                     {{ mapLabel(r.map) }}
@@ -201,7 +201,7 @@ function mapLabel(code: string) {
               <button
                 v-if="can('room_ops', r.container)"
                 type="button"
-                class="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2.5 py-2 text-xs cursor-pointer transition"
+                class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2.5 py-2 text-xs cursor-pointer transition"
                 @click="selectRoom(r.container, 'maps')"
               >
                 <MapIcon class="w-3.5 h-3.5" />换图
@@ -209,7 +209,7 @@ function mapLabel(code: string) {
               <button
                 v-if="can('guard', r.container) || can('view', r.container)"
                 type="button"
-                class="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2.5 py-2 text-xs cursor-pointer transition"
+                class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2.5 py-2 text-xs cursor-pointer transition"
                 @click="selectRoom(r.container, 'guard')"
               >
                 <ShieldCheck class="w-3.5 h-3.5" />保安
@@ -217,7 +217,7 @@ function mapLabel(code: string) {
               <button
                 v-if="can('room_ops', r.container)"
                 type="button"
-                class="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2.5 py-2 text-xs cursor-pointer transition"
+                class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2.5 py-2 text-xs cursor-pointer transition"
                 @click="selectRoom(r.container, 'settings')"
               >
                 <Sliders class="w-3.5 h-3.5" />设置
@@ -228,7 +228,7 @@ function mapLabel(code: string) {
       </div>
 
       <!-- 右侧实时动态 -->
-      <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] flex flex-col max-h-[680px]">
+      <div class="surface-card rounded-2xl flex flex-col max-h-[680px]">
         <div class="px-5 py-3.5 border-b border-[var(--border)] flex items-center justify-between">
           <div class="flex items-center gap-2">
             <Activity class="w-4 h-4 text-[var(--ink-2)]" />

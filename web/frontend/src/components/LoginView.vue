@@ -35,7 +35,7 @@ async function onSubmit() {
   <div class="min-h-screen flex items-center justify-center px-4 py-12 bg-[var(--bg-canvas)] relative">
     <button
       type="button"
-      class="fixed top-5 right-5 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] px-3 py-1.5 text-xs text-[var(--ink-2)] cursor-pointer"
+      class="surface-control fixed top-5 right-5 inline-flex items-center gap-1.5 rounded-lg hover:bg-[var(--bg-hover)] px-3 py-1.5 text-xs text-[var(--ink-2)] cursor-pointer"
       @click="toggleTheme"
     >
       <Moon v-if="theme === 'light'" class="w-3.5 h-3.5" />
@@ -43,7 +43,7 @@ async function onSubmit() {
       <span>{{ theme === "light" ? "深色" : "浅色" }}</span>
     </button>
 
-    <div class="w-full max-w-sm rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] p-8 shadow-[var(--shadow-card)]">
+    <div class="surface-card w-full max-w-sm rounded-2xl p-8">
       <div class="flex items-center gap-3 mb-7">
         <div class="w-10 h-10 rounded-xl bg-[var(--cta-bg)] text-[var(--cta-fg)] flex items-center justify-center">
           <Shield class="w-5 h-5" />
@@ -63,7 +63,7 @@ async function onSubmit() {
             type="text"
             autocomplete="username"
             placeholder="例如 2779304136"
-            class="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm text-[var(--ink)] placeholder-[var(--ink-3)] focus:border-[var(--ink)] focus:outline-none"
+            class="surface-control w-full rounded-lg px-3.5 py-2.5 text-sm text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
           />
         </div>
 
@@ -75,7 +75,7 @@ async function onSubmit() {
             type="password"
             autocomplete="current-password"
             placeholder="输入密码"
-            class="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm text-[var(--ink)] placeholder-[var(--ink-3)] focus:border-[var(--ink)] focus:outline-none"
+            class="surface-control w-full rounded-lg px-3.5 py-2.5 text-sm text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
           />
         </div>
 

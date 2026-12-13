@@ -9,12 +9,11 @@ import {
   Layers,
   List,
   MoreHorizontal,
-  RefreshCw,
   Search,
-  ShieldAlert,
   UserMinus,
 } from "lucide-vue-next";
 import { api } from "../api";
+import LobbyControlPanel from "../components/LobbyControlPanel.vue";
 import { useAppState } from "../composables/useAppState";
 import type { Player } from "../types";
 
@@ -22,16 +21,12 @@ const emit = defineEmits<{
   (e: "open-deck", payload: { room: string; player: Player }): void;
 }>();
 
-const { state, rooms, currentRoom, can, toast, divisions, textOnly } = useAppState();
+const { state, rooms, currentRoom, can, toast, maps, divisions, textOnly } = useAppState();
 const viewMode = ref<"coalition" | "table">("coalition");
 const hideEmpty = ref(false);
 const search = ref("");
 const busyKey = ref("");
 const openMenuId = ref<string | null>(null);
-
-const bansOpen = ref(false);
-const bansMap = ref<Record<string, string>>({});
-const bansLoading = ref(false);
 
 const banTarget = ref<Player | null>(null);
 const banHours = ref<number>(24);
@@ -59,10 +54,7 @@ function matchesSearch(p: Player) {
   );
 }
 
-const filteredPlayers = computed(() => {
-  const list = currentRoom.value?.players || [];
-  return list.filter(matchesSearch);
-});
+const filteredPlayers = computed(() => (currentRoom.value?.players || []).filter(matchesSearch));
 
 const slotsPerSide = computed(() => {
   const max = currentRoom.value?.players_max || 20;
@@ -88,6 +80,12 @@ const eloDiff = computed(() => {
   if (natoStats.value.avgElo == null || pactStats.value.avgElo == null) return null;
   return natoStats.value.avgElo - pactStats.value.avgElo;
 });
+const natoBarPct = computed(() => {
+  const a = natoStats.value.avgElo || 0;
+  const b = pactStats.value.avgElo || 0;
+  if (a + b <= 0) return 50;
+  return Math.round((a / (a + b)) * 100);
+});
 
 function buildSlots(list: Player[]): Array<Player | null> {
   if (hideEmpty.value) return [...list];
@@ -108,20 +106,13 @@ function toggleMenu(id: string) {
   openMenuId.value = openMenuId.value === id ? null : id;
 }
 
-onMounted(() => {
-  document.addEventListener("click", closeMenus);
-});
-
-onBeforeUnmount(() => {
-  document.removeEventListener("click", closeMenus);
-});
+onMounted(() => document.addEventListener("click", closeMenus));
+onBeforeUnmount(() => document.removeEventListener("click", closeMenus));
 
 watch(
   () => currentRoom.value?.container,
   () => {
     openMenuId.value = null;
-    bansMap.value = {};
-    if (bansOpen.value) loadBans();
   }
 );
 
@@ -204,44 +195,11 @@ async function submitBan() {
     await api.ban(r.container, p.id, Number(banHours.value) || 24, targetRooms);
     toast(`已封禁 ${p.name}（${banHours.value} 小时，同步 ${targetRooms.length} 个房间）`, "success");
     banTarget.value = null;
-    if (bansOpen.value) loadBans();
   } catch (e: any) {
     toast(e?.message || "封禁失败", "error");
   } finally {
     busyKey.value = "";
   }
-}
-
-async function loadBans() {
-  const r = currentRoom.value;
-  if (!r || !can("ban", r.container)) return;
-  bansLoading.value = true;
-  try {
-    const res = await api.getBans(r.container);
-    bansMap.value = res.bans || {};
-  } catch (e: any) {
-    toast(e?.message || "读取封禁名单失败", "error");
-  } finally {
-    bansLoading.value = false;
-  }
-}
-
-async function doUnban(pid: string) {
-  const r = currentRoom.value;
-  if (!r) return;
-  try {
-    await api.unban(r.container, pid, [r.container]);
-    toast(`已解封玩家 #${pid}`, "success");
-    await loadBans();
-  } catch (e: any) {
-    toast(e?.message || "解封失败", "error");
-  }
-}
-
-function formatEndTs(tsStr: string) {
-  const n = Number(tsStr);
-  if (!Number.isFinite(n) || n <= 0) return tsStr;
-  return new Date(n * 1000).toLocaleString("zh-CN");
 }
 
 function slotNo(idx: number) {
@@ -250,125 +208,136 @@ function slotNo(idx: number) {
 </script>
 
 <template>
-  <div class="space-y-5">
-    <!-- 极简单行工具栏 -->
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="flex items-center gap-3 flex-wrap">
-        <div class="inline-flex rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] p-1 text-xs">
+  <div v-if="currentRoom" class="grid grid-cols-1 xl:grid-cols-[1fr_380px] gap-5 items-start">
+    <!-- 左侧主区：WARNO 10v10 战局大厅 -->
+    <div class="space-y-4 min-w-0">
+      <!-- 大厅战局横幅（房名 / 地图 / NATO vs PACT 均分天平） -->
+      <div class="surface-card rounded-2xl p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4">
+        <div class="space-y-1 min-w-0">
+          <div class="flex items-center gap-2.5 flex-wrap">
+            <h1 class="text-base font-semibold text-[var(--ink)] truncate">
+              {{ currentRoom.name || currentRoom.container }}
+            </h1>
+            <span class="px-2 py-0.5 rounded-md bg-[var(--ok-soft)] text-[var(--ok)] text-xs font-medium">
+              {{ currentRoom.phase || "大厅" }}
+            </span>
+          </div>
+          <div class="text-xs text-[var(--ink-2)]">
+            当前地图：<span class="font-medium text-[var(--ink)]">{{ maps[currentRoom.map] || currentRoom.map }}</span>
+            <span class="mx-1.5 text-[var(--ink-3)]">·</span>
+            <span>点击任意玩家行进入 WARYES 整页卡组编辑</span>
+          </div>
+        </div>
+
+        <!-- NATO vs PACT ELO 天平 -->
+        <div class="flex items-center gap-4 min-w-[240px]">
+          <div class="text-right">
+            <div class="text-xs font-semibold text-[var(--nato)]">NATO</div>
+            <div class="font-mono text-base font-bold text-[var(--ink)] tabular-nums">
+              {{ natoStats.avgElo ?? "—" }}
+            </div>
+          </div>
+          <div class="flex-1 min-w-[100px] space-y-1 text-center">
+            <div class="h-2 rounded-full bg-[var(--bg-subtle)] overflow-hidden flex">
+              <div class="bg-[var(--nato)] transition-all" :style="{ width: `${natoBarPct}%` }" />
+              <div class="bg-[var(--pact)] transition-all" :style="{ width: `${100 - natoBarPct}%` }" />
+            </div>
+            <div class="font-mono text-xs text-[var(--ink-2)] tabular-nums">
+              {{
+                eloDiff === null
+                  ? "—"
+                  : eloDiff === 0
+                  ? "均势"
+                  : eloDiff > 0
+                  ? `蓝 +${eloDiff}`
+                  : `红 +${Math.abs(eloDiff)}`
+              }}
+            </div>
+          </div>
+          <div>
+            <div class="text-xs font-semibold text-[var(--pact)]">PACT</div>
+            <div class="font-mono text-base font-bold text-[var(--ink)] tabular-nums">
+              {{ pactStats.avgElo ?? "—" }}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 极简工具条 -->
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-2.5 flex-wrap">
+          <div class="inline-flex rounded-lg bg-[var(--bg-subtle)] p-1 text-xs">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 px-3 py-1 rounded-md cursor-pointer transition"
+              :class="
+                viewMode === 'coalition'
+                  ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold shadow-xs'
+                  : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+              "
+              @click="viewMode = 'coalition'"
+            >
+              <Columns2 class="w-3.5 h-3.5" />阵营双列
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 px-3 py-1 rounded-md cursor-pointer transition"
+              :class="
+                viewMode === 'table'
+                  ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold shadow-xs'
+                  : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+              "
+              @click="viewMode = 'table'"
+            >
+              <List class="w-3.5 h-3.5" />全员列表
+            </button>
+          </div>
+
           <button
+            v-if="viewMode === 'coalition'"
             type="button"
-            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md cursor-pointer transition"
+            class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition cursor-pointer"
             :class="
-              viewMode === 'coalition'
-                ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold shadow-xs'
-                : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+              hideEmpty
+                ? 'bg-[var(--cta-bg)] text-[var(--cta-fg)]'
+                : 'surface-control text-[var(--ink-2)] hover:text-[var(--ink)]'
             "
-            @click="viewMode = 'coalition'"
+            @click="hideEmpty = !hideEmpty"
           >
-            <Columns2 class="w-3.5 h-3.5" />阵营双列
-          </button>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md cursor-pointer transition"
-            :class="
-              viewMode === 'table'
-                ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold shadow-xs'
-                : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
-            "
-            @click="viewMode = 'table'"
-          >
-            <List class="w-3.5 h-3.5" />全员列表
+            <EyeOff class="w-3.5 h-3.5" />
+            {{ hideEmpty ? "已隐藏空槽" : "隐藏空槽" }}
           </button>
         </div>
 
-        <button
-          v-if="viewMode === 'coalition'"
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition cursor-pointer"
-          :class="
-            hideEmpty
-              ? 'border-[var(--ink)] bg-[var(--cta-bg)] text-[var(--cta-fg)] font-medium'
-              : 'border-[var(--border)] bg-[var(--bg-surface)] text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--bg-hover)]'
-          "
-          @click="hideEmpty = !hideEmpty"
-        >
-          <EyeOff class="w-3.5 h-3.5" />
-          {{ hideEmpty ? "已隐藏空槽" : "隐藏空槽" }}
-        </button>
-
-        <span
-          v-if="viewMode === 'coalition' && eloDiff !== null"
-          class="inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-mono tabular-nums"
-          :class="
-            Math.abs(eloDiff) <= 50
-              ? 'text-[var(--ok)]'
-              : eloDiff > 0
-              ? 'text-[var(--nato)]'
-              : 'text-[var(--pact)]'
-          "
-        >
-          均分差：{{ eloDiff === 0 ? "均势" : eloDiff > 0 ? `蓝 +${eloDiff}` : `红 +${Math.abs(eloDiff)}` }}
-        </span>
-      </div>
-
-      <div class="flex items-center gap-2.5 flex-wrap">
         <div class="relative">
           <Search class="w-3.5 h-3.5 text-[var(--ink-3)] absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             v-model="search"
             type="text"
             placeholder="搜玩家 / ID / 师名..."
-            class="w-52 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:border-[var(--border-strong)] focus:outline-none"
+            class="surface-control w-52 rounded-lg pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
           />
         </div>
-
-        <button
-          v-if="currentRoom && can('ban', currentRoom.container)"
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer"
-          :class="
-            bansOpen
-              ? 'border-[var(--pact-border)] bg-[var(--pact-soft)] text-[var(--pact)]'
-              : 'border-[var(--border)] bg-[var(--bg-surface)] text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--bg-hover)]'
-          "
-          @click="
-            bansOpen = !bansOpen;
-            if (bansOpen) loadBans();
-          "
-        >
-          <ShieldAlert class="w-3.5 h-3.5" />
-          {{ bansOpen ? "收起封禁" : "封禁名单" }}
-        </button>
       </div>
-    </div>
 
-    <div v-if="currentRoom" class="space-y-5">
       <!-- ========== 1. 阵营双列审核视图（默认） ========== -->
       <template v-if="viewMode === 'coalition'">
-        <div class="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
           <!-- 左列：北约联军 -->
-          <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)]">
-            <div class="rounded-t-xl border-t-[3px] border-t-[var(--nato)] px-5 py-4 border-b border-[var(--border)] flex items-center justify-between gap-3">
-              <div>
-                <div class="text-sm font-semibold text-[var(--nato)]">北约联军 NATO</div>
-                <div class="text-xs text-[var(--ink-2)] mt-0.5 tabular-nums">
-                  在线 {{ natoStats.count }} / {{ slotsPerSide }} · 就绪 {{ natoStats.readyCount }} 人
-                </div>
-              </div>
-              <div class="text-right">
-                <div class="text-[11px] text-[var(--ink-3)]">均分 ELO</div>
-                <div class="text-xl font-semibold font-mono text-[var(--ink)] tabular-nums">
-                  {{ natoStats.avgElo ?? "—" }}
-                </div>
-              </div>
+          <div class="surface-card rounded-2xl">
+            <div class="rounded-t-2xl border-t-[3px] border-t-[var(--nato)] px-4 py-3 border-b border-[var(--border)] flex items-center justify-between gap-2">
+              <span class="text-sm font-semibold text-[var(--nato)]">北约联军 NATO</span>
+              <span class="text-xs font-mono text-[var(--ink-2)] tabular-nums">
+                {{ natoStats.count }}/{{ slotsPerSide }} · 就绪 {{ natoStats.readyCount }}
+              </span>
             </div>
 
             <div class="divide-y divide-[var(--border)]">
               <template v-for="(p, idx) in natoSlots" :key="p ? p.id : `nato-empty-${idx}`">
                 <div
                   v-if="p"
-                  class="px-5 py-3.5 hover:bg-[var(--bg-hover)] transition flex items-center justify-between gap-3"
-                  :class="idx === natoSlots.length - 1 ? 'rounded-b-xl' : ''"
+                  class="px-4 py-3 hover:bg-[var(--bg-hover)] transition flex items-center justify-between gap-3"
+                  :class="idx === natoSlots.length - 1 ? 'rounded-b-2xl' : ''"
                 >
                   <div
                     class="flex items-center gap-3 min-w-0 flex-1 cursor-pointer"
@@ -379,7 +348,7 @@ function slotNo(idx: number) {
                       v-if="!textOnly && p.division"
                       :src="`/images/divisions/${p.division}.webp?v=${encodeURIComponent(dataVersion)}`"
                       alt=""
-                      class="w-9 h-9 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] object-contain shrink-0"
+                      class="w-9 h-9 rounded-lg bg-[var(--bg-subtle)] object-contain shrink-0"
                       @error="($event.target as HTMLImageElement).style.display = 'none'"
                     />
                     <div class="min-w-0 flex-1">
@@ -387,15 +356,13 @@ function slotNo(idx: number) {
                         <span
                           class="w-2 h-2 rounded-full shrink-0"
                           :class="p.ready ? 'bg-[var(--ok)]' : 'bg-[var(--border-strong)]'"
-                          :title="p.ready ? '已就绪' : '未就绪'"
                         />
                         <span class="text-sm font-medium text-[var(--ink)] truncate">{{ p.name }}</span>
-                        <span class="font-mono text-xs text-[var(--ink-3)] shrink-0">#{{ p.id }}</span>
                         <span
                           v-if="(p.hits || 0) > 0"
-                          class="px-2 py-0.5 rounded-md bg-[var(--pact)] text-[11px] font-medium text-white shrink-0"
+                          class="px-1.5 py-0.5 rounded bg-[var(--pact)] text-[11px] font-semibold text-white shrink-0"
                         >
-                          禁卡 ×{{ p.hits }}
+                          禁卡×{{ p.hits }}
                         </span>
                       </div>
                       <div class="text-xs text-[var(--ink-2)] truncate mt-0.5">
@@ -404,15 +371,15 @@ function slotNo(idx: number) {
                     </div>
                   </div>
 
-                  <div class="flex items-center gap-3 shrink-0">
+                  <div class="flex items-center gap-2.5 shrink-0">
                     <div class="text-right tabular-nums leading-tight">
-                      <div class="font-mono text-[13px] font-semibold text-[var(--ink)]">{{ p.elo ?? "—" }}</div>
+                      <div class="font-mono text-xs font-semibold text-[var(--ink)]">{{ p.elo ?? "—" }}</div>
                       <div class="font-mono text-[11px] text-[var(--ink-3)]">Lv.{{ p.level ?? "—" }}</div>
                     </div>
 
                     <button
                       type="button"
-                      class="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] hover:border-[var(--cta-bg)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] transition cursor-pointer"
+                      class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] transition cursor-pointer"
                       @click="emit('open-deck', { room: currentRoom.container, player: p })"
                     >
                       <Layers class="w-3.5 h-3.5" />卡组
@@ -424,8 +391,7 @@ function slotNo(idx: number) {
                     >
                       <button
                         type="button"
-                        class="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] transition cursor-pointer"
-                        title="更多操作"
+                        class="surface-control rounded-lg hover:bg-[var(--bg-hover)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] transition cursor-pointer"
                         @click.stop="toggleMenu(p.id)"
                       >
                         <MoreHorizontal class="w-4 h-4" />
@@ -433,7 +399,7 @@ function slotNo(idx: number) {
 
                       <div
                         v-if="openMenuId === p.id"
-                        class="absolute right-0 top-full mt-1.5 w-36 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] shadow-lg py-1 z-30"
+                        class="surface-card absolute right-0 top-full mt-1.5 w-36 rounded-xl py-1 z-30"
                         @click.stop
                       >
                         <button
@@ -477,43 +443,31 @@ function slotNo(idx: number) {
 
                 <div
                   v-else
-                  class="px-5 py-2.5 flex items-center justify-between text-xs text-[var(--ink-3)] bg-[var(--bg-subtle)]/40 font-mono"
-                  :class="idx === natoSlots.length - 1 ? 'rounded-b-xl' : ''"
+                  class="px-4 py-2 flex items-center justify-between text-xs text-[var(--ink-3)] bg-[var(--bg-subtle)]/35 font-mono"
+                  :class="idx === natoSlots.length - 1 ? 'rounded-b-2xl' : ''"
                 >
                   <span>{{ slotNo(idx) }} · 空槽</span>
                   <span>OPEN</span>
                 </div>
               </template>
-
-              <div v-if="!natoSlots.length" class="px-5 py-10 text-center text-xs text-[var(--ink-3)] rounded-b-xl">
-                当前北约阵营暂无玩家
-              </div>
             </div>
           </div>
 
           <!-- 右列：华约部队 -->
-          <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)]">
-            <div class="rounded-t-xl border-t-[3px] border-t-[var(--pact)] px-5 py-4 border-b border-[var(--border)] flex items-center justify-between gap-3">
-              <div>
-                <div class="text-sm font-semibold text-[var(--pact)]">华约部队 PACT</div>
-                <div class="text-xs text-[var(--ink-2)] mt-0.5 tabular-nums">
-                  在线 {{ pactStats.count }} / {{ slotsPerSide }} · 就绪 {{ pactStats.readyCount }} 人
-                </div>
-              </div>
-              <div class="text-right">
-                <div class="text-[11px] text-[var(--ink-3)]">均分 ELO</div>
-                <div class="text-xl font-semibold font-mono text-[var(--ink)] tabular-nums">
-                  {{ pactStats.avgElo ?? "—" }}
-                </div>
-              </div>
+          <div class="surface-card rounded-2xl">
+            <div class="rounded-t-2xl border-t-[3px] border-t-[var(--pact)] px-4 py-3 border-b border-[var(--border)] flex items-center justify-between gap-2">
+              <span class="text-sm font-semibold text-[var(--pact)]">华约部队 PACT</span>
+              <span class="text-xs font-mono text-[var(--ink-2)] tabular-nums">
+                {{ pactStats.count }}/{{ slotsPerSide }} · 就绪 {{ pactStats.readyCount }}
+              </span>
             </div>
 
             <div class="divide-y divide-[var(--border)]">
               <template v-for="(p, idx) in pactSlots" :key="p ? p.id : `pact-empty-${idx}`">
                 <div
                   v-if="p"
-                  class="px-5 py-3.5 hover:bg-[var(--bg-hover)] transition flex items-center justify-between gap-3"
-                  :class="idx === pactSlots.length - 1 ? 'rounded-b-xl' : ''"
+                  class="px-4 py-3 hover:bg-[var(--bg-hover)] transition flex items-center justify-between gap-3"
+                  :class="idx === pactSlots.length - 1 ? 'rounded-b-2xl' : ''"
                 >
                   <div
                     class="flex items-center gap-3 min-w-0 flex-1 cursor-pointer"
@@ -524,7 +478,7 @@ function slotNo(idx: number) {
                       v-if="!textOnly && p.division"
                       :src="`/images/divisions/${p.division}.webp?v=${encodeURIComponent(dataVersion)}`"
                       alt=""
-                      class="w-9 h-9 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] object-contain shrink-0"
+                      class="w-9 h-9 rounded-lg bg-[var(--bg-subtle)] object-contain shrink-0"
                       @error="($event.target as HTMLImageElement).style.display = 'none'"
                     />
                     <div class="min-w-0 flex-1">
@@ -532,15 +486,13 @@ function slotNo(idx: number) {
                         <span
                           class="w-2 h-2 rounded-full shrink-0"
                           :class="p.ready ? 'bg-[var(--ok)]' : 'bg-[var(--border-strong)]'"
-                          :title="p.ready ? '已就绪' : '未就绪'"
                         />
                         <span class="text-sm font-medium text-[var(--ink)] truncate">{{ p.name }}</span>
-                        <span class="font-mono text-xs text-[var(--ink-3)] shrink-0">#{{ p.id }}</span>
                         <span
                           v-if="(p.hits || 0) > 0"
-                          class="px-2 py-0.5 rounded-md bg-[var(--pact)] text-[11px] font-medium text-white shrink-0"
+                          class="px-1.5 py-0.5 rounded bg-[var(--pact)] text-[11px] font-semibold text-white shrink-0"
                         >
-                          禁卡 ×{{ p.hits }}
+                          禁卡×{{ p.hits }}
                         </span>
                       </div>
                       <div class="text-xs text-[var(--ink-2)] truncate mt-0.5">
@@ -549,15 +501,15 @@ function slotNo(idx: number) {
                     </div>
                   </div>
 
-                  <div class="flex items-center gap-3 shrink-0">
+                  <div class="flex items-center gap-2.5 shrink-0">
                     <div class="text-right tabular-nums leading-tight">
-                      <div class="font-mono text-[13px] font-semibold text-[var(--ink)]">{{ p.elo ?? "—" }}</div>
+                      <div class="font-mono text-xs font-semibold text-[var(--ink)]">{{ p.elo ?? "—" }}</div>
                       <div class="font-mono text-[11px] text-[var(--ink-3)]">Lv.{{ p.level ?? "—" }}</div>
                     </div>
 
                     <button
                       type="button"
-                      class="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] hover:border-[var(--cta-bg)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] transition cursor-pointer"
+                      class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] transition cursor-pointer"
                       @click="emit('open-deck', { room: currentRoom.container, player: p })"
                     >
                       <Layers class="w-3.5 h-3.5" />卡组
@@ -569,8 +521,7 @@ function slotNo(idx: number) {
                     >
                       <button
                         type="button"
-                        class="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] transition cursor-pointer"
-                        title="更多操作"
+                        class="surface-control rounded-lg hover:bg-[var(--bg-hover)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] transition cursor-pointer"
                         @click.stop="toggleMenu(p.id)"
                       >
                         <MoreHorizontal class="w-4 h-4" />
@@ -578,7 +529,7 @@ function slotNo(idx: number) {
 
                       <div
                         v-if="openMenuId === p.id"
-                        class="absolute right-0 top-full mt-1.5 w-36 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] shadow-lg py-1 z-30"
+                        class="surface-card absolute right-0 top-full mt-1.5 w-36 rounded-xl py-1 z-30"
                         @click.stop
                       >
                         <button
@@ -622,32 +573,25 @@ function slotNo(idx: number) {
 
                 <div
                   v-else
-                  class="px-5 py-2.5 flex items-center justify-between text-xs text-[var(--ink-3)] bg-[var(--bg-subtle)]/40 font-mono"
-                  :class="idx === pactSlots.length - 1 ? 'rounded-b-xl' : ''"
+                  class="px-4 py-2 flex items-center justify-between text-xs text-[var(--ink-3)] bg-[var(--bg-subtle)]/35 font-mono"
+                  :class="idx === pactSlots.length - 1 ? 'rounded-b-2xl' : ''"
                 >
                   <span>{{ slotNo(idx) }} · 空槽</span>
                   <span>OPEN</span>
                 </div>
               </template>
-
-              <div v-if="!pactSlots.length" class="px-5 py-10 text-center text-xs text-[var(--ink-3)] rounded-b-xl">
-                当前华约阵营暂无玩家
-              </div>
             </div>
           </div>
         </div>
 
-        <!-- 未分边玩家补充区 -->
-        <div
-          v-if="unassignedPlayers.length"
-          class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5 space-y-3"
-        >
+        <!-- 未分边玩家 -->
+        <div v-if="unassignedPlayers.length" class="surface-card rounded-2xl p-4 space-y-2.5">
           <div class="text-xs font-medium text-[var(--ink-2)]">未分边 / 观战玩家（{{ unassignedPlayers.length }}）</div>
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
             <div
               v-for="p in unassignedPlayers"
               :key="p.id"
-              class="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-4 py-2.5 flex items-center justify-between text-xs"
+              class="rounded-xl bg-[var(--bg-subtle)] px-3.5 py-2.5 flex items-center justify-between text-xs"
             >
               <div>
                 <span class="font-medium text-[var(--ink)]">{{ p.name }}</span>
@@ -655,7 +599,7 @@ function slotNo(idx: number) {
               </div>
               <button
                 type="button"
-                class="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] px-3 py-1 text-xs font-medium text-[var(--ink)] transition cursor-pointer"
+                class="rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)] px-3 py-1 text-xs font-medium cursor-pointer"
                 @click="emit('open-deck', { room: currentRoom.container, player: p })"
               >
                 卡组
@@ -666,49 +610,46 @@ function slotNo(idx: number) {
       </template>
 
       <!-- ========== 2. 全员列表模式 ========== -->
-      <div
-        v-else
-        class="rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] overflow-hidden"
-      >
+      <div v-else class="surface-card rounded-2xl overflow-hidden">
         <div class="overflow-x-auto">
           <table class="w-full text-left text-xs">
             <thead class="bg-[var(--bg-subtle)] text-[var(--ink-2)] border-b border-[var(--border)]">
               <tr>
-                <th class="px-5 py-3 font-medium">玩家</th>
-                <th class="px-4 py-3 font-medium">阵营</th>
-                <th class="px-4 py-3 font-medium">等级 / ELO</th>
-                <th class="px-4 py-3 font-medium">师 / 状态</th>
-                <th class="px-5 py-3 font-medium text-right">操作</th>
+                <th class="px-4 py-3 font-medium">玩家</th>
+                <th class="px-3 py-3 font-medium">阵营</th>
+                <th class="px-3 py-3 font-medium">等级 / ELO</th>
+                <th class="px-3 py-3 font-medium">师 / 状态</th>
+                <th class="px-4 py-3 font-medium text-right">操作</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-[var(--border)]">
               <tr v-for="p in filteredPlayers" :key="p.id || p.name" class="hover:bg-[var(--bg-hover)] transition">
-                <td class="px-5 py-3">
+                <td class="px-4 py-3">
                   <div class="font-medium text-sm text-[var(--ink)]">{{ p.name }}</div>
                   <div class="font-mono text-[11px] text-[var(--ink-3)]">#{{ p.id }}</div>
                 </td>
-                <td class="px-4 py-3">
+                <td class="px-3 py-3">
                   <span
-                    class="inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium border"
+                    class="inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium"
                     :class="
                       p.coalition === 0
-                        ? 'bg-[var(--nato-soft)] border-[var(--nato-border)] text-[var(--nato)]'
+                        ? 'bg-[var(--nato-soft)] text-[var(--nato)]'
                         : p.coalition === 1
-                        ? 'bg-[var(--pact-soft)] border-[var(--pact-border)] text-[var(--pact)]'
-                        : 'bg-[var(--bg-subtle)] border-[var(--border)] text-[var(--ink-2)]'
+                        ? 'bg-[var(--pact-soft)] text-[var(--pact)]'
+                        : 'bg-[var(--bg-subtle)] text-[var(--ink-2)]'
                     "
                   >
                     {{ p.coalition === 0 ? "北约 NATO" : p.coalition === 1 ? "华约 PACT" : "未分边" }}
                   </span>
                 </td>
-                <td class="px-4 py-3 font-mono tabular-nums">
+                <td class="px-3 py-3 font-mono tabular-nums">
                   <span class="text-[var(--ink-2)]">Lv.{{ p.level ?? "—" }}</span>
-                  <span class="text-[var(--ink-3)] mx-1.5">/</span>
+                  <span class="text-[var(--ink-3)] mx-1">/</span>
                   <span class="text-[var(--ink)] font-semibold">{{ p.elo ?? "—" }}</span>
                 </td>
-                <td class="px-4 py-3">
+                <td class="px-3 py-3">
                   <div class="flex items-center gap-2">
-                    <span class="text-[var(--ink-2)] truncate max-w-[220px]">
+                    <span class="text-[var(--ink-2)] truncate max-w-[200px]">
                       {{ p.division ? divNameMap[p.division] || `师 #${p.division}` : "未选师" }}
                     </span>
                     <span v-if="p.ready" class="text-[11px] font-medium text-[var(--ok)]">就绪</span>
@@ -717,11 +658,11 @@ function slotNo(idx: number) {
                     </span>
                   </div>
                 </td>
-                <td class="px-5 py-3">
+                <td class="px-4 py-3">
                   <div class="flex items-center justify-end gap-1.5 flex-wrap">
                     <button
                       type="button"
-                      class="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] cursor-pointer transition"
+                      class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] px-2.5 py-1 text-xs font-medium text-[var(--ink)] cursor-pointer transition"
                       @click="emit('open-deck', { room: currentRoom.container, player: p })"
                     >
                       <Layers class="w-3.5 h-3.5" />卡组
@@ -729,7 +670,7 @@ function slotNo(idx: number) {
                     <button
                       v-if="can('moderate', currentRoom.container)"
                       type="button"
-                      class="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+                      class="surface-control rounded-lg px-2 py-1 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
                       @click="doSwitchSide(p)"
                     >
                       跳边
@@ -737,7 +678,7 @@ function slotNo(idx: number) {
                     <button
                       v-if="can('moderate', currentRoom.container)"
                       type="button"
-                      class="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+                      class="surface-control rounded-lg px-2 py-1 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
                       @click="openRename(p)"
                     >
                       改名
@@ -745,7 +686,7 @@ function slotNo(idx: number) {
                     <button
                       v-if="can('moderate', currentRoom.container)"
                       type="button"
-                      class="rounded-lg border border-[var(--border)] bg-[var(--warn-soft)] px-2.5 py-1.5 text-xs text-[var(--warn)] cursor-pointer"
+                      class="rounded-lg bg-[var(--warn-soft)] px-2 py-1 text-xs text-[var(--warn)] cursor-pointer"
                       @click="doKick(p)"
                     >
                       踢出
@@ -753,7 +694,7 @@ function slotNo(idx: number) {
                     <button
                       v-if="can('ban', currentRoom.container)"
                       type="button"
-                      class="rounded-lg border border-[var(--pact-border)] bg-[var(--pact-soft)] px-2.5 py-1.5 text-xs text-[var(--pact)] cursor-pointer"
+                      class="rounded-lg bg-[var(--pact-soft)] px-2 py-1 text-xs text-[var(--pact)] cursor-pointer"
                       @click="openBan(p)"
                     >
                       封禁
@@ -762,7 +703,7 @@ function slotNo(idx: number) {
                 </td>
               </tr>
               <tr v-if="!filteredPlayers.length">
-                <td colspan="5" class="px-5 py-12 text-center text-[var(--ink-3)]">当前房间暂无在线玩家</td>
+                <td colspan="5" class="px-4 py-12 text-center text-[var(--ink-3)]">当前房间暂无在线玩家</td>
               </tr>
             </tbody>
           </table>
@@ -770,66 +711,29 @@ function slotNo(idx: number) {
       </div>
     </div>
 
-    <!-- 封禁名单面板 -->
-    <div
-      v-if="bansOpen && currentRoom"
-      class="rounded-xl border border-[var(--pact-border)] bg-[var(--bg-surface)] [box-shadow:var(--shadow-card)] p-5 space-y-3"
-    >
-      <div class="flex items-center justify-between">
-        <h3 class="text-sm font-semibold text-[var(--pact)] flex items-center gap-2">
-          <ShieldAlert class="w-4 h-4" />
-          {{ currentRoom.container }} 持久化封禁名单
-        </h3>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
-          @click="loadBans"
-        >
-          <RefreshCw class="w-3.5 h-3.5" :class="bansLoading ? 'animate-spin' : ''" />刷新
-        </button>
-      </div>
-      <div v-if="!Object.keys(bansMap).length" class="text-xs text-[var(--ink-3)]">当前房间封禁名单为空。</div>
-      <div v-else class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-        <div
-          v-for="(endTs, pid) in bansMap"
-          :key="pid"
-          class="flex items-center justify-between rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs"
-        >
-          <div>
-            <div class="font-mono font-medium text-[var(--ink)]">ID: {{ pid }}</div>
-            <div class="text-[11px] text-[var(--ink-3)] mt-0.5">到期：{{ formatEndTs(endTs) }}</div>
-          </div>
-          <button
-            type="button"
-            class="rounded-lg border border-[var(--border)] bg-[var(--ok-soft)] px-2.5 py-1 text-xs font-medium text-[var(--ok)] cursor-pointer"
-            @click="doUnban(pid)"
-          >
-            解封
-          </button>
-        </div>
-      </div>
-    </div>
+    <!-- 右侧常驻：游戏大厅控制面板 -->
+    <LobbyControlPanel />
 
     <!-- 改名弹窗 -->
     <div
       v-if="renameTarget"
-      class="fixed inset-0 z-40 bg-black/50 flex items-center justify-center p-4"
+      class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
       @click.self="renameTarget = null"
     >
-      <div class="w-full max-w-sm rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] shadow-xl p-6 space-y-4">
+      <div class="surface-card w-full max-w-sm rounded-2xl p-6 space-y-4">
         <h3 class="text-sm font-semibold text-[var(--ink)]">修改玩家昵称（#{{ renameTarget.id }}）</h3>
         <input
           v-model="renameVal"
           type="text"
           maxlength="40"
           placeholder="输入新昵称（1-40字符）"
-          class="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-sm text-[var(--ink)] focus:border-[var(--border-strong)] focus:outline-none"
+          class="surface-control w-full rounded-lg px-3 py-2 text-sm text-[var(--ink)] focus:outline-none"
           @keyup.enter="submitRename"
         />
         <div class="flex justify-end gap-2">
           <button
             type="button"
-            class="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+            class="surface-control rounded-lg px-3.5 py-2 text-xs text-[var(--ink-2)] cursor-pointer"
             @click="renameTarget = null"
           >
             取消
@@ -848,10 +752,10 @@ function slotNo(idx: number) {
     <!-- 封禁弹窗 -->
     <div
       v-if="banTarget"
-      class="fixed inset-0 z-40 bg-black/50 flex items-center justify-center p-4"
+      class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
       @click.self="banTarget = null"
     >
-      <div class="w-full max-w-md rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] shadow-xl p-6 space-y-4">
+      <div class="surface-card w-full max-w-md rounded-2xl p-6 space-y-4">
         <h3 class="text-sm font-semibold text-[var(--pact)]">
           封禁玩家：{{ banTarget.name }}（#{{ banTarget.id }}）
         </h3>
@@ -863,13 +767,13 @@ function slotNo(idx: number) {
               type="number"
               min="1"
               max="87600"
-              class="w-24 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-sm text-[var(--ink)] font-mono"
+              class="surface-control w-24 rounded-lg px-3 py-1.5 text-sm text-[var(--ink)] font-mono"
             />
             <button
               v-for="h in [1, 24, 168, 720, 8760]"
               :key="h"
               type="button"
-              class="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-2.5 py-1.5 text-xs text-[var(--ink-2)] cursor-pointer"
+              class="surface-control rounded-lg hover:bg-[var(--bg-hover)] px-2.5 py-1.5 text-xs text-[var(--ink-2)] cursor-pointer"
               @click="banHours = h"
             >
               {{ h === 1 ? "1时" : h === 24 ? "1天" : h === 168 ? "7天" : h === 720 ? "30天" : "1年" }}
@@ -883,11 +787,11 @@ function slotNo(idx: number) {
               v-for="r in rooms.filter((rm) => can('ban', rm.container))"
               :key="r.container"
               type="button"
-              class="rounded-lg px-2.5 py-1 text-xs border cursor-pointer transition"
+              class="rounded-lg px-2.5 py-1 text-xs cursor-pointer transition"
               :class="
                 banRooms.includes(r.container)
-                  ? 'bg-[var(--pact-soft)] border-[var(--pact-border)] text-[var(--pact)] font-medium'
-                  : 'bg-[var(--bg-subtle)] border-[var(--border)] text-[var(--ink-2)]'
+                  ? 'bg-[var(--pact-soft)] text-[var(--pact)] font-medium'
+                  : 'surface-control text-[var(--ink-2)]'
               "
               @click="toggleBanRoom(r.container)"
             >
@@ -898,7 +802,7 @@ function slotNo(idx: number) {
         <div class="flex justify-end gap-2 pt-1">
           <button
             type="button"
-            class="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs text-[var(--ink-2)] cursor-pointer"
+            class="surface-control rounded-lg px-3.5 py-2 text-xs text-[var(--ink-2)] cursor-pointer"
             @click="banTarget = null"
           >
             取消
