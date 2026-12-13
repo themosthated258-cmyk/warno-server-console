@@ -12,7 +12,7 @@ const emit = defineEmits<{
   (e: "close"): void;
 }>();
 
-const { user, toast } = useAppState();
+const { user, toast, confirmDialog } = useAppState();
 
 const oldPassword = ref("");
 const newPassword = ref("");
@@ -69,7 +69,7 @@ async function submit() {
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if (e.key === "Escape" && props.open) {
+  if (e.key === "Escape" && props.open && !confirmDialog.value) {
     e.preventDefault();
     e.stopImmediatePropagation();
     handleClose();

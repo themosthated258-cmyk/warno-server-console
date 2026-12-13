@@ -134,6 +134,9 @@ watch(
   () => currentRoom.value?.container,
   () => {
     selectedIds.value = [];
+    renameTarget.value = null;
+    banTargets.value = [];
+    if (!pendingPlayerFocus.value) search.value = "";
   }
 );
 
@@ -838,7 +841,7 @@ onUnmounted(() => {
               <template v-for="(p, idx) in natoSlots" :key="p ? p.id : `nato-empty-${idx}`">
                 <div
                   v-if="p"
-                  class="px-4 py-3 hover:bg-[var(--bg-hover)] transition flex items-center justify-between gap-3"
+                  class="px-4 py-3 hover:bg-[var(--bg-hover)] transition flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 sm:gap-3"
                   :class="idx === natoSlots.length - 1 ? 'rounded-b-2xl' : ''"
                 >
                   <div
@@ -897,7 +900,7 @@ onUnmounted(() => {
                     </div>
                   </div>
 
-                  <div class="flex items-center gap-1 shrink-0">
+                  <div class="flex items-center justify-end gap-1 shrink-0 w-full sm:w-auto">
                     <div class="text-right tabular-nums leading-tight mr-1">
                       <div class="font-mono text-xs font-semibold text-[var(--ink)]">{{ p.elo ?? "—" }}</div>
                       <div class="font-mono text-[11px] text-[var(--ink-3)]">Lv.{{ p.level ?? "—" }}</div>
@@ -986,7 +989,7 @@ onUnmounted(() => {
               <template v-for="(p, idx) in pactSlots" :key="p ? p.id : `pact-empty-${idx}`">
                 <div
                   v-if="p"
-                  class="px-4 py-3 hover:bg-[var(--bg-hover)] transition flex items-center justify-between gap-3"
+                  class="px-4 py-3 hover:bg-[var(--bg-hover)] transition flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 sm:gap-3"
                   :class="idx === pactSlots.length - 1 ? 'rounded-b-2xl' : ''"
                 >
                   <div
@@ -1045,7 +1048,7 @@ onUnmounted(() => {
                     </div>
                   </div>
 
-                  <div class="flex items-center gap-1 shrink-0">
+                  <div class="flex items-center justify-end gap-1 shrink-0 w-full sm:w-auto">
                     <div class="text-right tabular-nums leading-tight mr-1">
                       <div class="font-mono text-xs font-semibold text-[var(--ink)]">{{ p.elo ?? "—" }}</div>
                       <div class="font-mono text-[11px] text-[var(--ink-3)]">Lv.{{ p.level ?? "—" }}</div>

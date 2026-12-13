@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   AlertTriangle,
   Check,
@@ -44,6 +44,7 @@ const {
   totalOnline,
   textOnly,
   connMode,
+  lastHeartbeatAt,
   isSuperAdmin,
   toggleTextOnly,
   selectRoom,
@@ -71,11 +72,13 @@ const showRoomSwitcher = computed(
 );
 
 const degradedSites = computed(() => {
+  // 依赖 lastHeartbeatAt 确保心跳/轮询时离线分钟数实时刷新
+  const nowSec = Math.max(Date.now(), lastHeartbeatAt.value || 0) / 1000;
   const entries = Object.entries(state.value.status || {});
   const out: Array<{ name: string; offline: boolean; text: string }> = [];
   for (const [name, st] of entries) {
     if (!st.ok) {
-      const ago = st.last_ok_at ? Math.max(1, Math.round((Date.now() / 1000 - st.last_ok_at) / 60)) : null;
+      const ago = st.last_ok_at ? Math.max(1, Math.round((nowSec - st.last_ok_at) / 60)) : null;
       const tail = ago ? `（已离线约 ${ago} 分钟，保留离线前快照，写操作暂不可用）` : "（采集器离线，写操作暂不可用）";
       out.push({ name, offline: true, text: `${name}：${st.error || "采集器失联"}${tail}` });
     } else if (st.version_warning) {
@@ -83,6 +86,14 @@ const degradedSites = computed(() => {
     }
   }
   return out;
+});
+
+watch(user, (u) => {
+  if (!u) {
+    deckModal.value = null;
+    pwModalOpen.value = false;
+    roomMenuOpen.value = false;
+  }
 });
 
 const sortedRooms = computed(() =>
@@ -191,29 +202,30 @@ onUnmounted(() => {
           <nav class="segmented-track inline-flex items-center gap-0.5 shrink-0" aria-label="主导航">
             <button
               type="button"
-              class="segmented-item inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap"
+              class="segmented-item inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap"
               :class="!deckModal && activeTab === 'rooms' ? 'segmented-item-active' : ''"
               @click="goGlobal('rooms')"
             >
               <LayoutGrid class="w-3.5 h-3.5" />
-              <span>全服总览</span>
+              <span>总览</span>
               <span class="font-mono text-[11px] opacity-75 tabular-nums">{{ totalOnline }}</span>
             </button>
 
             <button
               v-if="isSuperAdmin"
               type="button"
-              class="segmented-item inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap"
+              class="segmented-item inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap"
               :class="!deckModal && activeTab === 'admin' ? 'segmented-item-active' : ''"
               @click="goGlobal('admin')"
             >
               <Shield class="w-3.5 h-3.5" />
-              <span>系统权限</span>
+              <span class="hidden sm:inline">系统权限</span>
+              <span class="sm:hidden">权限</span>
             </button>
           </nav>
 
-          <!-- 进入某房间后：导航右侧 1 枚紧凑当前房间下拉切换器 -->
-          <div v-if="showRoomSwitcher && currentRoom" ref="roomMenuRef" class="relative min-w-0">
+          <!-- 桌面端（md+）：导航右侧 1 枚紧凑当前房间下拉切换器 -->
+          <div v-if="showRoomSwitcher && currentRoom" ref="roomMenuRef" class="hidden md:block relative min-w-0">
             <button
               type="button"
               class="btn-tactile surface-control inline-flex items-center gap-2 rounded-lg hover:bg-[var(--bg-hover)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] cursor-pointer max-w-[200px] sm:max-w-[280px]"
@@ -238,7 +250,7 @@ onUnmounted(() => {
 
             <div
               v-if="roomMenuOpen"
-              class="modal-panel surface-card absolute left-0 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-[var(--border-strong)] shadow-xl overflow-hidden z-50"
+              class="modal-panel surface-card fixed inset-x-4 top-16 md:absolute md:inset-x-auto md:left-0 md:top-auto md:mt-2 md:w-80 rounded-2xl border border-[var(--border-strong)] shadow-xl overflow-hidden z-50"
             >
               <div class="px-3 py-2.5 border-b border-[var(--border)] flex items-center justify-between text-[11px] text-[var(--ink-2)]">
                 <span>切换房间（共 {{ rooms.length }} 房）</span>
@@ -393,6 +405,32 @@ onUnmounted(() => {
           </div>
         </div>
       </header>
+
+      <!-- 窄屏/手机端专用房间切换条（防止顶栏横向溢出） -->
+      <div
+        v-if="showRoomSwitcher && currentRoom"
+        class="md:hidden border-b border-[var(--border)] bg-[var(--bg-surface)] px-4 py-2 flex items-center justify-between gap-2"
+      >
+        <div class="flex items-center gap-2 min-w-0">
+          <span
+            class="w-2 h-2 rounded-full shrink-0"
+            :class="currentRoom.running ? 'bg-[var(--ok)]' : 'bg-[var(--pact)]'"
+          />
+          <select
+            :value="currentRoom.container"
+            aria-label="切换房间"
+            class="surface-control rounded-lg px-2.5 py-1 text-xs font-semibold text-[var(--ink)] max-w-[70vw] truncate"
+            @change="pickRoom(($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="r in sortedRooms" :key="r.container" :value="r.container">
+              {{ roomDisplayName(r.container) }} ({{ r.players_online }}/{{ r.players_max || 20 }})
+            </option>
+          </select>
+        </div>
+        <span class="font-mono text-[11px] text-[var(--ink-2)] tabular-nums shrink-0">
+          共 {{ rooms.length }} 房
+        </span>
+      </div>
 
       <!-- 采集器离线 / 版本过旧非阻塞告警条（全部正常时不占位） -->
       <div

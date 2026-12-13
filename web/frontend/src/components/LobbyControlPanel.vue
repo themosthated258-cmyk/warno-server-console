@@ -271,19 +271,28 @@ const unitMatches = computed(() => {
 // 命中总数按真实匹配数统计，列表只渲染前 40 条
 const unitResults = computed(() => unitMatches.value.slice(0, UNIT_RESULT_LIMIT));
 
+let guardReqSeq = 0;
+let bansReqSeq = 0;
+
 async function loadGuard() {
   const r = currentRoom.value;
   if (!r) return;
+  const targetRoom = r.container;
+  const seq = ++guardReqSeq;
   guardLoading.value = true;
   lastRescan.value = null;
   try {
-    const res = await api.getGuard(r.container);
+    const res = await api.getGuard(targetRoom);
+    if (seq !== guardReqSeq || currentRoom.value?.container !== targetRoom) return;
     guardEnabled.value = Boolean(res.enabled);
     guardBanned.value = Array.isArray(res.banned) ? [...res.banned] : [];
   } catch {
-    // non-fatal
+    if (seq === guardReqSeq && currentRoom.value?.container === targetRoom) {
+      guardEnabled.value = false;
+      guardBanned.value = [];
+    }
   } finally {
-    guardLoading.value = false;
+    if (seq === guardReqSeq) guardLoading.value = false;
   }
 }
 
@@ -298,15 +307,18 @@ function removeBanned(id: number) {
 async function saveGuard() {
   const r = currentRoom.value;
   if (!r) return;
+  const targetRoom = r.container;
   guardSaving.value = true;
   try {
-    const res = await api.saveGuard(r.container, guardEnabled.value, guardBanned.value);
-    guardEnabled.value = Boolean(res.enabled);
-    guardBanned.value = res.banned || [];
-    lastRescan.value = res.rescan || null;
+    const res = await api.saveGuard(targetRoom, guardEnabled.value, guardBanned.value);
     const pushedCount = res.rescan?.pushed?.length || 0;
+    if (currentRoom.value?.container === targetRoom) {
+      guardEnabled.value = Boolean(res.enabled);
+      guardBanned.value = res.banned || [];
+      lastRescan.value = res.rescan || null;
+    }
     toast(
-      guardEnabled.value ? `已保存并回推 ${pushedCount} 名玩家卡组` : "保安配置已保存（当前已关闭）",
+      res.enabled ? `已保存并回推 ${pushedCount} 名玩家卡组` : "保安配置已保存（当前已关闭）",
       "success"
     );
   } catch (e: any) {
@@ -388,7 +400,9 @@ async function sendCmd() {
       let pw = (pwMatch[1] || "").trim();
       if (pw.length >= 2 && pw.startsWith("[") && pw.endsWith("]")) pw = pw.slice(1, -1);
       setLocalRoomPassword(r.container, pw);
-      values.Password = pw;
+      if (currentRoom.value?.container === r.container) {
+        values.Password = pw;
+      }
     }
     // SSE 正常时服务端会广播 rcon_log，避免重复；仅轮询兜底时本地补一条
     if (connMode.value !== "sse") {
@@ -463,15 +477,22 @@ async function copyBanId(val: string, label: string) {
 async function loadBans() {
   const r = currentRoom.value;
   if (!r || !can("ban", r.container)) return;
+  const targetRoom = r.container;
+  const seq = ++bansReqSeq;
   bansLoading.value = true;
   try {
-    const res = await api.getBans(r.container);
+    const res = await api.getBans(targetRoom);
+    if (seq !== bansReqSeq || currentRoom.value?.container !== targetRoom) return;
     bansMap.value = res.bans || {};
     banDetails.value = res.details || {};
   } catch (e: any) {
-    toast(e?.message || "读取封禁名单失败", "error");
+    if (seq === bansReqSeq && currentRoom.value?.container === targetRoom) {
+      bansMap.value = {};
+      banDetails.value = {};
+      toast(e?.message || "读取封禁名单失败", "error");
+    }
   } finally {
-    bansLoading.value = false;
+    if (seq === bansReqSeq) bansLoading.value = false;
   }
 }
 
@@ -533,6 +554,11 @@ function formatEndTs(tsStr: string) {
 
 function resetRoomLocalDrafts(container?: string) {
   rotationPool.value = [];
+  guardEnabled.value = false;
+  guardBanned.value = [];
+  lastRescan.value = null;
+  bansMap.value = {};
+  banDetails.value = {};
   for (const f of GAME_FIELDS) {
     values[f.var] = f.defaultVal;
   }
@@ -565,6 +591,7 @@ onMounted(async () => {
   resetRoomLocalDrafts(currentRoom.value?.container);
   ensureAllUnits().catch(() => {});
   loadGuard();
+  if (activeSubTab.value === "bans") loadBans();
   if (activeSubTab.value === "rcon") refreshRconHistory();
 });
 </script>

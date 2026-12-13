@@ -540,248 +540,274 @@ def parse_line(st, line, ts=None):
     line = line.rstrip("\r\n")
     if not line.strip():
         return None
-    st.line_count += 1
     at = iso_to_epoch(ts) or round(time.time(), 3)
-    st.raw_lines.append({"at": at, "line": line,
-                         "backfill": st.suppress_events})
-    if st.line_count % PRUNE_EVERY == 0:
-        st.prune()
+    guard_push_job = None
+    with st.lock:
+        st.line_count += 1
+        st.raw_lines.append({"at": at, "line": line,
+                             "backfill": st.suppress_events})
+        if st.line_count % PRUNE_EVERY == 0:
+            st.prune()
 
-    for kind, rx in RULES:
-        m = rx.search(line)
-        if not m:
-            continue
-        g = m.groupdict()
+        matched_kind = None
+        for kind, rx in RULES:
+            m = rx.search(line)
+            if not m:
+                continue
+            g = m.groupdict()
 
-        # ---- 玩家加入 ----
-        if kind == "player_join":
-            p = st.player(g["id"])
-            if g.get("ip"):
+            # ---- 玩家加入 ----
+            if kind == "player_join":
+                p = st.player(g["id"])
+                if g.get("ip"):
+                    p["ip"] = g["ip"]
+                if not p["online"]:
+                    p["online"] = True
+                    if not st.suppress_events:      # 回扫时是历史重放，墙钟时间无意义
+                        p["joined_at"] = time.time()
+                    st.emit("join", "玩家 %s 加入" % (p["name"] or g["id"]), player_id=g["id"])
+                matched_kind = kind
+                break
+
+            # ---- 玩家资料 ----
+            if kind == "player_prop":
+                pid, key, val = g["id"], g["key"], g["val"]
+                p = st.player(pid)
+                if key == "PlayerName":
+                    if val and not p["original_name"]:
+                        p["original_name"] = val
+                    p["name"] = val
+                elif key == "PlayerLevel":
+                    p["level"] = _int(val)
+                elif key == "PlayerElo":
+                    p["elo"] = _int(val)
+                elif key == "PlayerRank":
+                    p["rank"] = _int(val)
+                elif key == "PlayerAvatar":
+                    m2 = re.search(r'SteamGamerPicture/(\d{17})', val or "")
+                    if m2:
+                        p["steam64"] = m2.group(1)
+                p["identified"] = True
+                p["last_seen"] = time.time()
+                matched_kind = kind
+                break
+
+            # ---- 服务器确认的玩家变量（权威状态）----
+            if kind == "client_var":
+                pid, key, val = g["id"], g["key"], g["val"]
+                p = st.player(pid)
+                p["last_seen"] = time.time()
+                if key == "PlayerName":
+                    if val and not p["original_name"]:
+                        p["original_name"] = val
+                    if p["name"] and p["name"] != val:
+                        st.emit("rename", "玩家 %s 改名为 %s" % (p["name"], val), player_id=pid)
+                    p["name"] = val
+                elif key == "PlayerReady":
+                    p["ready"] = (val == "1")
+                elif key == "PlayerAlliance":
+                    if val in ("0", "1"):
+                        coal_val = int(val)
+                        if at >= (p.get("deck_at") or 0):
+                            p["coalition"] = coal_val
+                        p["alliance_at"] = max(at, p.get("alliance_at") or 0)
+                elif key == "PlayerDeckContent":
+                    p["deck_len"] = len(val or "")
+                    p["deck"] = val or ""
+                    p["deck_at"] = at   # T4-fix1：最新 deck 事件时间戳，供 2.0 消费侧单调锁比较
+                    try:
+                        d = parse_deck(val) if val else None
+                        p["division"] = d['division'] if d else None   # T4：审计/投影用真实师号
+                        # T4-fix1：Mod 师号即便与原版可玩师碰撞也不猜阵营；
+                        # 若有官方师归属且不早于显式 PlayerAlliance，则按师属对齐阵营。
+                        m = DIV_META.get(d['division']) if (d and not d['modded']) else None
+                        if m is not None:
+                            if at >= (p.get("alliance_at") or 0):
+                                p["coalition"] = m['coal']
+                        elif not (p.get("alliance_at") or 0):
+                            p["coalition"] = None
+                    except Exception:
+                        # 坏码只记 skip_invalid（下方 maybe_guard 会给出该态），不拖垮解析
+                        p["division"] = None
+                        if not (p.get("alliance_at") or 0):
+                            p["coalition"] = None
+                    act, nc = maybe_guard(st, pid, val, DIV_META, UNIT_NAMES)
+                    if act == 'push' and st.rcon_link is not None:
+                        guard_push_job = (st.rcon_link, pid, val, nc, list(st.guard['banned']))
+                    elif act in ('degrade_complex', 'degrade_emptied', 'skip_strat', 'skip_invalid'):
+                        audit('guard_' + act, {'room': st.container, 'player': pid, 'division': p.get('division')})
+                matched_kind = kind
+                break
+
+            # ---- 玩家离开 ----
+            if kind == "player_leave":
+                pid, reason = g["id"], g["reason"]
+                p = st.player(pid)
                 p["ip"] = g["ip"]
-            if not p["online"]:
-                p["online"] = True
-                if not st.suppress_events:      # 回扫时是历史重放，墙钟时间无意义
-                    p["joined_at"] = time.time()
-                st.emit("join", "玩家 %s 加入" % (p["name"] or g["id"]), player_id=g["id"])
-            return kind
-
-        # ---- 玩家资料 ----
-        if kind == "player_prop":
-            pid, key, val = g["id"], g["key"], g["val"]
-            p = st.player(pid)
-            if key == "PlayerName":
-                if val and not p["original_name"]:
-                    p["original_name"] = val
-                p["name"] = val
-            elif key == "PlayerLevel":
-                p["level"] = _int(val)
-            elif key == "PlayerElo":
-                p["elo"] = _int(val)
-            elif key == "PlayerRank":
-                p["rank"] = _int(val)
-            elif key == "PlayerAvatar":
-                m2 = re.search(r'SteamGamerPicture/(\d{17})', val or "")
-                if m2:
-                    p["steam64"] = m2.group(1)
-            p["identified"] = True
-            p["last_seen"] = time.time()
-            return kind
-
-        # ---- 服务器确认的玩家变量（权威状态）----
-        if kind == "client_var":
-            pid, key, val = g["id"], g["key"], g["val"]
-            p = st.player(pid)
-            p["last_seen"] = time.time()
-            if key == "PlayerName":
-                if val and not p["original_name"]:
-                    p["original_name"] = val
-                if p["name"] and p["name"] != val:
-                    st.emit("rename", "玩家 %s 改名为 %s" % (p["name"], val), player_id=pid)
-                p["name"] = val
-            elif key == "PlayerReady":
-                p["ready"] = (val == "1")
-            elif key == "PlayerAlliance":
-                if val in ("0", "1"):
-                    coal_val = int(val)
-                    if at >= (p.get("deck_at") or 0):
-                        p["coalition"] = coal_val
-                    p["alliance_at"] = max(at, p.get("alliance_at") or 0)
-            elif key == "PlayerDeckContent":
-                p["deck_len"] = len(val or "")
-                p["deck"] = val or ""
-                p["deck_at"] = at   # T4-fix1：最新 deck 事件时间戳，供 2.0 消费侧单调锁比较
-                try:
-                    d = parse_deck(val) if val else None
-                    p["division"] = d['division'] if d else None   # T4：审计/投影用真实师号
-                    # T4-fix1：Mod 师号即便与原版可玩师碰撞也不猜阵营；
-                    # 若有官方师归属且不早于显式 PlayerAlliance，则按师属对齐阵营。
-                    m = DIV_META.get(d['division']) if (d and not d['modded']) else None
-                    if m is not None:
-                        if at >= (p.get("alliance_at") or 0):
-                            p["coalition"] = m['coal']
-                    elif not (p.get("alliance_at") or 0):
-                        p["coalition"] = None
-                except Exception:
-                    # 坏码只记 skip_invalid（下方 maybe_guard 会给出该态），不拖垮解析
-                    p["division"] = None
-                    if not (p.get("alliance_at") or 0):
-                        p["coalition"] = None
-                act, nc = maybe_guard(st, pid, val, DIV_META, UNIT_NAMES)
-                if act == 'push' and st.rcon_link is not None:
-                    resp = st.rcon_link.command('setpvar %s PlayerDeckContent %s' % (pid, nc))
-                    st.last_pushed[pid] = nc
-                    audit('guard_push', {'room': st.container, 'player': pid,
-                                         'removed': guard_filter(val, {b['id'] for b in st.guard['banned']},
-                                                                 banned_names=UNIT_NAMES)['removed'],
-                                         'resp': resp})
-                elif act in ('degrade_complex', 'degrade_emptied', 'skip_strat', 'skip_invalid'):
-                    audit('guard_' + act, {'room': st.container, 'player': pid, 'division': p.get('division')})
-            return kind
-
-        # ---- 玩家离开 ----
-        if kind == "player_leave":
-            pid, reason = g["id"], g["reason"]
-            p = st.player(pid)
-            p["ip"] = g["ip"]
-            if p["online"]:
-                p["online"] = False
+                if p["online"]:
+                    p["online"] = False
+                    if not st.suppress_events:
+                        p["left_at"] = time.time()
+                # 清空瞬态对局状态，防止重连携带旧阵营/旧卡组/旧就绪状态
                 p["ready"] = False
-                if not st.suppress_events:
-                    p["left_at"] = time.time()
-            st.emit("leave", "玩家 %s 离开（%s）" % (p["name"] or pid,
-                                                   REASON_TEXT.get(reason, "原因码 " + reason)),
-                    player_id=pid, reason=reason)
-            return kind
+                p["alliance_at"] = 0
+                p["deck_at"] = 0
+                p["coalition"] = None
+                p["division"] = None
+                p["deck"] = ""
+                p["deck_len"] = None
+                st.emit("leave", "玩家 %s 离开（%s）" % (p["name"] or pid,
+                                                       REASON_TEXT.get(reason, "原因码 " + reason)),
+                        player_id=pid, reason=reason)
+                matched_kind = kind
+                break
 
-        # ---- 封禁 / 解封 ----
-        if kind == "banned":
-            pid, hours = g["id"], g["hours"]
-            p = st.player(pid)
-            rec = {"at": time.time(), "player_id": pid, "name": p["name"], "hours": hours,
-                   "action": "ban"}
-            st.bans.append(rec)
-            st.emit("ban", "玩家 %s 被封禁 %s 小时" % (p["name"] or pid, hours),
-                    player_id=pid, hours=hours)
-            return kind
-        if kind == "unbanned":
-            pid = g["id"]
-            p = st.player(pid)
-            st.bans.append({"at": time.time(), "player_id": pid, "name": p["name"],
-                            "hours": None, "action": "unban"})
-            st.emit("unban", "玩家 %s 已被解封" % (p["name"] or pid), player_id=pid)
-            return kind
+            # ---- 封禁 / 解封 ----
+            if kind == "banned":
+                pid, hours = g["id"], g["hours"]
+                p = st.player(pid)
+                rec = {"at": time.time(), "player_id": pid, "name": p["name"], "hours": hours,
+                       "action": "ban"}
+                st.bans.append(rec)
+                st.emit("ban", "玩家 %s 被封禁 %s 小时" % (p["name"] or pid, hours),
+                        player_id=pid, hours=hours)
+                matched_kind = kind
+                break
+            if kind == "unbanned":
+                pid = g["id"]
+                p = st.player(pid)
+                st.bans.append({"at": time.time(), "player_id": pid, "name": p["name"],
+                                "hours": None, "action": "unban"})
+                st.emit("unban", "玩家 %s 已被解封" % (p["name"] or pid), player_id=pid)
+                matched_kind = kind
+                break
 
-        # ---- 服务器变量 ----
-        if kind == "server_var":
-            key, val = g["key"], g["val"]
-            if key in PLAYER_KEYS:
-                return None
-            s = st.server
-            if key == "Map" and val != s["map"]:
-                s["map"] = val
-                st.emit("map", "切换地图 → %s" % val, map=val)
-            elif key == "GameState":
-                nv = _int(val)
-                if nv is not None:
-                    st.set_phase(nv)
-            elif key == "TimeLeft":
-                n = _int(val)
-                # 4294967295 = 0xFFFFFFFF，是"无限时间"的哨兵值。
-                # 必须和"日志里根本没这行"区分开，否则界面分不清无限时间和没数据。
-                if n is None:
-                    pass
-                elif n == 4294967295:
-                    s["time_left"] = None
-                    s["time_left_unlimited"] = True
+            # ---- 服务器变量 ----
+            if kind == "server_var":
+                key, val = g["key"], g["val"]
+                if key in PLAYER_KEYS:
+                    matched_kind = None
+                    break
+                s = st.server
+                if key == "Map" and val != s["map"]:
+                    s["map"] = val
+                    st.emit("map", "切换地图 → %s" % val, map=val)
+                elif key == "GameState":
+                    nv = _int(val)
+                    if nv is not None:
+                        st.set_phase(nv)
+                elif key == "TimeLeft":
+                    n = _int(val)
+                    if n is None:
+                        pass
+                    elif n == 4294967295:
+                        s["time_left"] = None
+                        s["time_left_unlimited"] = True
+                    else:
+                        s["time_left"] = n
+                        s["time_left_unlimited"] = False
+                elif key == "NbPlayersAndIA":
+                    s["players_count"] = _int(val)
+                elif key == "UniqueSessionId":
+                    s["session_id"] = val
+                    st.emit("boot", "服务器会话开始 (%s)" % val)
+                elif key == "Version":
+                    if val and val.strip() not in ("0", ""):
+                        s["version"] = val.strip()
                 else:
-                    s["time_left"] = n
-                    s["time_left_unlimited"] = False
-            elif key == "NbPlayersAndIA":
-                s["players_count"] = _int(val)
-            elif key == "UniqueSessionId":
-                # 注意：实测这个值**每开一局都会变**，而玩家是连着不动的，
-                # 不会再发一次"加入"。所以这里绝对不能清空在线状态，
-                # 否则一局打完人数就会从 20 掉到 5。只记下来当会话标识。
-                s["session_id"] = val
-                st.emit("boot", "服务器会话开始 (%s)" % val)
-            elif key == "Version":
-                # 换图时服务器会把 Version 复位成 "0"，只认非 0 的版本号
-                if val and val.strip() not in ("0", ""):
-                    s["version"] = val.strip()
-            else:
-                # RCON 多词值会被原样回显成 "[Hanover 5 ...]"（方括号是 RCON 的引用语法）。
-                # 只要和 variables.ini 的落盘值对得上，就用 ini 里那个干净的。
-                ini_val = st.ini_settings.get(key)
-                if (isinstance(ini_val, str) and val and ("[" in val or "]" in val)
-                        and ini_val != val
-                        and val.replace("[", "").replace("]", "") == ini_val):
-                    val = ini_val
-                # 密码不回传明文，只回传"是否设置了密码"
-                if key == "Password":
-                    s["settings"]["Password"] = "已设置" if val else ""
-                    s["password_set"] = bool(val)
-                    return kind
-                st.accept(key, val)
-                old = s["settings"].get(key)
-                s["settings"][key] = val
-                if old is not None and old != val:
-                    st.emit("setting", "设置 %s: %s → %s" % (key, old, val), key=key, value=val)
-            return kind
+                    ini_val = st.ini_settings.get(key)
+                    if (isinstance(ini_val, str) and val and ("[" in val or "]" in val)
+                            and ini_val != val
+                            and val.replace("[", "").replace("]", "") == ini_val):
+                        val = ini_val
+                    if key == "Password":
+                        s["settings"]["Password"] = "已设置" if val else ""
+                        s["password_set"] = bool(val)
+                        matched_kind = kind
+                        break
+                    st.accept(key, val)
+                    old = s["settings"].get(key)
+                    s["settings"][key] = val
+                    if old is not None and old != val:
+                        st.emit("setting", "设置 %s: %s → %s" % (key, old, val), key=key, value=val)
+                matched_kind = kind
+                break
 
-        # ---- 被服务器拒绝的设置 ----
-        if kind == "server_var_rejected":
-            key, val, reason = g["key"], g["val"], g["reason"]
-            if key in PLAYER_KEYS:
-                return None
-            fresh = key not in st.rejected
-            st.reject(key, val, reason)
-            if fresh:
-                st.emit("warning", "设置 %s = %s 被拒绝（%s）" % (key, val, reason))
-            return kind
+            # ---- 被服务器拒绝的设置 ----
+            if kind == "server_var_rejected":
+                key, val, reason = g["key"], g["val"], g["reason"]
+                if key in PLAYER_KEYS:
+                    matched_kind = None
+                    break
+                fresh = key not in st.rejected
+                st.reject(key, val, reason)
+                if fresh:
+                    st.emit("warning", "设置 %s = %s 被拒绝（%s）" % (key, val, reason))
+                matched_kind = kind
+                break
 
-        # ---- 地图轮换表 ----
-        if kind == "map_added":
-            if g["code"] not in st.server["rotation"]:
-                st.server["rotation"].append(g["code"])
-            return kind
+            # ---- 地图轮换表 ----
+            if kind == "map_added":
+                if g["code"] not in st.server["rotation"]:
+                    st.server["rotation"].append(g["code"])
+                matched_kind = kind
+                break
 
-        if kind == "map_reading":
-            st.server["rotation"] = []
-            st.emit("rotation", "读取服务器地图轮换表")
-            return kind
+            if kind == "map_reading":
+                st.server["rotation"] = []
+                st.emit("rotation", "读取服务器地图轮换表")
+                matched_kind = kind
+                break
 
-        if kind == "server_boot":
-            st.server["boot_count"] += 1
-            st.drop_online()          # 重启 = 之前的连接全没了
-            st.emit("boot", "服务器正在启动")
-            return kind
+            if kind == "server_boot":
+                st.server["boot_count"] += 1
+                st.drop_online()          # 重启 = 之前的连接全没了
+                st.emit("boot", "服务器正在启动")
+                matched_kind = kind
+                break
 
-        # ---- 引擎自己打的阶段名（比数字对照表更权威）----
-        if kind == "phase_line":
-            name = g["name"].lower()
-            cur = st.server["game_state"]
-            if cur is None or cur not in GAME_PHASE:
-                cur = ENGINE_PHASE_ALIAS.get(name, cur)
-            if cur is not None:
-                st.set_phase(cur, engine_name=name, source="phase-line")
-            return kind
+            # ---- 引擎自己打的阶段名（比数字对照表更权威）----
+            if kind == "phase_line":
+                name = g["name"].lower()
+                cur = st.server["game_state"]
+                if cur is None or cur not in GAME_PHASE:
+                    cur = ENGINE_PHASE_ALIAS.get(name, cur)
+                if cur is not None:
+                    st.set_phase(cur, engine_name=name, source="phase-line")
+                matched_kind = kind
+                break
 
-        # ---- RCON 审计 ----
-        if kind == "rcon_cmd":
-            st.rcon_log.append({"at": time.time(), "cmd": g["cmd"]})
-            st.emit("rcon", "RCON 指令：%s" % g["cmd"], cmd=g["cmd"])
-            return kind
+            # ---- RCON 审计 ----
+            if kind == "rcon_cmd":
+                st.rcon_log.append({"at": time.time(), "cmd": g["cmd"]})
+                st.emit("rcon", "RCON 指令：%s" % g["cmd"], cmd=g["cmd"])
+                matched_kind = kind
+                break
 
-        if kind == "public_addr":
-            st.server["public_addr"] = "%s:%s" % (g["ip"], g["port"])
-            return kind
+            if kind == "public_addr":
+                st.server["public_addr"] = "%s:%s" % (g["ip"], g["port"])
+                matched_kind = kind
+                break
 
-        if kind in ("rcon_auth", "rcon_new", "new_client", "player_neterr",
-                    "pending_reject", "steam64", "server_matchmaking"):
-            return kind
+            if kind in ("rcon_auth", "rcon_new", "new_client", "player_neterr",
+                        "pending_reject", "steam64", "server_matchmaking"):
+                matched_kind = kind
+                break
 
-        return kind
-    return None
+            matched_kind = kind
+            break
+
+    # RCON 写网络 I/O 放在 st.lock 之外，避免阻塞其他线程读快照或死锁
+    if guard_push_job is not None:
+        rlink, pid, orig_val, nc, banned_snap = guard_push_job
+        resp = rlink.command('setpvar %s PlayerDeckContent %s' % (pid, nc))
+        with st.lock:
+            st.last_pushed[pid] = nc
+        audit('guard_push', {'room': st.container, 'player': pid,
+                             'removed': guard_filter(orig_val, {b['id'] for b in banned_snap},
+                                                     banned_names=UNIT_NAMES)['removed'],
+                             'resp': resp})
+    return matched_kind
 
 
 def _int(v):
@@ -1348,27 +1374,31 @@ def rcon_poller(container, st):
     st.rcon_link = link    # 保安回推复用这条常驻连接（T3）
     fails = 0
     while True:
-        txt = link.command("display_all_clients")
-        if txt is None:
-            fails += 1
-            if fails == 3:
-                print("[agent] %s RCON 查询连续失败（端口 %s），继续重试" % (container, cfg[0]),
-                      flush=True)
-            time.sleep(1.0 if fails < 3 else 3.0)
-            continue
-        if fails >= 3:
-            print("[agent] %s RCON 恢复正常" % container, flush=True)
-        fails = 0
-        # 服务器在打比赛时问勤一点，空闲时问慢一点，省 CPU
-        with st.lock:
-            st.rcon_online = parse_client_list(txt)
-            st.rcon_at = round(time.time(), 3)
-            busy = st.server["players_count"] > 0
-        check_empty_restart(st, time.time(), container_uptime(container),
-                            lambda r: op_restart([r], {}))   # T5：脏+空房5分钟→重启落盘
-        seed_roster(st)   # 首 poll 播种：长局快照同步，之后漂移只反映事件跟踪
-        reconcile(st)   # T6：日志名单 vs RCON 影子对账，差异入审计
-        time.sleep(RCON_POLL_BUSY if busy else RCON_POLL_IDLE)
+        try:
+            txt = link.command("display_all_clients")
+            if txt is None:
+                fails += 1
+                if fails == 3:
+                    print("[agent] %s RCON 查询连续失败（端口 %s），继续重试" % (container, cfg[0]),
+                          flush=True)
+                time.sleep(1.0 if fails < 3 else 3.0)
+                continue
+            if fails >= 3:
+                print("[agent] %s RCON 恢复正常" % container, flush=True)
+            fails = 0
+            # 服务器在打比赛时问勤一点，空闲时问慢一点，省 CPU
+            with st.lock:
+                st.rcon_online = parse_client_list(txt)
+                st.rcon_at = round(time.time(), 3)
+                busy = st.server["players_count"] > 0
+            check_empty_restart(st, time.time(), container_uptime(container),
+                                lambda r: op_restart([r], {}))   # T5：脏+空房5分钟→重启落盘
+            seed_roster(st)   # 首 poll 播种：长局快照同步，之后漂移只反映事件跟踪
+            reconcile(st)   # T6：日志名单 vs RCON 影子对账，差异入审计并自愈
+            time.sleep(RCON_POLL_BUSY if busy else RCON_POLL_IDLE)
+        except Exception as e:
+            print("[agent] %s rcon_poller 异常已恢复: %s" % (container, e), flush=True)
+            time.sleep(3.0)
 
 
 def discover_containers(image_filter):
@@ -1419,10 +1449,9 @@ def supervise(states, image_filter, tail, interval=15):
 
 
 def follow(container, tail, st, on_line=None):
-    """回扫历史重建状态，然后实时跟随。优先直读文件，不行才起 docker 子进程。"""
-    # 在线名单以 RCON 为准，日志只负责地图/阶段/阵营/等级这些 RCON 拿不到的东西
-    threading.Thread(target=rcon_poller, args=(container, st), daemon=True).start()
+    """回扫历史重建状态，然后实时跟随。先完成历史回扫再起 RCON 轮询，防止历史回放冲掉首轮播种。"""
     backfill(container, tail, st)
+    threading.Thread(target=rcon_poller, args=(container, st), daemon=True).start()
     info = container_info(container)
     path = info.get("log_path")
     if path and os.path.exists(path):
@@ -1861,7 +1890,7 @@ def validate_guard_entry(entry, names):
         return False, 'banned 必须是数组'
     seen = set()
     for b in banned:
-        if not isinstance(b, dict) or not isinstance(b.get('id'), int) or not isinstance(b.get('name'), str):
+        if not isinstance(b, dict) or not isinstance(b.get('id'), int) or isinstance(b.get('id'), bool) or not isinstance(b.get('name'), str):
             return False, '条目格式错误'
         if b['id'] in seen:
             return False, '重复 id'
@@ -2051,16 +2080,28 @@ def op_ban(rooms, ids, hours, states):
     return results, end
 
 
-def op_ban_sync(rooms, add_ids=None, hours=24, remove_ids=None, states=None, merge_all=True):
+def op_ban_sync(rooms, add_ids=None, hours=24, remove_ids=None, states=None, merge_all=True, add_map=None):
     """多房封禁清洗与全量重写：
     - merge_all=True：读取所有目标房间的 banned_clients.ini，合法条目取最大到期时间合并，
-      剥离注释/非法行/过期条目并钳制 int32 溢出，应用增删后将同一份完整名单原子写回每个房间。
+      剥离注释/非法行/过期条目并钳制 int32 溢出，应用增删（含精确时间戳 add_map）后原子写回每个房间。
     - merge_all=False：每个房间各自独立读取清洗并应用增删，互不串房。
     """
     now = int(time.time())
     end = clamp_ban_ts(now + int(round(float(hours) * 3600))) if add_ids else 0
     add_list = [str(i) for i in (add_ids or [])]
     rem_set = {str(i) for i in (remove_ids or [])}
+    extra_map = {}
+    if isinstance(add_map, dict):
+        for k, v in add_map.items():
+            sk = str(k).strip()
+            if not sk or not sk.isdigit() or sk in rem_set:
+                continue
+            try:
+                ts = clamp_ban_ts(int(float(v)))
+            except Exception:
+                continue
+            if ts > now:
+                extra_map[sk] = ts
     states = states or {}
 
     expired_pruned = 0
@@ -2105,6 +2146,9 @@ def op_ban_sync(rooms, add_ids=None, hours=24, remove_ids=None, states=None, mer
         for pid in add_list:
             if pid not in merged or end > int(merged[pid]):
                 merged[pid] = str(end)
+        for pid, ts in extra_map.items():
+            if pid not in merged or ts > int(merged[pid]):
+                merged[pid] = str(ts)
         for pid in rem_set:
             merged.pop(pid, None)
         payload = render_ban_file(merged)
@@ -2126,6 +2170,9 @@ def op_ban_sync(rooms, add_ids=None, hours=24, remove_ids=None, states=None, mer
             for pid in add_list:
                 if pid not in cur or end > int(cur[pid]):
                     cur[pid] = str(end)
+            for pid, ts in extra_map.items():
+                if pid not in cur or ts > int(cur[pid]):
+                    cur[pid] = str(ts)
             for pid in rem_set:
                 cur.pop(pid, None)
             seen_pids.update(cur.keys())
@@ -2144,6 +2191,7 @@ def op_ban_sync(rooms, add_ids=None, hours=24, remove_ids=None, states=None, mer
         "comments_stripped": comments_stripped,
         "end_timestamp": end,
         "merge_all": bool(merge_all),
+        "add_map_applied": bool(extra_map),
         "results": results,
     }
 
@@ -2350,8 +2398,8 @@ def restart_allowed(now):
     return True
 
 
-def start_health_thread(bind, port, states):
-    """T7/自愈：30s 自连自身端口做完整 TLS 握手+GET /health（抓 accept 卡死）；
+def start_health_thread(bind, port, states, use_tls=True):
+    """T7/自愈：30s 自连自身端口做完整 TLS/HTTP 握手+GET /health（抓 accept 卡死）；
     连续 2 次失败→审计+自杀交 systemd 拉起；每小时≤3 次。"""
     import ssl as _ssl
     probe_host = "127.0.0.1" if bind in ("0.0.0.0", "", "::") else bind
@@ -2361,14 +2409,19 @@ def start_health_thread(bind, port, states):
             time.sleep(30)
             ok = False
             try:
-                ctx = _ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = _ssl.CERT_NONE
+                req = ("GET /health HTTP/1.0" + chr(13) + chr(10) + "Host: warno" + chr(13) + chr(10) + chr(13) + chr(10)).encode()
                 with socket.create_connection((probe_host, port), timeout=5) as raw:
                     raw.settimeout(5)
-                    with ctx.wrap_socket(raw, server_hostname=probe_host) as tls:
-                        tls.sendall(("GET /health HTTP/1.0" + chr(13) + chr(10) + "Host: warno" + chr(13) + chr(10) + chr(13) + chr(10)).encode())
-                        ok = b"200" in tls.recv(400)
+                    if use_tls:
+                        ctx = _ssl.create_default_context()
+                        ctx.check_hostname = False
+                        ctx.verify_mode = _ssl.CERT_NONE
+                        with ctx.wrap_socket(raw, server_hostname=probe_host) as tls:
+                            tls.sendall(req)
+                            ok = b"200" in tls.recv(400)
+                    else:
+                        raw.sendall(req)
+                        ok = b"200" in raw.recv(400)
             except Exception:
                 ok = False
             HEALTH["selfprobe_ok"] = ok
@@ -2386,8 +2439,9 @@ def start_health_thread(bind, port, states):
 
 
 def log_online(st):
-    """T6：日志事件驱动的在线集合（join/leave 配对）。"""
-    return {pid for pid, p in st.players.items() if p.get("online")}
+    """T6：日志事件驱动的在线集合（join/leave 配对，线程安全）。"""
+    with st.lock:
+        return {pid for pid, p in st.players.items() if p.get("online")}
 
 
 def reconcile(st):
@@ -2397,23 +2451,23 @@ def reconcile(st):
     仅同一玩家连续两轮都在差异集合里，才视为真正漂移：记入 roster_mismatches，
     并把日志侧 online 状态自动对齐回 RCON 权威名单，彻底杜绝幽灵玩家或漏人长期残留。
     """
-    if st.rcon_online is None:
-        return []
-    lo = log_online(st)
-    ro_map = {str(i): nm for i, nm in st.rcon_online}
-    ro = set(ro_map.keys())
-    diff = lo ^ ro
-    prev = getattr(st, "_pending_mismatch", set())
-    if not diff:
-        st._pending_mismatch = set()
-        return []
-    confirmed = diff & prev
-    st._pending_mismatch = set(diff)
-    if not confirmed:
-        return []
-    log_only = sorted((lo - ro) & confirmed)
-    rcon_only = sorted((ro - lo) & confirmed)
     with st.lock:
+        if st.rcon_online is None:
+            return []
+        lo = {pid for pid, p in st.players.items() if p.get("online")}
+        ro_map = {str(i): nm for i, nm in st.rcon_online}
+        ro = set(ro_map.keys())
+        diff = lo ^ ro
+        prev = getattr(st, "_pending_mismatch", set())
+        if not diff:
+            st._pending_mismatch = set()
+            return []
+        confirmed = diff & prev
+        st._pending_mismatch = set(diff)
+        if not confirmed:
+            return []
+        log_only = sorted((lo - ro) & confirmed)
+        rcon_only = sorted((ro - lo) & confirmed)
         now = time.time()
         for pid in log_only:
             p = st.players.get(pid)
@@ -2430,9 +2484,9 @@ def reconcile(st):
                     p["original_name"] = nm
                 if not p.get("name"):
                     p["name"] = nm
-    # 已自动纠偏的 pid 移出待确认集合，避免下一轮重复计数
-    st._pending_mismatch -= confirmed
-    st.roster_mismatches += 1
+        # 已自动纠偏的 pid 移出待确认集合，避免下一轮重复计数
+        st._pending_mismatch -= confirmed
+        st.roster_mismatches += 1
     audit('roster_mismatch', {'room': st.container,
                               'log_only': log_only,
                               'rcon_only': rcon_only,
@@ -2782,9 +2836,10 @@ class Handler(BaseHTTPRequestHandler):
             if not (0 < hours <= 1000000):
                 return self._send({"ok": False, "error": "hours 超出范围(0, 1000000]"}, 400)
             merge_all = bool(body.get("merge_all", True))
+            add_map = body.get("add_map") if isinstance(body.get("add_map"), dict) else None
             res = op_ban_sync(
                 rooms, add_ids=add_ids, hours=hours,
-                remove_ids=remove_ids, states=states, merge_all=merge_all,
+                remove_ids=remove_ids, states=states, merge_all=merge_all, add_map=add_map,
             )
             audit("ban_sync", {"from": who, "rooms": rooms, "add_ids": add_ids,
                                "remove_ids": remove_ids, "hours": hours,
@@ -2818,16 +2873,9 @@ class Handler(BaseHTTPRequestHandler):
                                "result": res, "note": "改完要重启房间才生效"},
                               200 if res.get("ok") else 400)
 
-        # ---- 改设置并写回 variables.ini（重启后依然生效）----
+        # ---- BUG-022 铁律：严禁通过采集器写 variables.ini，所有参数改走 RCON setsvar ----
         if path == "/vars":
-            room = body.get("room")
-            if not isinstance(room, str) or room not in states:
-                return self._send({"ok": False, "error": "room 未知"}, 400)
-            res = op_vars(room, body.get("entries"), states)
-            audit("vars", {"from": who, "room": room, "entries": body.get("entries"),
-                           "result": res})
-            return self._send({"ok": bool(res.get("ok")), "action": "vars",
-                               "result": res}, 200 if res.get("ok") else 400)
+            return self._send({"ok": False, "error": "安全红线(BUG-022)：已禁用写入 variables.ini，请改用 RCON setsvar"}, 410)
 
         # ---- 转发一条 RCON 命令 ----
         # 为什么要这个：程序本来是从客户端直连 RCON 的，一条命令要 3 个来回
@@ -2841,11 +2889,12 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(cmd, str) or not cmd.strip():
                 return self._send({"ok": False, "error": "command 不能为空"}, 400)
             cmd = cmd.strip()
-            if len(cmd) > 400:
-                return self._send({"ok": False, "error": "命令太长"}, 400)
-            if ("\n" in cmd) or ("\r" in cmd):
-                return self._send({"ok": False, "error": "命令不能有换行"}, 400)
+            if ("\n" in cmd) or ("\r" in cmd) or ("\x00" in cmd):
+                return self._send({"ok": False, "error": "命令不能有换行或空字符"}, 400)
             head = cmd.split(" ", 1)[0].lower()
+            max_len = 2048 if head == "setpvar" else 400
+            if len(cmd) > max_len:
+                return self._send({"ok": False, "error": "命令太长（上限 %d 字符）" % max_len}, 400)
             if head not in RCON_READONLY and not WRITE_ENABLED:
                 return self._send({"ok": False, "error":
                                    "这条命令要改服务器状态，需要采集器以 --allow-write 启动。"
@@ -3015,7 +3064,7 @@ def serve(states, bind, port, token, cert="", key=""):
           flush=True)
     print("", flush=True)
     start_mem_thread(states)
-    start_health_thread(bind, port, states)
+    start_health_thread(bind, port, states, use_tls=bool(cert and key))
     srv.serve_forever()
 
 

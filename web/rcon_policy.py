@@ -68,7 +68,10 @@ def build_ban_cmd(player_id, hours):
     pid = str(player_id or "").strip()
     if not VALID_PID_RE.match(pid):
         raise ValueError("玩家 ID 不合法: %r" % (player_id,))
-    h = float(hours)
+    try:
+        h = float(hours)
+    except (TypeError, ValueError):
+        raise ValueError("封禁时长必须是数字")
     if not (0 < h <= 1000000):
         raise ValueError("封禁时长超出范围 (0, 1000000]")
     # WARNO RCON ban 单位为小时（整数），且到期时间戳不能超过 int32 上限（BUG-015）
@@ -88,7 +91,12 @@ def build_switch_side_cmd(player_id, alliance):
     pid = str(player_id or "").strip()
     if not VALID_PID_RE.match(pid):
         raise ValueError("玩家 ID 不合法: %r" % (player_id,))
-    a = int(alliance)
+    if isinstance(alliance, bool):
+        raise ValueError("阵营值只能是 0（蓝方）或 1（红方）")
+    try:
+        a = int(alliance)
+    except (TypeError, ValueError):
+        raise ValueError("阵营值只能是 0（蓝方）或 1（红方）")
     if a not in (0, 1):
         raise ValueError("阵营值只能是 0（蓝方）或 1（红方）")
     return "setpvar %s PlayerAlliance %d" % (pid, a)
@@ -99,9 +107,11 @@ def build_rename_cmd(player_id, new_name):
     if not VALID_PID_RE.match(pid):
         raise ValueError("玩家 ID 不合法: %r" % (player_id,))
     name = str(new_name or "").strip()
-    if not name or len(name) > 40 or ("\n" in name) or ("\r" in name):
-        raise ValueError("新名字不合法（1-40 字符，不能换行）")
+    if not name or len(name) > 40 or any(ord(ch) < 32 for ch in name):
+        raise ValueError("新名字不合法（1-40 字符，不能包含控制字符或换行）")
     inner = name[1:-1] if (len(name) >= 2 and name.startswith("[") and name.endswith("]")) else name
+    if not inner.strip():
+        raise ValueError("新名字不能为空")
     if "[" in inner or "]" in inner:
         raise ValueError("新名字不能包含方括号 [ 或 ]（会触发 RCON 语法截断）")
     if " " in name and not (name.startswith("[") and name.endswith("]")):
@@ -126,12 +136,16 @@ def build_setsvar_cmd(key, value):
     if not VALID_SVAR_RE.match(k):
         raise ValueError("服务器变量名不合法: %r" % (key,))
     v = "" if value is None else str(value).strip()
-    if ("\n" in v) or ("\r" in v):
-        raise ValueError("变量值不能包含换行")
+    if any(ord(ch) < 32 for ch in v):
+        raise ValueError("变量值不能包含换行或控制字符")
+    if len(v) > 350:
+        raise ValueError("变量值过长（上限 350 字符）")
     if not v:
         # 例如清除密码：setsvar Password
         return "setsvar %s" % k
     inner = v[1:-1] if (len(v) >= 2 and v.startswith("[") and v.endswith("]")) else v
+    if not inner.strip():
+        return "setsvar %s" % k
     if "[" in inner or "]" in inner:
         raise ValueError("变量值不能包含方括号 [ 或 ]（会触发 RCON 语法截断）")
     if " " in v and not (v.startswith("[") and v.endswith("]")):

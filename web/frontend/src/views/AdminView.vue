@@ -12,6 +12,7 @@ const subTab = ref<"users" | "audit" | "snapshots" | "traffic">("users");
 
 const users = ref<UserInfo[]>([]);
 const userModalOpen = ref(false);
+const userSaving = ref(false);
 const editingUsername = ref<string | null>(null);
 const form = reactive({
   username: "",
@@ -211,6 +212,8 @@ function toggleRoomScope(c: string) {
 }
 
 async function saveUser() {
+  if (userSaving.value) return;
+  userSaving.value = true;
   const allowed_rooms = form.allRooms ? ["*"] : form.selectedRooms;
   try {
     if (!editingUsername.value) {
@@ -240,6 +243,8 @@ async function saveUser() {
     await loadUsers();
   } catch (e: any) {
     toast(e?.message || "保存账号失败", "error");
+  } finally {
+    userSaving.value = false;
   }
 }
 
@@ -666,8 +671,8 @@ onUnmounted(() => {
                 <td class="px-4 py-2.5 text-right">
                   <button
                     type="button"
-                    :disabled="rollbackBusyId === s.id"
-                    class="btn-tactile inline-flex items-center gap-1 rounded-lg bg-[var(--warn-soft)] hover:bg-[var(--warn)] text-[var(--warn)] hover:text-white px-2.5 py-1 text-xs font-medium cursor-pointer transition disabled:opacity-50"
+                    :disabled="rollbackBusyId !== null"
+                    class="btn-tactile inline-flex items-center gap-1 rounded-lg bg-[var(--warn-soft)] hover:bg-[var(--cta-bg)] text-[var(--warn)] hover:text-[var(--cta-fg)] px-2.5 py-1 text-xs font-medium cursor-pointer transition disabled:opacity-50"
                     @click="doRollbackSnapshot(s)"
                   >
                     <RotateCcw class="w-3 h-3" :class="rollbackBusyId === s.id ? 'animate-spin' : ''" />
@@ -835,10 +840,11 @@ onUnmounted(() => {
           </button>
           <button
             type="button"
-            class="rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer"
+            :disabled="userSaving"
+            class="rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer disabled:opacity-50"
             @click="saveUser"
           >
-            保存账号
+            {{ userSaving ? "保存中..." : "保存账号" }}
           </button>
         </div>
       </div>

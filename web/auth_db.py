@@ -209,6 +209,22 @@ class LoginRateLimiter(object):
         self._lock = threading.Lock()
         self._fails = {}      # key -> deque[timestamps]
         self._locked_until = {}  # key -> epoch
+        self._last_gc = 0.0
+
+    def _gc_locked(self, now):
+        if now - self._last_gc < 300.0 and len(self._fails) < 2048 and len(self._locked_until) < 2048:
+            return
+        self._last_gc = now
+        cutoff = now - self.window_s
+        for k in list(self._fails.keys()):
+            dq = self._fails[k]
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if not dq:
+                self._fails.pop(k, None)
+        for k in list(self._locked_until.keys()):
+            if self._locked_until[k] <= now:
+                self._locked_until.pop(k, None)
 
     def _keys(self, ip, username):
         return ("ip:" + str(ip or ""), "user:" + str(username or "").lower())
@@ -227,6 +243,7 @@ class LoginRateLimiter(object):
     def record_failure(self, ip, username, now=None):
         now = time.time() if now is None else float(now)
         with self._lock:
+            self._gc_locked(now)
             for k in self._keys(ip, username):
                 dq = self._fails.setdefault(k, deque())
                 cutoff = now - self.window_s
@@ -239,6 +256,7 @@ class LoginRateLimiter(object):
 
     def record_success(self, ip, username):
         with self._lock:
+            self._gc_locked(time.time())
             for k in self._keys(ip, username):
                 self._fails.pop(k, None)
                 self._locked_until.pop(k, None)
@@ -487,7 +505,7 @@ class AuthDB(object):
             new_enabled = cur["enabled"] if enabled is None else bool(enabled)
 
             # 保护底线：不允许禁用或降级最后一个启用的超级管理员
-            if cur["role"] == "superadmin" and (new_role != "superadmin" or not new_enabled):
+            if cur["role"] == "superadmin" and cur["enabled"] and (new_role != "superadmin" or not new_enabled):
                 active_sa = self._conn.execute(
                     "SELECT COUNT(*) FROM users WHERE role='superadmin' AND enabled=1"
                 ).fetchone()[0]
@@ -529,7 +547,7 @@ class AuthDB(object):
             cur = self.get_user(username)
             if cur is None:
                 raise KeyError("账号不存在: %s" % username)
-            if cur["role"] == "superadmin":
+            if cur["role"] == "superadmin" and cur["enabled"]:
                 sa_cnt = self._conn.execute(
                     "SELECT COUNT(*) FROM users WHERE role='superadmin' AND enabled=1"
                 ).fetchone()[0]
@@ -584,7 +602,7 @@ class AuthDB(object):
             self.log_audit(username, user["role"], ip, "login", ok=True, result="登录成功")
             return {"ok": True, "token": raw_token, "expires_at": exp, "user": user}
 
-    def verify_session(self, raw_token, now=None):
+    def verify_session(self, raw_token, now=None, touch=True):
         """校验会话令牌，有效则返回最新 user dict（含最新权限），否则返回 None。"""
         if not raw_token or not isinstance(raw_token, str):
             return None
@@ -592,7 +610,7 @@ class AuthDB(object):
         th = hash_token(raw_token)
         with self._lock:
             srow = self._conn.execute(
-                "SELECT username, expires_at, revoked FROM sessions WHERE token_hash=?",
+                "SELECT username, expires_at, last_seen_at, revoked FROM sessions WHERE token_hash=?",
                 (th,),
             ).fetchone()
             if srow is None or srow["revoked"] or srow["expires_at"] <= now:
@@ -600,10 +618,12 @@ class AuthDB(object):
             user = self.get_user(srow["username"])
             if user is None or not user["enabled"]:
                 return None
-            self._conn.execute(
-                "UPDATE sessions SET last_seen_at=? WHERE token_hash=?", (now, th)
-            )
-            self._conn.commit()
+            # 节流写入 last_seen_at（每 60s 最多写一次，SSE 轮询传 touch=False 零写放大）
+            if touch and (now - float(srow["last_seen_at"] or 0.0) >= 60.0):
+                self._conn.execute(
+                    "UPDATE sessions SET last_seen_at=? WHERE token_hash=?", (now, th)
+                )
+                self._conn.commit()
             return user
 
     def revoke_session(self, raw_token):
@@ -903,11 +923,13 @@ class AuthDB(object):
                 last = str(prof.get("last_name") or snap.get("name") or orig)[:80]
                 steam = str(prof.get("steam_id") or snap.get("steam_id") or snap.get("steam64") or "")[:32]
                 existing = self._conn.execute(
-                    "SELECT rooms_json, reason FROM ban_records WHERE player_id=?",
+                    "SELECT rooms_json, reason, expires_at, scope FROM ban_records WHERE player_id=?",
                     (pid,),
                 ).fetchone()
                 merged_rooms = list(rooms_list)
                 eff_reason = clean_reason
+                eff_expires = int(expires_at or 0)
+                eff_scope = clean_scope
                 if existing is not None:
                     try:
                         prev_rooms = json.loads(existing["rooms_json"] or "[]")
@@ -918,6 +940,11 @@ class AuthDB(object):
                             merged_rooms.append(r)
                     if not eff_reason:
                         eff_reason = existing["reason"] or ""
+                    prev_exp = int(existing["expires_at"] or 0)
+                    if prev_exp > now and prev_exp > eff_expires:
+                        eff_expires = prev_exp
+                    if existing["scope"] == "global" or len(merged_rooms) > 1:
+                        eff_scope = "global"
                 self._conn.execute(
                     """INSERT INTO ban_records
                        (player_id, original_name, last_name, steam_id, reason,
@@ -934,7 +961,7 @@ class AuthDB(object):
                          scope=excluded.scope,
                          rooms_json=excluded.rooms_json""",
                     (pid, orig, last, steam, eff_reason, clean_by, now,
-                     int(expires_at or 0), clean_scope, json.dumps(merged_rooms, ensure_ascii=False)),
+                     eff_expires, eff_scope, json.dumps(merged_rooms, ensure_ascii=False)),
                 )
             self._conn.commit()
 
@@ -1162,6 +1189,8 @@ class AuthDB(object):
                 "allowed_rooms": normalize_rooms(item.get("allowed_rooms"), role=role),
                 "enabled": bool(item.get("enabled", True)),
             }
+        if not snap_by_name:
+            raise ValueError("快照中不包含任何有效账号条目")
 
         now = time.time()
         restored = 0

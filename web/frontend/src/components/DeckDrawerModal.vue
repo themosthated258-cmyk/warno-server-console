@@ -268,7 +268,7 @@ function resetDraft() {
   }
 }
 
-async function onSwitchDivision(newDivId: number) {
+async function onSwitchDivision(newDivId: number, selectEl?: HTMLSelectElement) {
   if (newDivId === draftDivision.value) return;
   if (
     draftCards.value.length > 0 &&
@@ -279,6 +279,7 @@ async function onSwitchDivision(newDivId: number) {
       danger: true,
     }))
   ) {
+    if (selectEl) selectEl.value = String(draftDivision.value ?? "");
     return;
   }
   loading.value = true;
@@ -293,6 +294,7 @@ async function onSwitchDivision(newDivId: number) {
     previewCode.value = "";
     editErrors.value = [];
   } catch (e: any) {
+    if (selectEl) selectEl.value = String(draftDivision.value ?? "");
     toast(e?.message || "加载师规则失败", "error");
   } finally {
     loading.value = false;
@@ -516,7 +518,7 @@ async function importPastedCode() {
       const catRes = await api.divisionCatalog(dec.division);
       catalog.value = catRes.division;
     }
-    decoded.value = dec;
+    // 保留 decoded 为玩家当前线上卡组，确保点击「还原」仍能回到线上版本
     draftDivision.value = dec.division;
     draftCards.value = dec.cards.map((c) => ({
       key: cardKeySeq++,
@@ -581,10 +583,15 @@ watch(
   { immediate: true }
 );
 
+function closePasteModal() {
+  if (pasteBusy.value) return;
+  showPasteModal.value = false;
+}
+
 function onKeydown(e: KeyboardEvent) {
   if (e.key !== "Escape" || confirmDialog.value) return;
   if (showPasteModal.value) {
-    showPasteModal.value = false;
+    closePasteModal();
   } else if (pickerPendingUnit.value) {
     pickerPendingUnit.value = null;
   } else if (pickerCategory.value) {
@@ -653,7 +660,7 @@ onUnmounted(() => {
               v-if="canEdit && divisions.length"
               :value="draftDivision"
               class="surface-control rounded-lg px-2.5 py-1 text-xs text-[var(--ink)] focus:outline-none max-w-[320px]"
-              @change="onSwitchDivision(Number(($event.target as HTMLSelectElement).value))"
+              @change="onSwitchDivision(Number(($event.target as HTMLSelectElement).value), $event.target as HTMLSelectElement)"
             >
               <option v-for="d in divisions" :key="d.id" :value="d.id">
                 [{{ d.coal_label }}] {{ d.zh }} ({{ d.name }})
@@ -1309,7 +1316,7 @@ onUnmounted(() => {
     <div
       v-if="showPasteModal && canEdit"
       class="modal-backdrop fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
-      @click.self="showPasteModal = false"
+      @click.self="closePasteModal"
     >
       <div class="modal-panel surface-card w-full max-w-lg rounded-2xl p-6 space-y-4">
         <div class="flex items-center justify-between">
@@ -1319,8 +1326,9 @@ onUnmounted(() => {
           </h3>
           <button
             type="button"
-            class="rounded-lg p-1 text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
-            @click="showPasteModal = false"
+            :disabled="pasteBusy"
+            class="rounded-lg p-1 text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer disabled:opacity-40"
+            @click="closePasteModal"
           >
             <X class="w-4 h-4" />
           </button>
@@ -1340,8 +1348,9 @@ onUnmounted(() => {
         <div class="flex flex-wrap items-center justify-end gap-2">
           <button
             type="button"
-            class="surface-control rounded-lg px-3.5 py-2 text-xs text-[var(--ink-2)] cursor-pointer"
-            @click="showPasteModal = false"
+            :disabled="pasteBusy"
+            class="surface-control rounded-lg px-3.5 py-2 text-xs text-[var(--ink-2)] cursor-pointer disabled:opacity-40"
+            @click="closePasteModal"
           >
             取消
           </button>

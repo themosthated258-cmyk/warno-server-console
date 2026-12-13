@@ -296,38 +296,61 @@ async function loadRoomRconHistory(room: string) {
   }
 }
 
+function resetSessionState() {
+  resolveConfirm(false);
+  stopRealtime();
+  user.value = null;
+  activeTab.value = "rooms";
+  selectedRoomContainer.value = "";
+  pendingPlayerFocus.value = "";
+  roomPasswords.value = {};
+  rconLogsByRoom.value = {};
+  state.value = {
+    seq: 0,
+    sites: {},
+    status: {},
+    updated_at: null,
+    data_version: "v1",
+    log: [],
+    needSnapshot: false,
+  };
+}
+
+function applyEventSideEffects(ev: Ev) {
+  if (ev.kind === "room_password" && ev.room) {
+    setLocalRoomPassword(ev.room, ev.password || "");
+  }
+  if (ev.kind === "rcon_log") {
+    appendRoomRconLog({
+      at: ev.at,
+      room: ev.room || "",
+      username: ev.username || "",
+      source: ev.source || "action",
+      command: ev.command || "",
+      reply: ev.reply || "",
+      ok: ev.ok !== false,
+    });
+  }
+  if (ev.kind === "data_version") {
+    toast(`游戏数据已热更新（${ev.data_version}），缓存已刷新`, "info");
+    loadMetaCaches(true);
+  }
+}
+
 function handleIncomingEvent(raw: string) {
   try {
     const ev = JSON.parse(raw) as Ev;
     lastHeartbeatAt.value = Date.now();
     if ((ev as any).kind === "auth_revoked") {
       if (authEnabled.value && user.value) {
-        user.value = null;
-        stopRealtime();
+        resetSessionState();
         toast("账号会话已失效或权限已变更，请重新登录", "error");
       }
       return;
     }
     if (ev.kind === "ping") return;
-    if (ev.kind === "room_password" && ev.room) {
-      setLocalRoomPassword(ev.room, ev.password || "");
-    }
-    if (ev.kind === "rcon_log") {
-      appendRoomRconLog({
-        at: ev.at,
-        room: ev.room || "",
-        username: ev.username || "",
-        source: ev.source || "action",
-        command: ev.command || "",
-        reply: ev.reply || "",
-        ok: ev.ok !== false,
-      });
-    }
+    applyEventSideEffects(ev);
     state.value = applyEvent(state.value, ev);
-    if (ev.kind === "data_version") {
-      toast(`游戏数据已热更新（${ev.data_version}），缓存已刷新`, "info");
-      loadMetaCaches(true);
-    }
     if (state.value.needSnapshot) {
       fetchSnapshot().catch(() => {});
     }
@@ -347,17 +370,8 @@ function startPollingFallback() {
         state.value = { ...fromSnapshot(res.snapshot), log: state.value.log };
       } else if (Array.isArray(res.events)) {
         for (const ev of res.events) {
-          if (ev?.kind === "rcon_log") {
-            appendRoomRconLog({
-              at: ev.at,
-              room: ev.room || "",
-              username: ev.username || "",
-              source: ev.source || "action",
-              command: ev.command || "",
-              reply: ev.reply || "",
-              ok: ev.ok !== false,
-            });
-          }
+          if (!ev) continue;
+          applyEventSideEffects(ev);
           state.value = applyEvent(state.value, ev);
         }
       }
@@ -472,8 +486,7 @@ async function bootstrap() {
   authLoading.value = true;
   setUnauthorizedHandler(() => {
     if (authEnabled.value && user.value) {
-      user.value = null;
-      stopRealtime();
+      resetSessionState();
       toast("登录会话已失效，请重新登录", "error");
     }
   });
@@ -503,14 +516,12 @@ async function login(username: string, password: string) {
 }
 
 async function logout() {
-  stopRealtime();
+  resetSessionState();
   try {
     await api.logout();
   } catch {
     // ignore
   }
-  user.value = null;
-  activeTab.value = "rooms";
   toast("已退出登录", "info");
 }
 

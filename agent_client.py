@@ -17,7 +17,7 @@ import time
 from urllib.parse import urlparse, quote
 
 
-class AgentError(Exception):
+class AgentError(RuntimeError):
     pass
 
 
@@ -169,14 +169,17 @@ class AgentClient(object):
     def unban(self, rooms, ids):
         return self._post("/unban", {"rooms": list(rooms), "ids": list(ids)})
 
-    def ban_sync(self, rooms, add_ids=None, hours=24, remove_ids=None, merge_all=True):
-        return self._post("/ban-sync", {
+    def ban_sync(self, rooms, add_ids=None, hours=24, remove_ids=None, merge_all=True, add_map=None):
+        body = {
             "rooms": list(rooms),
             "add_ids": list(add_ids or []),
             "remove_ids": list(remove_ids or []),
             "hours": float(hours),
             "merge_all": bool(merge_all),
-        })
+        }
+        if isinstance(add_map, dict) and add_map:
+            body["add_map"] = {str(k): int(v) for k, v in add_map.items()}
+        return self._post("/ban-sync", body)
 
     def set_deckguard(self, room, enabled, banned):
         return self._post("/deckguard", {"container": room, "enabled": enabled,

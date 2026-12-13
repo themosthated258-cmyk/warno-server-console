@@ -19,6 +19,7 @@ import argparse
 import base64
 import hashlib
 import http.cookies
+import ipaddress
 import json
 import os
 import re
@@ -383,13 +384,14 @@ class Store(object):
                 "data_version": self.data_version,
             }
 
-    def events_after(self, since, allowed_rooms=None):
-        """返回序号大于 since 的事件，以及「这些事件是否还完整保留着」。"""
+    def events_after_with_seq(self, since, allowed_rooms=None):
+        """原子返回 (序号大于 since 的事件, 是否完整, 加锁时的最新 seq)。"""
         with self.cond:
-            if since > self.seq:
+            cur_seq = self.seq
+            if since > cur_seq:
                 # 服务端重启后 seq 重新归零，客户端游标大于当前 seq 时必须下发全量快照自愈
-                return [], False
-            if self.seq and len(self.events) >= self.ring_size > 0 and self.events:
+                return [], False, cur_seq
+            if cur_seq and len(self.events) >= self.ring_size > 0 and self.events:
                 oldest = self.events[0]["seq"]
                 complete = since >= oldest - 1
             else:
@@ -399,7 +401,12 @@ class Store(object):
                 if e["seq"] > since
                 and (not e.get("room") or _allow_room(e["room"], allowed_rooms))
             ]
-            return evs, complete
+            return evs, complete, cur_seq
+
+    def events_after(self, since, allowed_rooms=None):
+        """返回序号大于 since 的事件，以及「这些事件是否还完整保留着」。"""
+        evs, complete, _ = self.events_after_with_seq(since, allowed_rooms=allowed_rooms)
+        return evs, complete
 
     def wait_for(self, since, timeout):
         """等到有比 since 更新的事件为止；超时返回 None。"""
@@ -438,6 +445,7 @@ class Handler(BaseHTTPRequestHandler):
     deck_engine = None      # DeckEngine 实例
     traffic = None          # TrafficMeter 实例
     cookie_secure = False
+    trust_proxy = "cloudflare"  # cloudflare / nginx / none
     max_sse_total = 128
     max_sse_per_user = 8
     _sse_lock = threading.Lock()
@@ -448,15 +456,18 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _client_ip(self):
-        # 仅来自本机回环（cloudflared / Nginx）时才信任透传头：优先 CF-Connecting-IP，其次 X-Real-IP
+        # 仅来自本机回环且按 --trust-proxy 指定模式时才读取透传头，并严格校验 IP 合法性
         peer = self.address_string()
         if peer in ("127.0.0.1", "::1"):
-            cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()[:64]
-            if cf_ip:
-                return cf_ip
-            real = (self.headers.get("X-Real-IP") or "").strip()[:64]
-            if real:
-                return real
+            mode = (self.trust_proxy or "cloudflare").lower()
+            hdr_name = "CF-Connecting-IP" if mode == "cloudflare" else ("X-Real-IP" if mode == "nginx" else "")
+            if hdr_name:
+                raw = (self.headers.get(hdr_name) or "").strip()[:64]
+                if raw:
+                    try:
+                        return str(ipaddress.ip_address(raw))
+                    except ValueError:
+                        pass
         return peer
 
     def _cookie_token(self):
@@ -622,10 +633,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             rooms_scope = user["allowed_rooms"] if user else None
             since = _int((query.get("since") or ["0"])[0])
-            events, complete = self.store.events_after(since, allowed_rooms=rooms_scope)
+            events, complete, locked_seq = self.store.events_after_with_seq(since, allowed_rooms=rooms_scope)
             events = self._filter_events_for_user(events, user)
             if complete:
-                return self._json({"ok": True, "events": events, "last_seq": self.store.seq}, user=user)
+                return self._json({"ok": True, "events": events, "last_seq": locked_seq}, user=user)
             snap = self.store.snapshot(allowed_rooms=rooms_scope)
             return self._json({"ok": True, "snapshot": snap, "last_seq": snap["seq"]}, user=user)
 
@@ -926,14 +937,7 @@ class Handler(BaseHTTPRequestHandler):
             body, jerr = self._read_json()
             if jerr:
                 return self._json({"ok": False, "error": jerr[0]}, jerr[1], user=user)
-            try:
-                self.auth_db.save_snapshot(
-                    "users", self.auth_db.export_users_snapshot(),
-                    label="新建账号 %s 前自动快照" % (body.get("username") or ""),
-                    created_by=user["username"], auto=True,
-                )
-            except Exception:
-                pass
+            pre_snap = self.auth_db.export_users_snapshot()
             try:
                 created = self.auth_db.create_user(
                     username=body.get("username"),
@@ -947,6 +951,14 @@ class Handler(BaseHTTPRequestHandler):
                 )
             except ValueError as e:
                 return self._json({"ok": False, "error": str(e)}, 400, user=user)
+            try:
+                self.auth_db.save_snapshot(
+                    "users", pre_snap,
+                    label="新建账号 %s 前自动快照" % created["username"],
+                    created_by=user["username"], auto=True,
+                )
+            except Exception:
+                pass
             self.auth_db.log_audit(
                 user["username"], user["role"], self._client_ip(),
                 "user_create", target=created["username"],
@@ -1191,13 +1203,21 @@ class Handler(BaseHTTPRequestHandler):
 
             if action == "ban":
                 raw_ids = body.get("player_ids")
+                if raw_ids is not None and not isinstance(raw_ids, list):
+                    return self._json({"ok": False, "error": "player_ids 必须是数组"}, 400, user=user)
                 if isinstance(raw_ids, list) and raw_ids:
                     pids = [str(x).strip() for x in raw_ids if str(x).strip()]
                 else:
                     pid = str(body.get("player_id") or "").strip()
                     pids = [pid] if pid else []
                 hours = body.get("hours")
-                persist_rooms = body.get("rooms") or [room]
+                raw_rooms = body.get("rooms")
+                if raw_rooms is None:
+                    persist_rooms = [room]
+                elif isinstance(raw_rooms, list) and raw_rooms and all(isinstance(x, str) and x.strip() for x in raw_rooms):
+                    persist_rooms = [x.strip() for x in raw_rooms]
+                else:
+                    return self._json({"ok": False, "error": "rooms 必须是非空字符串数组"}, 400, user=user)
                 merge_all = bool(body.get("merge_all", False))
                 reason = str(body.get("reason") or "").strip()[:200]
                 scope = "global" if (merge_all or len(persist_rooms) > 1 or body.get("scope") == "global") else "room"
@@ -1218,7 +1238,7 @@ class Handler(BaseHTTPRequestHandler):
                 res = self.ops.ban(room, pids, hours, persist_rooms=persist_rooms, merge_all=merge_all)
                 for rr in (res.get("rcon_results") or []):
                     _rcon_log(rr["room"], rr["command"], rr["reply"], rr["ok"])
-                if self.auth_db and res.get("ok"):
+                if self.auth_db and (res.get("ok") or (res.get("persist") or {}).get("ok")):
                     end_ts = (res.get("persist") or {}).get("end_timestamp") or 0
                     self.auth_db.record_ban(
                         pids, reason=reason, banned_by=uname,
@@ -1232,12 +1252,20 @@ class Handler(BaseHTTPRequestHandler):
 
             if action == "unban":
                 raw_ids = body.get("player_ids")
+                if raw_ids is not None and not isinstance(raw_ids, list):
+                    return self._json({"ok": False, "error": "player_ids 必须是数组"}, 400, user=user)
                 if isinstance(raw_ids, list) and raw_ids:
                     pids = [str(x).strip() for x in raw_ids if str(x).strip()]
                 else:
                     pid = str(body.get("player_id") or "").strip()
                     pids = [pid] if pid else []
-                persist_rooms = body.get("rooms") or [room]
+                raw_rooms = body.get("rooms")
+                if raw_rooms is None:
+                    persist_rooms = [room]
+                elif isinstance(raw_rooms, list) and raw_rooms and all(isinstance(x, str) and x.strip() for x in raw_rooms):
+                    persist_rooms = [x.strip() for x in raw_rooms]
+                else:
+                    return self._json({"ok": False, "error": "rooms 必须是非空字符串数组"}, 400, user=user)
                 merge_all = bool(body.get("merge_all", False))
                 if self.auth_db:
                     for rm in persist_rooms:
@@ -1246,7 +1274,7 @@ class Handler(BaseHTTPRequestHandler):
                 res = self.ops.unban(room, pids, persist_rooms=persist_rooms, merge_all=merge_all)
                 for rr in (res.get("rcon_results") or []):
                     _rcon_log(rr["room"], rr["command"], rr["reply"], rr["ok"])
-                if self.auth_db and res.get("ok"):
+                if self.auth_db and (res.get("ok") or (res.get("persist") or {}).get("ok")):
                     self.auth_db.remove_ban_records(pids, rooms=None if merge_all else persist_rooms)
                 _audit("unban", target=",".join(pids),
                        detail={"rooms": persist_rooms, "merge_all": merge_all, "count": len(pids)},
@@ -1255,14 +1283,19 @@ class Handler(BaseHTTPRequestHandler):
 
             if action == "ban-sync":
                 target_rooms = body.get("rooms") or [room]
-                if not isinstance(target_rooms, list) or not target_rooms:
-                    return self._json({"ok": False, "error": "rooms 必须是非空数组"}, 400, user=user)
+                if not isinstance(target_rooms, list) or not target_rooms or not all(isinstance(x, str) and x.strip() for x in target_rooms):
+                    return self._json({"ok": False, "error": "rooms 必须是非空字符串数组"}, 400, user=user)
+                target_rooms = [x.strip() for x in target_rooms]
                 if self.auth_db:
                     for rm in target_rooms:
                         if not self.auth_db.can(user, "ban", room=rm):
                             return self._json({"ok": False, "error": "无权操作房间封禁: %s" % rm}, 403, user=user)
-                add_ids = [str(x).strip() for x in (body.get("add_ids") or []) if str(x).strip()]
-                remove_ids = [str(x).strip() for x in (body.get("remove_ids") or []) if str(x).strip()]
+                raw_add = body.get("add_ids")
+                raw_rem = body.get("remove_ids")
+                if (raw_add is not None and not isinstance(raw_add, list)) or (raw_rem is not None and not isinstance(raw_rem, list)):
+                    return self._json({"ok": False, "error": "add_ids/remove_ids 必须是数组"}, 400, user=user)
+                add_ids = [str(x).strip() for x in (raw_add or []) if str(x).strip()]
+                remove_ids = [str(x).strip() for x in (raw_rem or []) if str(x).strip()]
                 hours = body.get("hours", 24)
                 merge_all = bool(body.get("merge_all", True))
                 reason = str(body.get("reason") or "").strip()[:200]
@@ -1299,19 +1332,25 @@ class Handler(BaseHTTPRequestHandler):
 
             if action == "rotation":
                 maps = body.get("maps")
+                if not isinstance(maps, list) or not maps:
+                    return self._json({"ok": False, "error": "地图轮换池必须是非空数组"}, 400, user=user)
+                prev_maps = []
                 if self.auth_db:
                     try:
-                        prev_rot = self.ops.get_rotation(room)
-                        if prev_rot.get("maps"):
-                            self.auth_db.save_snapshot(
-                                "rotation", {"maps": list(prev_rot.get("maps") or [])},
-                                room=room, label="修改轮换池前自动快照",
-                                created_by=uname, auto=True,
-                            )
+                        prev_maps = list((self.ops.get_rotation(room) or {}).get("maps") or [])
+                    except Exception:
+                        prev_maps = []
+                res = self.ops.set_rotation(room, maps)
+                if self.auth_db and res.get("ok") and prev_maps:
+                    try:
+                        self.auth_db.save_snapshot(
+                            "rotation", {"maps": prev_maps},
+                            room=room, label="修改轮换池前自动快照",
+                            created_by=uname, auto=True,
+                        )
                     except Exception:
                         pass
-                res = self.ops.set_rotation(room, maps)
-                _audit("set_rotation", detail={"count": len(maps or [])},
+                _audit("set_rotation", detail={"count": len(maps)},
                        ok=bool(res.get("ok")), result=str(res.get("note") or ""))
                 return self._json(res, 200 if res.get("ok") else 400, user=user)
 
@@ -1339,21 +1378,26 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(res, 200 if res.get("ok") else 502, user=user)
 
             if action == "guard":
+                prev_guard = None
                 if self.auth_db:
                     try:
                         prev_g = self.ops.get_guard(room)
+                        prev_guard = {"enabled": bool(prev_g.get("enabled")), "banned": list(prev_g.get("banned") or [])}
+                    except Exception:
+                        prev_guard = None
+                res = self.ops.update_guard_and_rescan(
+                    room, body.get("enabled"), body.get("banned"),
+                    rcon_logger=lambda rm, cmd, rep, ok: _rcon_log(rm, cmd, rep, ok, source="guard"),
+                )
+                if self.auth_db and res.get("ok") and prev_guard is not None:
+                    try:
                         self.auth_db.save_snapshot(
-                            "guard",
-                            {"enabled": bool(prev_g.get("enabled")), "banned": list(prev_g.get("banned") or [])},
+                            "guard", prev_guard,
                             room=room, label="修改卡组保安前自动快照",
                             created_by=uname, auto=True,
                         )
                     except Exception:
                         pass
-                res = self.ops.update_guard_and_rescan(
-                    room, body.get("enabled"), body.get("banned"),
-                    rcon_logger=lambda rm, cmd, rep, ok: _rcon_log(rm, cmd, rep, ok, source="guard"),
-                )
                 _audit("guard_update", detail={"enabled": body.get("enabled"),
                                                "banned_count": len(body.get("banned") or []),
                                                "pushed": len((res.get("rescan") or {}).get("pushed") or [])},
@@ -1392,7 +1436,7 @@ class Handler(BaseHTTPRequestHandler):
                             self.store.emit_custom("room_password", room=room, password=pw_raw)
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
-        except ValueError as e:
+        except (ValueError, TypeError) as e:
             return self._json({"ok": False, "error": str(e)}, 400, user=user)
         except KeyError as e:
             return self._json({"ok": False, "error": str(e)}, 404, user=user)
@@ -1558,14 +1602,7 @@ class Handler(BaseHTTPRequestHandler):
             body, jerr = self._read_json()
             if jerr:
                 return self._json({"ok": False, "error": jerr[0]}, jerr[1], user=user)
-            try:
-                self.auth_db.save_snapshot(
-                    "users", self.auth_db.export_users_snapshot(),
-                    label="编辑账号 %s 前自动快照" % target,
-                    created_by=user["username"], auto=True,
-                )
-            except Exception:
-                pass
+            pre_snap = self.auth_db.export_users_snapshot()
             try:
                 updated = self.auth_db.update_user(
                     target,
@@ -1580,6 +1617,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": str(e)}, 404, user=user)
             except ValueError as e:
                 return self._json({"ok": False, "error": str(e)}, 400, user=user)
+            try:
+                self.auth_db.save_snapshot(
+                    "users", pre_snap,
+                    label="编辑账号 %s 前自动快照" % target,
+                    created_by=user["username"], auto=True,
+                )
+            except Exception:
+                pass
             self.auth_db.log_audit(
                 user["username"], user["role"], self._client_ip(),
                 "user_update", target=target,
@@ -1598,20 +1643,21 @@ class Handler(BaseHTTPRequestHandler):
             user, err = self._require_auth("superadmin")
             if err:
                 return
-            try:
-                self.auth_db.save_snapshot(
-                    "users", self.auth_db.export_users_snapshot(),
-                    label="删除账号 %s 前自动快照" % target,
-                    created_by=user["username"], auto=True,
-                )
-            except Exception:
-                pass
+            pre_snap = self.auth_db.export_users_snapshot()
             try:
                 self.auth_db.delete_user(target)
             except KeyError as e:
                 return self._json({"ok": False, "error": str(e)}, 404, user=user)
             except ValueError as e:
                 return self._json({"ok": False, "error": str(e)}, 400, user=user)
+            try:
+                self.auth_db.save_snapshot(
+                    "users", pre_snap,
+                    label="删除账号 %s 前自动快照" % target,
+                    created_by=user["username"], auto=True,
+                )
+            except Exception:
+                pass
             self.auth_db.log_audit(
                 user["username"], user["role"], self._client_ip(),
                 "user_delete", target=target,
@@ -1623,11 +1669,15 @@ class Handler(BaseHTTPRequestHandler):
     def _sse(self, since, allowed_rooms=None, user=None):
         cls = type(self)
         ukey = user["username"] if isinstance(user, dict) else "anonymous"
+        over_limit = False
         with cls._sse_lock:
             if cls._sse_total >= cls.max_sse_total or cls._sse_by_user.get(ukey, 0) >= cls.max_sse_per_user:
-                return self._json({"ok": False, "error": "实时连接数已达上限，请关闭多余标签页后重试"}, 429, user=user)
-            cls._sse_total += 1
-            cls._sse_by_user[ukey] = cls._sse_by_user.get(ukey, 0) + 1
+                over_limit = True
+            else:
+                cls._sse_total += 1
+                cls._sse_by_user[ukey] = cls._sse_by_user.get(ukey, 0) + 1
+        if over_limit:
+            return self._json({"ok": False, "error": "实时连接数已达上限，请关闭多余标签页后重试"}, 429, user=user)
 
         raw_token = self._cookie_token() if self.auth_db is not None else None
         try:
@@ -1649,7 +1699,7 @@ class Handler(BaseHTTPRequestHandler):
             while True:
                 if self.auth_db is not None:
                     try:
-                        fresh = self.auth_db.verify_session(raw_token)
+                        fresh = self.auth_db.verify_session(raw_token, touch=False)
                     except Exception:
                         return
                     if fresh is None or not self.auth_db.can(fresh, "view"):
@@ -1659,7 +1709,7 @@ class Handler(BaseHTTPRequestHandler):
                     user = fresh
                     allowed_rooms = fresh["allowed_rooms"]
 
-                events, complete = self.store.events_after(cur, allowed_rooms=allowed_rooms)
+                events, complete, locked_seq = self.store.events_after_with_seq(cur, allowed_rooms=allowed_rooms)
                 if not complete:
                     # BUG-034 修复 #2：snapshot 事件带 kind + seq + snapshot 包装，与前端一致
                     snap = self.store.snapshot(allowed_rooms=allowed_rooms)
@@ -1676,9 +1726,9 @@ class Handler(BaseHTTPRequestHandler):
                             json.dumps(e, ensure_ascii=False, separators=(",", ":"))
                         )).encode("utf-8"))
                         cur = e["seq"]
-                    # 若有被房间权限过滤掉的事件，仍把游标推进到最新 seq，避免空转
-                    if self.store.seq > cur:
-                        cur = self.store.seq
+                    # 使用加锁时读到的 locked_seq 推进游标，绝不跳过窗口期新事件
+                    if locked_seq > cur:
+                        cur = locked_seq
                 self.wfile.flush()
                 if self.store.wait_for(cur, HEARTBEAT_S) is None:
                     # BUG-034 修复 #1：ping 事件带 "kind":"ping"，前端可准确过滤不污染动态栏
@@ -1703,8 +1753,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, b"not found", "text/plain; charset=utf-8", category="static")
         ext = os.path.splitext(full)[1].lower()
         ctype = _MIME.get(ext, "application/octet-stream")
+        norm_rel = os.path.relpath(full, root).replace(os.sep, "/")
         is_img = force_img or ext in (".webp", ".png", ".svg", ".ico", ".jpg", ".jpeg")
-        is_immutable = is_img or "/assets/" in ("/" + rel)
+        is_immutable = is_img or norm_rel.startswith("assets/")
         cat = "images" if is_img else "static"
         extra = {}
         try:
@@ -1712,8 +1763,7 @@ class Handler(BaseHTTPRequestHandler):
             etag = '"%x-%x"' % (st_info.st_size, getattr(st_info, "st_mtime_ns", int(st_info.st_mtime * 1e9)))
         except OSError:
             etag = ""
-        if is_immutable:
-            extra["Cache-Control"] = "public, max-age=31536000, immutable"
+        extra["Cache-Control"] = "public, max-age=31536000, immutable" if is_immutable else "no-cache"
         if etag:
             extra["ETag"] = etag
             inm = (self.headers.get("If-None-Match") or "").strip()
@@ -1749,7 +1799,8 @@ class Server(ThreadingHTTPServer):
 
 def serve(store, port, static_dir, maps=None, host="127.0.0.1",
           auth_db=None, ops=None, traffic=None, cookie_secure=False,
-          deck_engine=None, images_dir=None, maps_list=None, data_root=None):
+          deck_engine=None, images_dir=None, maps_list=None, data_root=None,
+          trust_proxy="cloudflare"):
     """启动网页服务，返回 (服务对象, 后台线程)。"""
     if auth_db is not None:
         if getattr(store, "auth_db", None) is None:
@@ -1774,6 +1825,7 @@ def serve(store, port, static_dir, maps=None, host="127.0.0.1",
         "deck_engine": deck_engine if deck_engine is not None else DeckEngine(),
         "traffic": traffic if traffic is not None else TrafficMeter(),
         "cookie_secure": bool(cookie_secure),
+        "trust_proxy": trust_proxy,
         "_sse_lock": threading.Lock(),
         "_sse_total": 0,
         "_sse_by_user": {},
@@ -1822,10 +1874,16 @@ class ConfigSource(object):
         self._room_lock = threading.Lock()
         self._room_clients = {}
         self._last_rooms = {}   # (site, container) -> 上一次成功的 public_room，防单房瞬断丢人
+        used_names = {}
         for group in cfg.get("groups", []):
-            name = group.get("name") or group.get("id") or "服务器"
-            for srv in group.get("servers", []):
-                self.clients.append((name, AgentClient(
+            g_name = group.get("name") or group.get("id") or "服务器"
+            srvs = group.get("servers", [])
+            for idx, srv in enumerate(srvs):
+                base_name = srv.get("name") or (g_name if len(srvs) == 1 else "%s-%s" % (g_name, srv.get("id") or (idx + 1)))
+                cnt = used_names.get(base_name, 0) + 1
+                used_names[base_name] = cnt
+                site_name = base_name if cnt == 1 else "%s#%d" % (base_name, cnt)
+                self.clients.append((site_name, AgentClient(
                     srv.get("agent_url") or "", srv.get("agent_token") or "",
                     timeout=6.0, fingerprint=srv.get("agent_fingerprint") or "")))
 
@@ -1841,6 +1899,7 @@ class ConfigSource(object):
 
     def fetch(self):
         sites, status = {}, {}
+        out_lock = threading.Lock()
         eng = getattr(self, "deck_engine", None)
         lock = getattr(self, "_room_lock", None)
         clients_map = getattr(self, "_room_clients", None)
@@ -1850,35 +1909,38 @@ class ConfigSource(object):
                 prev_map = getattr(self, "_last_rooms", None)
                 site_prev = {}
                 if isinstance(prev_map, dict):
-                    with lock if lock is not None else threading.Lock():
+                    with lock if lock is not None else out_lock:
                         site_prev = {c: rm for (s, c), rm in prev_map.items() if s == name}
                 if eng is not None:
-                    rooms, status[name] = self.fetch_site(
+                    rooms, st_obj = self.fetch_site(
                         name, client, deck_engine=eng, prev_rooms=site_prev
                     )
                 else:
-                    rooms, status[name] = self.fetch_site(
+                    rooms, st_obj = self.fetch_site(
                         name, client, prev_rooms=site_prev
                     )
-                if rooms is not None:
-                    sites[name] = rooms
-                    if lock is not None and clients_map is not None:
-                        with lock:
-                            live_set = set()
-                            for rm in rooms:
-                                c_name = rm.get("container")
-                                if c_name:
-                                    clients_map[c_name] = client
-                                    live_set.add(c_name)
-                                    if isinstance(prev_map, dict):
-                                        prev_map[(name, c_name)] = rm
-                            if isinstance(prev_map, dict):
-                                for k in [k for k in prev_map if k[0] == name and k[1] not in live_set]:
-                                    prev_map.pop(k, None)
+                with out_lock:
+                    status[name] = st_obj
+                    if rooms is not None:
+                        sites[name] = rooms
+                if rooms is not None and lock is not None and clients_map is not None:
+                    with lock:
+                        live_set = set()
+                        for rm in rooms:
+                            c_name = rm.get("container")
+                            if c_name:
+                                clients_map[c_name] = client
+                                live_set.add(c_name)
+                                if isinstance(prev_map, dict):
+                                    prev_map[(name, c_name)] = rm
+                        if isinstance(prev_map, dict):
+                            for k in [k for k in prev_map if k[0] == name and k[1] not in live_set]:
+                                prev_map.pop(k, None)
             except Exception:
-                sites.pop(name, None)
-                status[name] = {"ok": False, "error": "连不上这台服务器的采集器",
-                                "latency_ms": None, "at": time.time()}
+                with out_lock:
+                    sites.pop(name, None)
+                    status[name] = {"ok": False, "error": "连不上这台服务器的采集器",
+                                    "latency_ms": None, "at": time.time()}
 
         threads = [threading.Thread(target=work, args=(name, client), daemon=True)
                    for name, client in self.clients]
@@ -2124,6 +2186,8 @@ def main(argv=None):
     ap.add_argument("--demo", action="store_true", help="用假数据，不连服务器")
     ap.add_argument("--db", default="", help="启用 SQLite 认证与审计数据库路径（留空则本机免登录只读）")
     ap.add_argument("--secure-cookie", action="store_true", help="HTTPS 反代模式下开启 Secure Cookie")
+    ap.add_argument("--trust-proxy", choices=("cloudflare", "nginx", "none"), default="cloudflare",
+                    help="回环代理透传 IP 模式（默认 cloudflare 读取 CF-Connecting-IP）")
     ap.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
     a = ap.parse_args(argv)
 
@@ -2142,7 +2206,7 @@ def main(argv=None):
     httpd, _ = serve(
         store, a.port, static_dir, maps=load_maps(), host=a.bind,
         auth_db=auth_db, ops=ops, cookie_secure=a.secure_cookie,
-        deck_engine=deck_engine,
+        deck_engine=deck_engine, trust_proxy=a.trust_proxy,
     )
     threading.Thread(target=run_poller, args=(store, source, a.interval), daemon=True).start()
     url = "http://%s:%d/" % (a.bind, httpd.server_address[1])

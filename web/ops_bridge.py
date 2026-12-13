@@ -227,7 +227,7 @@ class BaseOpsBackend(object):
         clean_banned = []
         seen = set()
         for item in banned:
-            if not isinstance(item, dict) or not isinstance(item.get("id"), int):
+            if not isinstance(item, dict) or not isinstance(item.get("id"), int) or isinstance(item.get("id"), bool):
                 raise ValueError("黑名单条目格式错误")
             uid = item["id"]
             if uid in seen:
@@ -456,32 +456,65 @@ class AgentClientOpsBackend(BaseOpsBackend):
         return c
 
     def send_rcon(self, room, command):
-        res = self._c(room).rcon(room, command)
-        if not res.get("ok"):
-            return False, res.get("error") or "RCON 失败"
+        try:
+            res = self._c(room).rcon(room, command)
+        except Exception as e:
+            return False, str(e) or "RCON 失败"
+        if not isinstance(res, dict) or not res.get("ok"):
+            return False, (res.get("error") if isinstance(res, dict) else "") or "RCON 失败"
         return True, str(res.get("reply") or "")
 
     def list_online_players_raw(self, room):
         detail = self._c(room).room(room, full=False)
         return list(detail.get("online_players") or [])
 
-    def ban_persist(self, rooms, player_ids, hours):
-        return self._c(rooms[0]).ban(rooms, player_ids, hours)
-
-    def unban_persist(self, rooms, player_ids):
-        return self._c(rooms[0]).unban(rooms, player_ids)
-
-    def ban_sync_persist(self, rooms, add_ids=None, hours=24, remove_ids=None, merge_all=True):
+    def _group_rooms_by_client(self, rooms):
         grouped = {}
-        for rm in rooms:
+        for rm in (rooms or []):
             c = self._c(rm)
             grouped.setdefault(id(c), (c, []))[1].append(rm)
+        return grouped
+
+    def ban_persist(self, rooms, player_ids, hours):
+        if not rooms:
+            raise ValueError("rooms 不能为空")
+        grouped = self._group_rooms_by_client(rooms)
+        if len(grouped) == 1:
+            c, rms = next(iter(grouped.values()))
+            return c.ban(rms, player_ids, hours)
+        all_res = {}
+        ok_all = True
+        for c, rms in grouped.values():
+            r = c.ban(rms, player_ids, hours)
+            ok_all = ok_all and bool(r.get("ok"))
+            all_res.update(r.get("results") or {})
+        return {"ok": ok_all, "results": all_res}
+
+    def unban_persist(self, rooms, player_ids):
+        if not rooms:
+            raise ValueError("rooms 不能为空")
+        grouped = self._group_rooms_by_client(rooms)
+        if len(grouped) == 1:
+            c, rms = next(iter(grouped.values()))
+            return c.unban(rms, player_ids)
+        all_res = {}
+        ok_all = True
+        for c, rms in grouped.values():
+            r = c.unban(rms, player_ids)
+            ok_all = ok_all and bool(r.get("ok"))
+            all_res.update(r.get("results") or {})
+        return {"ok": ok_all, "results": all_res}
+
+    def ban_sync_persist(self, rooms, add_ids=None, hours=24, remove_ids=None, merge_all=True):
+        if not rooms:
+            raise ValueError("rooms 不能为空")
+        grouped = self._group_rooms_by_client(rooms)
         if len(grouped) == 1:
             c, rms = next(iter(grouped.values()))
             return c.ban_sync(rms, add_ids=add_ids, hours=hours, remove_ids=remove_ids, merge_all=merge_all)
 
-        # 多节点跨机合并：当 merge_all=True 时，先拉取所有节点的封禁并集，
-        # 再按剩余时长分桶补齐到各节点，避免各 VPS 只合并自己本机房间。
+        # 多节点跨机合并：先拉取所有节点的封禁并集（保留精确时间戳），
+        # 通过 add_map 一次写入各节点（兼容旧采集器时自动回退到分桶 hours）。
         cross_union = {}
         per_node_cur = {}
         now = int(time.time())
@@ -518,8 +551,27 @@ class AgentClientOpsBackend(BaseOpsBackend):
         end_ts = 0
         ok_all = True
         for cid, (c, rms) in grouped.items():
-            # 先同步本次显式增删与本机清理
-            r = c.ban_sync(rms, add_ids=add_ids, hours=hours, remove_ids=remove_ids, merge_all=merge_all)
+            missing_map = {}
+            if merge_all and cross_union:
+                node_map = per_node_cur.get(cid) or {}
+                for spid, ts in cross_union.items():
+                    if node_map.get(spid, 0) < ts:
+                        missing_map[spid] = ts
+
+            used_add_map = False
+            if missing_map:
+                try:
+                    r = c.ban_sync(
+                        rms, add_ids=add_ids, hours=hours,
+                        remove_ids=remove_ids, merge_all=merge_all, add_map=missing_map,
+                    )
+                    used_add_map = True
+                except TypeError:
+                    # 兼容不支持 add_map 参数的 mock / 旧客户端
+                    r = c.ban_sync(rms, add_ids=add_ids, hours=hours, remove_ids=remove_ids, merge_all=merge_all)
+            else:
+                r = c.ban_sync(rms, add_ids=add_ids, hours=hours, remove_ids=remove_ids, merge_all=merge_all)
+
             ok_all = ok_all and bool(r.get("ok"))
             total_bans = max(total_bans, int(r.get("total_bans") or 0))
             expired += int(r.get("expired_pruned") or 0)
@@ -528,14 +580,12 @@ class AgentClientOpsBackend(BaseOpsBackend):
             end_ts = max(end_ts, int(r.get("end_timestamp") or 0))
             all_res.update(r.get("results") or {})
 
-            # 再补齐来自其他节点的缺失封禁条目
-            if merge_all and cross_union:
-                node_map = per_node_cur.get(cid) or {}
+            # 回退兼容：若目标采集器版本较旧未消费 add_map，则按小时分桶补齐
+            if missing_map and (not used_add_map or not r.get("add_map_applied")):
                 buckets = {}
-                for spid, ts in cross_union.items():
-                    if node_map.get(spid, 0) < ts:
-                        rem_h = max(1, int(round((ts - now) / 3600.0)))
-                        buckets.setdefault(rem_h, []).append(spid)
+                for spid, ts in missing_map.items():
+                    rem_h = max(1, int(round((ts - now) / 3600.0)))
+                    buckets.setdefault(rem_h, []).append(spid)
                 for rem_h, pids in buckets.items():
                     rb = c.ban_sync(rms, add_ids=pids, hours=rem_h, remove_ids=None, merge_all=True)
                     ok_all = ok_all and bool(rb.get("ok"))
@@ -562,10 +612,27 @@ class AgentClientOpsBackend(BaseOpsBackend):
         return {"ok": True, "room": room, "maps": list(srv.get("rotation") or [])}
 
     def set_rotation(self, room, maps):
+        if not isinstance(maps, list) or not maps:
+            raise ValueError("地图轮换池不能为空")
+        for m in maps:
+            if not isinstance(m, str) or not R.VALID_MAP_RE.match(m):
+                raise ValueError("地图代号不合法: %r" % (m,))
         return self._c(room).set_maps(room, maps)
 
     def restart_rooms(self, rooms):
-        return self._c(rooms[0]).restart(rooms)
+        if not rooms:
+            raise ValueError("rooms 不能为空")
+        grouped = self._group_rooms_by_client(rooms)
+        if len(grouped) == 1:
+            c, rms = next(iter(grouped.values()))
+            return c.restart(rms)
+        all_res = {}
+        ok_all = True
+        for c, rms in grouped.values():
+            r = c.restart(rms)
+            ok_all = ok_all and bool(r.get("ok"))
+            all_res.update(r.get("results") or {})
+        return {"ok": ok_all, "results": all_res}
 
     def get_guard(self, room):
         cfg = self._c(room).deckguard().get("config") or {}

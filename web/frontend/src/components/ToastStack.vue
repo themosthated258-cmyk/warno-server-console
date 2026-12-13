@@ -6,7 +6,7 @@ const { toasts, dismissToast } = useAppState();
 </script>
 
 <template>
-  <div class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-sm w-[calc(100vw-2.5rem)] pointer-events-none">
+  <div class="fixed bottom-5 right-5 z-[80] flex flex-col gap-2 max-w-sm w-[calc(100vw-2.5rem)] pointer-events-none">
     <div
       v-for="t in toasts"
       :key="t.id"
