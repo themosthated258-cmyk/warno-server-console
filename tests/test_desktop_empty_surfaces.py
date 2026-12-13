@@ -1,4 +1,5 @@
 import os
+import gc
 import unittest
 from pathlib import Path
 
@@ -22,12 +23,28 @@ class TestDesktopEmptySurfaces(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+        cls._widgets = []
+
+    @classmethod
+    def tearDownClass(cls):
+        # 这些页面和控件互相引用，只能等垃圾回收来收；而垃圾回收可能正好发生在
+        # 界面库内部操作的中途，会让后面的测试崩溃（BUG-031）。
+        # 所以在这里（安全的时间点）先把它们真正销毁，再主动回收一次。
+        for widget in cls._widgets:
+            widget.deleteLater()
+        cls.app.processEvents()
+        cls._widgets = []
+        gc.collect()
+
+    def _track(self, widget):
+        self._widgets.append(widget)
+        self.addCleanup(widget.close)
 
     def rendered(self, widget, x, y):
         widget.resize(240, 160)
         widget.show()
         QTest.qWait(40)
-        self.addCleanup(widget.close)
+        self._track(widget)
         return widget.grab().toImage().pixelColor(x, y).name().lower()
 
     def test_empty_list_uses_dark_panel(self):
@@ -60,7 +77,7 @@ class TestDesktopEmptySurfaces(unittest.TestCase):
         widget.resize(240, 160)
         widget.show()
         QTest.qWait(40)
-        self.addCleanup(widget.close)
+        self._track(widget)
         track = widget.grab().toImage().pixelColor(236, 80).name().lower()
         self.assertNotIn(track, ('#ffffff', '#f0f0f0', '#efefef', '#e8e8e8'))
 
@@ -89,14 +106,14 @@ class TestDesktopEmptySurfaces(unittest.TestCase):
 
     def test_players_empty_snapshot_explains_zero(self):
         page = PlayersPage(FakeApi(), InlineRunner(), '1')
-        self.addCleanup(page.close)
+        self._track(page)
         page.apply_snapshot(snapshot([]))
         self.assertIn('没有在线玩家', page.status.text())
 
     def test_console_has_empty_placeholder(self):
         page = ConsolePage(FakeApi(maps_pool={'ok': True, 'maps': []}), InlineRunner(),
                            '1', history=History(Path(os.devnull), enabled=False))
-        self.addCleanup(page.close)
+        self._track(page)
         self.assertTrue(page.output.placeholderText())
 
     def test_room_summary_updates_from_snapshot(self):
@@ -106,7 +123,7 @@ class TestDesktopEmptySurfaces(unittest.TestCase):
                       maps_pool={'ok': True, 'maps': []})
         page = RoomPage(api, InlineRunner(), 'site1', '1', on_back=lambda: None,
                         history=History(Path(os.devnull), enabled=False))
-        self.addCleanup(page.close)
+        self._track(page)
         page.players_page.apply_snapshot(data)
         self.assertIn('1 / 20', page.summary.text())
         self.assertIn('黑森州', page.summary.text())
@@ -118,7 +135,7 @@ class TestDesktopEmptySurfaces(unittest.TestCase):
         runner = FakeRunner()
         page = ConsolePage(api, runner, '1', history=History(Path(os.devnull), enabled=False),
                            on_players_refresh=lambda: refreshed.append(True))
-        self.addCleanup(page.close)
+        self._track(page)
         page.refresh_players()
         self.assertEqual(refreshed, [])
         command = next(item for item in runner.submissions if item[0] == 'console:1')
@@ -132,7 +149,7 @@ class TestDesktopEmptySurfaces(unittest.TestCase):
     def test_selfcheck_has_intro_and_auto_runs_on_show(self):
         runner = FakeRunner()
         page = SelfcheckPage(FakeApi(selfcheck={'ok': True, 'items': []}), runner)
-        self.addCleanup(page.close)
+        self._track(page)
         self.assertIn('体检', page.intro.text())
         self.assertFalse(page.empty_hint.isHidden())
         page.show()
@@ -145,7 +162,7 @@ class TestDesktopEmptySurfaces(unittest.TestCase):
             {'key': 'b', 'name': '数据', 'status': 'warn', 'detail': '6 s', 'fix': ''},
             {'key': 'c', 'name': 'RCON', 'status': 'fail', 'detail': '断', 'fix': '重启'}]}),
             InlineRunner())
-        self.addCleanup(page.close)
+        self._track(page)
         page.run()
         self.assertEqual(page.table.item(0, 1).text(), '正常')
         self.assertEqual(page.table.item(1, 1).text(), '注意')
@@ -156,7 +173,7 @@ class TestDesktopEmptySurfaces(unittest.TestCase):
     def test_audit_empty_hint_tracks_rows(self):
         page = AuditPage(FakeApi(audit_list={'ok': True, 'items': [], 'total': 0}),
                          InlineRunner())
-        self.addCleanup(page.close)
+        self._track(page)
         self.assertFalse(page.empty_hint.isHidden())
         page.refresh()
         self.assertFalse(page.empty_hint.isHidden())
@@ -180,7 +197,7 @@ class TestDesktopEmptySurfaces(unittest.TestCase):
         page = GuardPage(FakeApi(guard_cfg={'ok': True, 'rooms': {'1': {'enabled': False,
                                                                         'banned': []}}}),
                          InlineRunner(), '1')
-        self.addCleanup(page.close)
+        self._track(page)
         page.resize(1080, 700)
         page.show()
         QTest.qWait(30)

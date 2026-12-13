@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WARNO 控制器 · 只读看板</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">WARNO 控制器<span class="tag">只读看板</span></div>
+    <div class="badges">
+      <span id="mode" class="badge">连接中</span>
+      <span id="fresh" class="badge">还没有数据</span>
+      <span id="total" class="badge"></span>
+    </div>
+  </header>
+  <main id="app"><div class="empty">正在读取房间数据…</div></main>
+  <noscript><div class="warn">这个页面需要开启 JavaScript。</div></noscript>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
