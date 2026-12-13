@@ -696,6 +696,87 @@ class TestWebV2EndToEnd(unittest.TestCase):
         self.assertNotIn("InitPass#1", raw_dump)
         self.assertNotIn("NewPass#999", raw_dump)
 
+    def test_agent_hybrid_roster_self_heal_and_coalition_fusion(self):
+        import importlib.util
+        agent_path = os.path.join(ROOT, "agent", "warno_agent.py")
+        spec = importlib.util.spec_from_file_location("warno_agent_sync_test", agent_path)
+        ag = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ag)
+
+        # 1. 默认 ROSTER_SOURCE 应为 hybrid（0.2s 日志实时 + RCON 自愈）
+        self.assertEqual(ag.roster_source_from_env({}), "hybrid")
+        self.assertEqual(ag.roster_source_from_env({"WARNO_ROSTER_SOURCE": "rcon"}), "rcon")
+        self.assertEqual(ag.roster_source_from_env({"WARNO_ROSTER_SOURCE": "log"}), "log")
+
+        st = ag.State("warno-server1")
+        st.rcon_online = [("100", "SeededOne")]
+        ag.seed_roster(st)
+        on, src = st.online_view()
+        self.assertEqual(src, "hybrid")
+        self.assertEqual([p["id"] for p in on], ["100"])
+
+        # 2. 日志实时进出无需等待 60s RCON 轮询即可立刻生效，且离房重置 ready
+        ag.parse_line(st, 'Client added in session (EugNetId : 200, UserSessionId : 1, IP : 1.2.3.4:5555)')
+        ag.parse_line(st, 'Client 200 variable PlayerReady set to "1"')
+        on2, _ = st.online_view()
+        self.assertEqual(sorted(p["id"] for p in on2), ["100", "200"])
+        self.assertTrue(st.player("200")["ready"])
+
+        ag.parse_line(st, 'Disconnecting client 200 with IP 1.2.3.4:5555 (reason : 21)')
+        on3, _ = st.online_view()
+        self.assertEqual([p["id"] for p in on3], ["100"])
+        self.assertFalse(st.player("200")["ready"])
+
+        # 3. BUG-032 + 自动纠偏：RCON 与日志连续两轮不一致才自愈（幽灵清离线、漏进补在线）
+        st.rcon_online = [("300", "MissedByLog")]  # 100 已成幽灵，300 日志漏了 join
+        self.assertEqual(ag.reconcile(st), [])     # 第 1 轮防抖：不动
+        self.assertEqual(st.roster_mismatches, 0)
+        healed = ag.reconcile(st)                  # 第 2 轮确认：计入漂移并自动纠偏
+        self.assertEqual(healed, ["100", "300"])
+        self.assertEqual(st.roster_mismatches, 1)
+        on4, _ = st.online_view()
+        self.assertEqual([(p["id"], p["name"], p["online"]) for p in on4],
+                         [("300", "MissedByLog", True)])
+
+        # 4. 阵营融合：师属基准 + 管理员跳边(PlayerAlliance)立即切边 + 新卡组覆盖旧值
+        old_div_meta = ag.DIV_META
+        ag.DIV_META = {
+            10: {"playable": True, "coal": 0},   # NATO
+            408: {"playable": True, "coal": 1},  # PACT
+        }
+        try:
+            nato_deck = _make_deck(div=10, cards=[{"xp": 1, "uid": 100, "tid": 0}])
+            pact_deck = _make_deck(div=408, cards=[{"xp": 1, "uid": 100, "tid": 0}])
+
+            # t=100 选北约师 → 阵营=0
+            ag.parse_line(st, 'Client 300 variable PlayerDeckContent set to "%s"' % nato_deck,
+                          ts="2026-12-13T10:00:00Z")
+            self.assertEqual(st.player("300")["coalition"], 0)
+            self.assertEqual(st.player("300")["division"], 10)
+
+            # t=105 管理员点跳边到华约（玩家还没换卡组）→ 立刻变 1
+            ag.parse_line(st, 'Client 300 variable PlayerAlliance set to "1"',
+                          ts="2026-12-13T10:00:05Z")
+            self.assertEqual(st.player("300")["coalition"], 1)
+
+            # t=110 玩家切回北约师卡组（游戏不打 PlayerAlliance=0）→ 新卡组覆盖旧 alliance，变 0
+            ag.parse_line(st, 'Client 300 variable PlayerDeckContent set to "%s"' % nato_deck,
+                          ts="2026-12-13T10:00:10Z")
+            self.assertEqual(st.player("300")["coalition"], 0)
+
+            # t=102 乱序/更早的 PlayerAlliance=1 不能覆盖 t=110 的新卡组
+            ag.parse_line(st, 'Client 300 variable PlayerAlliance set to "1"',
+                          ts="2026-12-13T10:00:02Z")
+            self.assertEqual(st.player("300")["coalition"], 0)
+
+            # t=120 换华约师卡组 → 变 1
+            ag.parse_line(st, 'Client 300 variable PlayerDeckContent set to "%s"' % pact_deck,
+                          ts="2026-12-13T10:00:20Z")
+            self.assertEqual(st.player("300")["coalition"], 1)
+            self.assertEqual(st.player("300")["division"], 408)
+        finally:
+            ag.DIV_META = old_div_meta
+
 
 if __name__ == "__main__":
     unittest.main()

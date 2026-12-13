@@ -72,11 +72,19 @@ def public_room(raw, site, site_name=None):
     settings = server.get("settings") or {}
     container = str(raw.get("container") or "")
     players = []
-    source = raw.get("online_players")
-    if not isinstance(source, list):
+    online_list = raw.get("online_players")
+    if isinstance(online_list, list):
+        # 采集器返回 online_players 时已按 RCON / 实时日志筛选过在线名单，
+        # 绝不再拿日志侧 p["online"] 二次过滤，避免误杀 RCON 查到的在线玩家。
+        source = online_list
+        filter_online = False
+    else:
         source = raw.get("players") or []
+        filter_online = True
     for p in source:
-        if not isinstance(p, dict) or not p.get("online", True):
+        if not isinstance(p, dict):
+            continue
+        if filter_online and not p.get("online", True):
             continue
         name = str(p.get("name") or "")
         orig = str(p.get("original_name") or "")
@@ -1500,6 +1508,7 @@ class ConfigSource(object):
         self.clients = []
         self._room_lock = threading.Lock()
         self._room_clients = {}
+        self._last_rooms = {}   # (site, container) -> 上一次成功的 public_room，防单房瞬断丢人
         for group in cfg.get("groups", []):
             name = group.get("name") or group.get("id") or "服务器"
             for srv in group.get("servers", []):
@@ -1525,18 +1534,34 @@ class ConfigSource(object):
 
         def work(name, client):
             try:
+                prev_map = getattr(self, "_last_rooms", None)
+                site_prev = {}
+                if isinstance(prev_map, dict):
+                    with lock if lock is not None else threading.Lock():
+                        site_prev = {c: rm for (s, c), rm in prev_map.items() if s == name}
                 if eng is not None:
-                    rooms, status[name] = self.fetch_site(name, client, deck_engine=eng)
+                    rooms, status[name] = self.fetch_site(
+                        name, client, deck_engine=eng, prev_rooms=site_prev
+                    )
                 else:
-                    rooms, status[name] = self.fetch_site(name, client)
+                    rooms, status[name] = self.fetch_site(
+                        name, client, prev_rooms=site_prev
+                    )
                 if rooms is not None:
                     sites[name] = rooms
                     if lock is not None and clients_map is not None:
                         with lock:
+                            live_set = set()
                             for rm in rooms:
                                 c_name = rm.get("container")
                                 if c_name:
                                     clients_map[c_name] = client
+                                    live_set.add(c_name)
+                                    if isinstance(prev_map, dict):
+                                        prev_map[(name, c_name)] = rm
+                            if isinstance(prev_map, dict):
+                                for k in [k for k in prev_map if k[0] == name and k[1] not in live_set]:
+                                    prev_map.pop(k, None)
             except Exception:
                 sites.pop(name, None)
                 status[name] = {"ok": False, "error": "连不上这台服务器的采集器",
@@ -1551,8 +1576,9 @@ class ConfigSource(object):
         return sites, status
 
     @staticmethod
-    def fetch_site(name, client, deck_engine=None):
+    def fetch_site(name, client, deck_engine=None, prev_rooms=None):
         t0 = time.monotonic()
+        prev_rooms = prev_rooms or {}
         try:
             containers = client._get("/servers").get("containers") or []
             guard_cfg = {}
@@ -1563,8 +1589,14 @@ class ConfigSource(object):
                     guard_cfg = {}
             rooms = []
             for container in sorted(containers):
-                detail = client.room(container)
-                if detail.get("ok") is False:
+                try:
+                    detail = client.room(container)
+                except Exception:
+                    detail = {"ok": False}
+                if not isinstance(detail, dict) or detail.get("ok") is False:
+                    # 容器仍在 /servers 列表里但单次取详情失败：保留上次缓存，不把人清零
+                    if container in prev_rooms:
+                        rooms.append(prev_rooms[container])
                     continue
                 if deck_engine is not None:
                     g = guard_cfg.get(container) or {}
@@ -1572,13 +1604,27 @@ class ConfigSource(object):
                         int(b["id"]) for b in (g.get("banned") or [])
                         if isinstance(b, dict) and isinstance(b.get("id"), int)
                     } if g.get("enabled") else set()
-                    if banned_ids:
-                        for p in (detail.get("online_players") or []):
-                            code = (p.get("deck") or "").strip() if isinstance(p, dict) else ""
-                            if code:
-                                dec = deck_engine.decode_deck(code, banned_ids=banned_ids)
-                                if dec.get("ok"):
-                                    p["hits"] = int(dec.get("hits") or 0)
+                    for p in (detail.get("online_players") or []):
+                        if not isinstance(p, dict):
+                            continue
+                        code = (p.get("deck") or "").strip()
+                        if not code:
+                            continue
+                        need_meta = (p.get("division") is None) or (p.get("coalition") is None)
+                        if not banned_ids and not need_meta:
+                            continue
+                        dec = deck_engine.decode_deck(code, banned_ids=banned_ids or None)
+                        if dec.get("ok"):
+                            if banned_ids:
+                                p["hits"] = int(dec.get("hits") or 0)
+                            if p.get("division") is None and dec.get("division") is not None:
+                                p["division"] = dec.get("division")
+                            if (
+                                p.get("coalition") is None
+                                and not dec.get("modded")
+                                and dec.get("coal") in (0, 1)
+                            ):
+                                p["coalition"] = dec.get("coal")
                 rooms.append(public_room(detail, name, name))
             return rooms, {"ok": True, "error": "", "rooms": len(rooms),
                            "latency_ms": int((time.monotonic() - t0) * 1000),

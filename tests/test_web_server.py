@@ -125,6 +125,68 @@ class TestPublicRoom(unittest.TestCase):
         room = W.public_room(raw, "s", "V")
         self.assertEqual([p["name"] for p in room["players"]], ["alice"])
 
+    def test_online_players_from_rcon_not_dropped_when_log_flag_false(self):
+        """RCON 返回的 online_players 即使日志侧 online=False，也绝不能被 public_room 错杀。"""
+        raw = _room(
+            players=[_player("1", "alice", True), _player("2", "bob", False)],
+            full={"online_players": [_player("1", "alice", True), _player("2", "bob", False)]},
+        )
+        room = W.public_room(raw, "s", "V")
+        self.assertEqual([p["id"] for p in room["players"]], ["1", "2"])
+        self.assertEqual(room["players_online"], 2)
+
+        # 回退到全量 players（无 online_players 字段）时仍正确过滤离线玩家
+        raw_fallback = _room(players=[_player("1", "alice", True), _player("2", "bob", False)])
+        raw_fallback.pop("online_players", None)
+        room_fb = W.public_room(raw_fallback, "s", "V")
+        self.assertEqual([p["id"] for p in room_fb["players"]], ["1"])
+
+    def test_fetch_site_backfills_division_coalition_and_retains_transient_room(self):
+        """采集器不认新师时由 Web deck_engine 兜底补全；单房瞬断时保留上次缓存。"""
+        class _FakeDeckEngine(object):
+            def decode_deck(self, code, banned_ids=None):
+                if code == "DECK_NATO":
+                    return {"ok": True, "division": 10, "coal": 0, "modded": 0, "hits": 0}
+                if code == "DECK_MOD":
+                    return {"ok": True, "division": 10, "coal": 0, "modded": 1, "hits": 0}
+                return {"ok": False}
+
+        class _Client(object):
+            def __init__(self, rooms):
+                self.rooms = rooms
+
+            def _get(self, path):
+                return {"containers": list(self.rooms.keys())}
+
+            def deckguard(self):
+                return {"config": {}}
+
+            def room(self, container):
+                return self.rooms[container]
+
+        r1 = _room("warno-server1", players=[
+            _player("1", "nato_new", True, deck="DECK_NATO", division=None, coalition=None),
+            _player("2", "mod_guy", True, deck="DECK_MOD", division=None, coalition=None),
+        ])
+        r2_ok = _room("warno-server2", players=[_player("9", "stay", True)])
+        prev_r2 = W.public_room(r2_ok, "VPS1", "VPS1")
+
+        rooms, st = W.ConfigSource.fetch_site(
+            "VPS1",
+            _Client({"warno-server1": r1, "warno-server2": {"ok": False}}),
+            deck_engine=_FakeDeckEngine(),
+            prev_rooms={"warno-server2": prev_r2},
+        )
+        self.assertTrue(st["ok"])
+        by_c = {r["container"]: r for r in rooms}
+        self.assertEqual(set(by_c.keys()), {"warno-server1", "warno-server2"})
+        # 新师被 deck_engine 补全了师 ID 与阵营；Mod 师只补 division 不瞎猜阵营
+        p_map = {p["id"]: p for p in by_c["warno-server1"]["players"]}
+        self.assertEqual((p_map["1"]["division"], p_map["1"]["coalition"]), (10, 0))
+        self.assertEqual((p_map["2"]["division"], p_map["2"]["coalition"]), (10, None))
+        # 单房瞬断时保留上次缓存的人数
+        self.assertEqual(by_c["warno-server2"]["players_online"], 1)
+
 
 class TestStore(unittest.TestCase):
     @staticmethod

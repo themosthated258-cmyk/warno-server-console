@@ -35,7 +35,7 @@ from collections import OrderedDict, deque
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.0"   # 2026-12-13：BUG-032 连续两轮防抖 + BUG-033 静默断连 + 安全加固（hmac/去query token/请求体上限）
+VERSION = "0.2.1"   # 2026-12-13：实时混合名单(hybrid)+RCON自愈纠偏 + 阵营(师属/PlayerAlliance时间戳融合) + online_players副本安全
 # 打包时刻：用来确认服务器上跑的到底是不是最新这一份
 BUILD = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime())
 
@@ -114,11 +114,12 @@ SETTING_KEYS = {
     "GameMode", "DeploymentMode",
 }
 
-# 注意：玩家阵营（北约/华约）**故意不采集**。
-# 实测对账（用游戏截图当标准答案，20 人）：日志能给对的只有 14 个，
-# 6 个完全没记录（全是北约方向的），还有 1 个是过期的旧值（错的比缺的更危险）。
-# 游戏只记录部分阵营变动，根本不记录"被分配到北约"。所以这一列不做。
-# 但"跳边"这个**动作**照常支持：setpvar <ID> PlayerAlliance <0|1>
+# 注意：玩家阵营（北约/华约）以「卡组码解出的师属（DIV_META）」为基准，
+# 并结合日志里明确出现的 `Client <ID> variable PlayerAlliance set to 0/1` 做时间戳融合：
+# - 解决 WARNO 日志不记录初始北约分配的问题（标准房进房选师即 100% 准）；
+# - 解决管理员点「跳边」或玩家换边后未立即换卡组前的阵营滞后（以及内战房换边）；
+# - 两者都没抓到时如实返回 None（前端放「未分边」），绝不瞎猜。
+# "跳边"动作：setpvar <ID> PlayerAlliance <0|1>
 
 # --- 比赛阶段 ---------------------------------------------------------------
 # 数字来自这个房间实跑日志，而且服务器自己会在下一行写出阶段名：
@@ -368,8 +369,8 @@ class State:
                  "joined_at": None, "left_at": None, "last_seen": None,
                  "identified": False,
                  # T4：师属/阵营默认键。coalition 0=NATO 1=PACT None=未知（Mod/未知师不猜）；
-                 # deck_at 预留单调时间戳位（0=尚无卡组，任何真实时间戳都 >= 0）。
-                 "division": None, "coalition": None, "deck": "", "deck_at": 0}
+                 # deck_at / alliance_at 记录最近一次卡组与显式换边时间戳，供融合比较。
+                 "division": None, "coalition": None, "deck": "", "deck_at": 0, "alliance_at": 0}
             self.players[pid] = p
         return p
 
@@ -442,10 +443,18 @@ class State:
 
     # ---------- 在线名单 ----------
     def online_view(self):
-        """谁在线。ROSTER_SOURCE=log 时以日志事件为准（实时）；默认 rcon 权威（影子期）。"""
+        """谁在线。
+        - ROSTER_SOURCE=hybrid（默认）：0.2s 日志实时跟踪 + 启动首 poll 由 RCON 播种 + 每 60s RCON 对账自愈；
+        - ROSTER_SOURCE=log：纯日志事件实时跟踪；
+        - ROSTER_SOURCE=rcon：仅以 RCON 快照为准。
+        返回浅拷贝列表且确保每条记录 online=True，不污染内部日志状态。
+        """
         with self.lock:
             if ROSTER_SOURCE == "log":
-                return [p for p in self.players.values() if p["online"]], "log"
+                return [dict(p, online=True) for p in self.players.values() if p["online"]], "log"
+            if ROSTER_SOURCE == "hybrid":
+                src = "hybrid" if self.rcon_online is not None else "log"
+                return [dict(p, online=True) for p in self.players.values() if p["online"]], src
             if self.rcon_online is not None:
                 out = []
                 for pid, nm in self.rcon_online:
@@ -455,9 +464,9 @@ class State:
                             p["original_name"] = nm
                         if not p["name"]:
                             p["name"] = nm          # 日志还没读到名字时先用 RCON 的
-                    out.append(p)
+                    out.append(dict(p, online=True))
                 return out, "rcon"
-            return [p for p in self.players.values() if p["online"]], "log"
+            return [dict(p, online=True) for p in self.players.values() if p["online"]], "log"
 
     # ---------- 快照 ----------
     def summary(self):
@@ -481,7 +490,7 @@ class State:
                 "players_count": s["players_count"],
                 "online_count": len(on),
                 "online_human_count": len([p for p in on if p["identified"]]),
-                "online_source": "rcon" if self.rcon_online is not None else "log",
+                "online_source": _src,
                 "container_running": s.get("container_running", True),
                 "server_name": s["settings"].get("ServerName"),
                 "settings_count": len(s["settings"]),
@@ -591,6 +600,12 @@ def parse_line(st, line, ts=None):
                 p["name"] = val
             elif key == "PlayerReady":
                 p["ready"] = (val == "1")
+            elif key == "PlayerAlliance":
+                if val in ("0", "1"):
+                    coal_val = int(val)
+                    if at >= (p.get("deck_at") or 0):
+                        p["coalition"] = coal_val
+                    p["alliance_at"] = max(at, p.get("alliance_at") or 0)
             elif key == "PlayerDeckContent":
                 p["deck_len"] = len(val or "")
                 p["deck"] = val or ""
@@ -598,13 +613,19 @@ def parse_line(st, line, ts=None):
                 try:
                     d = parse_deck(val) if val else None
                     p["division"] = d['division'] if d else None   # T4：审计/投影用真实师号
-                    # T4-fix1：Mod 师号即便与原版可玩师碰撞也不猜阵营（modded=1 → null）；division 照实记录
+                    # T4-fix1：Mod 师号即便与原版可玩师碰撞也不猜阵营；
+                    # 若有官方师归属且不早于显式 PlayerAlliance，则按师属对齐阵营。
                     m = DIV_META.get(d['division']) if (d and not d['modded']) else None
-                    p["coalition"] = m['coal'] if m else None
+                    if m is not None:
+                        if at >= (p.get("alliance_at") or 0):
+                            p["coalition"] = m['coal']
+                    elif not (p.get("alliance_at") or 0):
+                        p["coalition"] = None
                 except Exception:
                     # 坏码只记 skip_invalid（下方 maybe_guard 会给出该态），不拖垮解析
                     p["division"] = None
-                    p["coalition"] = None
+                    if not (p.get("alliance_at") or 0):
+                        p["coalition"] = None
                 act, nc = maybe_guard(st, pid, val, DIV_META, UNIT_NAMES)
                 if act == 'push' and st.rcon_link is not None:
                     resp = st.rcon_link.command('setpvar %s PlayerDeckContent %s' % (pid, nc))
@@ -624,6 +645,7 @@ def parse_line(st, line, ts=None):
             p["ip"] = g["ip"]
             if p["online"]:
                 p["online"] = False
+                p["ready"] = False
                 if not st.suppress_events:
                     p["left_at"] = time.time()
             st.emit("leave", "玩家 %s 离开（%s）" % (p["name"] or pid,
@@ -1099,15 +1121,17 @@ RCON_POLL_IDLE = 60.0           # T6：空房 likewise 60s（原 0.5/2s 是 dis 
 
 
 def roster_source_from_env(env):
-    """名单来源："rcon"（默认，60 秒一次的点名）或 "log"（日志事件，实时）。
+    """名单来源：
+    - "hybrid"（默认）：日志 0.2s 实时进出 + RCON 启动播种 + 每 60s 对账自愈纠偏；
+    - "log"：纯日志事件实时跟踪；
+    - "rcon"：仅以 60s 一次的 RCON 点名快照为准。
 
-    由环境变量 WARNO_ROSTER_SOURCE 设定，这样服务器上切来源只改 systemd 配置，
-    程序文件和仓库保持一致。写了不认识的值一律回到 rcon，绝不因为拼错就乱来。"""
+    由环境变量 WARNO_ROSTER_SOURCE 设定，不认识的值一律回到 hybrid。"""
     value = (env.get("WARNO_ROSTER_SOURCE") or "").strip().lower()
-    return value if value in ("rcon", "log") else "rcon"
+    return value if value in ("hybrid", "rcon", "log") else "hybrid"
 
 
-ROSTER_SOURCE = roster_source_from_env(os.environ)   # T6：影子期默认 rcon 权威；24h 零漂移后切 "log"
+ROSTER_SOURCE = roster_source_from_env(os.environ)
 
 
 def rcon_config(container):
@@ -2367,15 +2391,17 @@ def log_online(st):
 
 
 def reconcile(st):
-    """T6 + BUG-032：日志名单与 RCON 名单对账（连续两轮不一致才计数/记审计）。
+    """T6 + BUG-032：日志名单与 RCON 名单对账（连续两轮不一致才计数/记审计并自动纠偏）。
 
     2026-12-12 排查证实单轮差异均为 0.2s 级日志刷盘时间差，60s 内自愈；
-    仅同一玩家连续两轮都在差异集合里，才视为真正漂移并计入 roster_mismatches。
+    仅同一玩家连续两轮都在差异集合里，才视为真正漂移：记入 roster_mismatches，
+    并把日志侧 online 状态自动对齐回 RCON 权威名单，彻底杜绝幽灵玩家或漏人长期残留。
     """
     if st.rcon_online is None:
         return []
     lo = log_online(st)
-    ro = {str(i) for i, _ in st.rcon_online}
+    ro_map = {str(i): nm for i, nm in st.rcon_online}
+    ro = set(ro_map.keys())
     diff = lo ^ ro
     prev = getattr(st, "_pending_mismatch", set())
     if not diff:
@@ -2385,10 +2411,32 @@ def reconcile(st):
     st._pending_mismatch = set(diff)
     if not confirmed:
         return []
+    log_only = sorted((lo - ro) & confirmed)
+    rcon_only = sorted((ro - lo) & confirmed)
+    with st.lock:
+        now = time.time()
+        for pid in log_only:
+            p = st.players.get(pid)
+            if p is not None:
+                p["online"] = False
+                p["ready"] = False
+                p["left_at"] = now
+        for pid in rcon_only:
+            p = st.player(pid)
+            p["online"] = True
+            nm = ro_map.get(pid)
+            if nm:
+                if not p.get("original_name"):
+                    p["original_name"] = nm
+                if not p.get("name"):
+                    p["name"] = nm
+    # 已自动纠偏的 pid 移出待确认集合，避免下一轮重复计数
+    st._pending_mismatch -= confirmed
     st.roster_mismatches += 1
     audit('roster_mismatch', {'room': st.container,
-                              'log_only': sorted((lo - ro) & confirmed),
-                              'rcon_only': sorted((ro - lo) & confirmed)})
+                              'log_only': log_only,
+                              'rcon_only': rcon_only,
+                              'healed': True})
     return sorted(confirmed)
 
 
