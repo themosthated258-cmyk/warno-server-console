@@ -34,17 +34,17 @@ async function restartRoomCard(r: Room) {
   if (
     !(await askConfirm({
       title: "重启房间",
-      message: `确定要重启房间「${roomDisplayName(r.container)}」吗？${onlineWarn}`,
+      message: `确定要重启房间「${roomDisplayName(r.id)}」吗？${onlineWarn}`,
       confirmText: r.players_online > 0 ? `仍要重启（${r.players_online}人在线）` : "确认重启",
       danger: true,
     }))
   ) {
     return;
   }
-  restartingRoom.value = r.container;
+  restartingRoom.value = r.id;
   try {
-    await api.restartRoom(r.container);
-    toast(`已向 ${roomDisplayName(r.container)} 发送重启指令`, "success");
+    await api.restartRoom(r.id);
+    toast(`已向 ${roomDisplayName(r.id)} 发送重启指令`, "success");
   } catch (e: any) {
     toast(e?.message || "重启房间失败", "error");
   } finally {
@@ -91,7 +91,7 @@ const filteredRooms = computed(() => {
     if (!q) return true;
     return matchesFuzzyQuery(q, [
       r.name,
-      r.container,
+      r.id,
       r.site,
       maps.value[r.map],
       mapLabel(r.map),
@@ -102,7 +102,7 @@ const filteredRooms = computed(() => {
   return [...list].sort((a, b) => {
     if (a.running !== b.running) return a.running ? -1 : 1;
     if (b.players_online !== a.players_online) return b.players_online - a.players_online;
-    return roomDisplayName(a.container).localeCompare(roomDisplayName(b.container), "zh-CN");
+    return roomDisplayName(a.id).localeCompare(roomDisplayName(b.id), "zh-CN");
   });
 });
 
@@ -248,10 +248,10 @@ function jumpToPlayer(container: string, p: Player) {
         <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2 max-h-60 overflow-y-auto">
           <button
             v-for="hit in globalPlayerHits"
-            :key="`${hit.room.container}-${hit.player.id || hit.player.name}`"
+            :key="`${hit.room.id}-${hit.player.id || hit.player.name}`"
             type="button"
             class="btn-tactile rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-3 py-2.5 text-left flex items-center justify-between gap-2.5 cursor-pointer"
-            @click="jumpToPlayer(hit.room.container, hit.player)"
+            @click="jumpToPlayer(hit.room.id, hit.player)"
           >
             <div class="min-w-0 flex-1 space-y-1">
               <div class="flex items-center gap-1.5 min-w-0">
@@ -282,8 +282,8 @@ function jumpToPlayer(container: string, p: Player) {
               <div class="flex items-center gap-1.5 text-[11px] text-[var(--ink-2)] truncate">
                 <span class="truncate">{{ hit.divLabel }}</span>
                 <span class="text-[var(--ink-3)]">·</span>
-                <span class="truncate text-[var(--accent-text)] font-medium" :title="hit.room.container">
-                  {{ roomDisplayName(hit.room.container) }}
+                <span class="truncate text-[var(--accent-text)] font-medium" :title="hit.room.id">
+                  {{ roomDisplayName(hit.room.id) }}
                 </span>
               </div>
             </div>
@@ -353,7 +353,7 @@ function jumpToPlayer(container: string, p: Player) {
             v-for="r in filteredRooms"
             :key="r.id"
             class="surface-card rounded-2xl transition hover:bg-[var(--bg-hover)]/35 p-5 flex flex-col justify-between gap-4 cursor-pointer group"
-            @click="selectRoom(r.container, 'players')"
+            @click="selectRoom(r.id, 'players')"
           >
             <div class="space-y-3">
               <div class="flex items-start justify-between gap-2">
@@ -365,9 +365,9 @@ function jumpToPlayer(container: string, p: Player) {
                     />
                     <h3
                       class="font-semibold text-sm text-[var(--ink)] truncate group-hover:text-[var(--accent-text)] transition-colors"
-                      :title="`${roomDisplayName(r.container)} (${r.container})`"
+                      :title="`${roomDisplayName(r.id)} (${r.id})`"
                     >
-                      {{ roomDisplayName(r.container) }}
+                      {{ roomDisplayName(r.id) }}
                     </h3>
                   </div>
                   <div class="mt-1 flex items-center gap-2 text-[11px] text-[var(--ink-3)]">
@@ -424,7 +424,7 @@ function jumpToPlayer(container: string, p: Player) {
                   type="button"
                   class="inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--ink)] cursor-pointer transition"
                   title="点击直达并定位该玩家"
-                  @click.stop="jumpToPlayer(r.container, p)"
+                  @click.stop="jumpToPlayer(r.id, p)"
                 >
                   <span
                     class="w-1.5 h-1.5 rounded-full"
@@ -443,7 +443,7 @@ function jumpToPlayer(container: string, p: Player) {
               <button
                 type="button"
                 class="btn-tactile inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent)] text-[var(--accent-text)] hover:text-white px-3 py-1.5 text-xs font-semibold cursor-pointer"
-                @click.stop="selectRoom(r.container, 'players')"
+                @click.stop="selectRoom(r.id, 'players')"
               >
                 <Users class="w-3.5 h-3.5" />
                 进入大厅
@@ -451,38 +451,38 @@ function jumpToPlayer(container: string, p: Player) {
               </button>
               <div class="flex items-center gap-1">
                 <button
-                  v-if="can('room_ops', r.container)"
+                  v-if="can('room_ops', r.id)"
                   type="button"
                   class="btn-tactile inline-flex items-center gap-1 rounded-lg hover:bg-[var(--bg-subtle)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2 py-1.5 text-xs cursor-pointer"
-                  @click.stop="selectRoom(r.container, 'maps')"
+                  @click.stop="selectRoom(r.id, 'maps')"
                 >
                   <MapIcon class="w-3.5 h-3.5" />换图
                 </button>
                 <button
-                  v-if="can('guard', r.container) || can('view', r.container)"
+                  v-if="can('guard', r.id) || can('view', r.id)"
                   type="button"
                   class="btn-tactile inline-flex items-center gap-1 rounded-lg hover:bg-[var(--bg-subtle)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2 py-1.5 text-xs cursor-pointer"
-                  @click.stop="selectRoom(r.container, 'guard')"
+                  @click.stop="selectRoom(r.id, 'guard')"
                 >
                   <ShieldCheck class="w-3.5 h-3.5" />保安
                 </button>
                 <button
-                  v-if="can('room_ops', r.container)"
+                  v-if="can('room_ops', r.id)"
                   type="button"
                   class="btn-tactile inline-flex items-center gap-1 rounded-lg hover:bg-[var(--bg-subtle)] text-[var(--ink-2)] hover:text-[var(--ink)] px-2 py-1.5 text-xs cursor-pointer"
-                  @click.stop="selectRoom(r.container, 'settings')"
+                  @click.stop="selectRoom(r.id, 'settings')"
                 >
                   <Sliders class="w-3.5 h-3.5" />设置
                 </button>
                 <button
-                  v-if="can('room_ops', r.container)"
+                  v-if="can('room_ops', r.id)"
                   type="button"
-                  :disabled="restartingRoom === r.container"
+                  :disabled="restartingRoom === r.id"
                   class="btn-tactile inline-flex items-center gap-1 rounded-lg hover:bg-[var(--pact-soft)] text-[var(--ink-2)] hover:text-[var(--pact)] px-2 py-1.5 text-xs cursor-pointer disabled:opacity-50"
                   title="重启该房间容器"
                   @click.stop="restartRoomCard(r)"
                 >
-                  <RotateCcw class="w-3.5 h-3.5" :class="restartingRoom === r.container ? 'animate-spin' : ''" />重启
+                  <RotateCcw class="w-3.5 h-3.5" :class="restartingRoom === r.id ? 'animate-spin' : ''" />重启
                 </button>
               </div>
             </div>
@@ -514,7 +514,7 @@ function jumpToPlayer(container: string, p: Player) {
                 class="inline-block mr-1.5 px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[11px] text-[var(--ink-2)] max-w-[180px] truncate align-bottom"
                 :title="ev.room"
               >
-                {{ roomDisplayName(ev.room) }}
+                {{ roomDisplayName(ev.room_id || ev.room || "") }}
               </span>
               <span class="text-[var(--ink)] break-words">{{ describe(ev, maps) }}</span>
             </div>

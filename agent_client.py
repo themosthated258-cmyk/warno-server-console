@@ -155,6 +155,17 @@ class AgentClient(object):
     def deckguard(self):
         return self._get("/deckguard")
 
+    def states(self, full=False):
+        """BUG-038：一次请求取回本节点全部房间详情 + 保安配置。
+
+        旧版采集器（< v0.2.2）没有这个接口，会返回 404，
+        调用方捕获异常后自动退回逐房拉取。
+        """
+        p = "/states"
+        if full:
+            p += "?full=1"
+        return self._get(p)
+
     def empty_restart(self):
         return self._get("/emptyrestart")
 

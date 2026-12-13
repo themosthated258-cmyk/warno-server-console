@@ -56,7 +56,7 @@ async function loadSnapshots() {
     });
     snapshots.value = res.items || [];
     if (!snapCreateRoom.value && rooms.value.length) {
-      snapCreateRoom.value = rooms.value[0].container;
+      snapCreateRoom.value = rooms.value[0].id;
     }
   } catch (e: any) {
     toast(e?.message || "读取配置快照失败", "error");
@@ -65,7 +65,7 @@ async function loadSnapshots() {
 
 async function createManualSnapshot() {
   const sc = snapCreateScope.value;
-  const rm = sc === "users" ? "" : snapCreateRoom.value || rooms.value[0]?.container || "";
+  const rm = sc === "users" ? "" : snapCreateRoom.value || rooms.value[0]?.id || "";
   if (sc !== "users" && !rm) {
     toast("请先选择要拍快照的房间", "error");
     return;
@@ -469,8 +469,8 @@ onUnmounted(() => {
             class="surface-control rounded-lg px-3 py-1.5 text-[var(--ink)] max-w-[180px] focus:outline-none"
           >
             <option value="">全部房间</option>
-            <option v-for="r in rooms" :key="r.container" :value="r.container">
-              {{ roomDisplayName(r.container) }}
+            <option v-for="r in rooms" :key="r.id" :value="r.id">
+              {{ roomDisplayName(r.id) }}
             </option>
           </select>
           <input
@@ -585,8 +585,8 @@ onUnmounted(() => {
             v-model="snapCreateRoom"
             class="surface-control rounded-lg px-3 py-1.5 text-xs text-[var(--ink)] max-w-[240px]"
           >
-            <option v-for="r in rooms" :key="r.container" :value="r.container">
-              {{ roomDisplayName(r.container) }}
+            <option v-for="r in rooms" :key="r.id" :value="r.id">
+              {{ roomDisplayName(r.id) }}
             </option>
           </select>
 
@@ -809,18 +809,18 @@ onUnmounted(() => {
           <div v-if="!form.allRooms" class="flex flex-wrap gap-1.5">
             <button
               v-for="r in rooms"
-              :key="r.container"
+              :key="r.id"
               type="button"
               class="btn-tactile rounded-lg px-2.5 py-1.5 cursor-pointer"
               :class="
-                form.selectedRooms.includes(r.container)
+                form.selectedRooms.includes(r.id)
                   ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
                   : 'surface-control text-[var(--ink-2)] hover:text-[var(--ink)]'
               "
-              :title="r.container"
-              @click="toggleRoomScope(r.container)"
+              :title="r.id"
+              @click="toggleRoomScope(r.id)"
             >
-              {{ roomDisplayName(r.container) }}
+              <span class="opacity-70 mr-1">{{ r.site }}</span>{{ roomDisplayName(r.id) }}
             </button>
           </div>
         </div>

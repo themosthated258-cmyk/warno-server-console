@@ -32,7 +32,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 MIN_AGENT_VERSION = "0.1.0"
 REC_AGENT_VERSION = "0.2.0"
 PROTOCOL = 1          # 浏览器和这个服务约定好的协议版本；对不上时网页会提示刷新
@@ -125,6 +125,13 @@ def public_room(raw, site, site_name=None):
             "ready": bool(p.get("ready")),
             "hits": p.get("hits"),
         })
+    # BUG-037：把房间实时参数（variables.ini + RCON 实时值）下发给前端，
+    # 房密一律不外泄明文，只给一个布尔 password_set。
+    safe_settings = {}
+    for k, v in (settings or {}).items():
+        if str(k).strip().lower() == "password":
+            continue
+        safe_settings[str(k)] = v
     return {
         "id": "%s/%s" % (site, container),
         "site": site_name or site,
@@ -141,6 +148,9 @@ def public_room(raw, site, site_name=None):
         "checked_at": raw.get("rcon_at"),
         "updated_at": time.time(),
         "players": players,
+        "settings": safe_settings,
+        "password_set": bool(server.get("password_set")),
+        "boot_count": _int(server.get("boot_count"), 0),
     }
 
 
@@ -149,9 +159,20 @@ def public_player(p):
 
 
 def _allow_room(room_name, allowed_rooms):
+    """判断某个房间是否在授权范围内。
+
+    room_name 可能是裸容器名（warno-server1），也可能是全局唯一 room_id（VPS1/warno-server1）。
+    旧数据里的裸名授权继续生效：授权 warno-server1 时两个节点的同名房间都放行；
+    要精确到节点，请授权完整的 site/container。
+    """
     if allowed_rooms is None or "*" in allowed_rooms:
         return True
-    return room_name in allowed_rooms
+    rm = str(room_name or "")
+    if rm in allowed_rooms:
+        return True
+    if "/" in rm:
+        return rm.split("/", 1)[1] in allowed_rooms
+    return False
 
 
 # ---------------------------------------------------------------- 事件记录
@@ -236,6 +257,36 @@ class Store(object):
                 self.cond.notify_all()
             return item
 
+    def clear_password_after_boot(self, site, container):
+        """BUG-037：检测到房间重启（boot_count 增长）后，网页侧房密缓存必须清掉。
+
+        游戏服重启后一律按 variables.ini 重新初始化，RCON 改过的房密不再有效。
+        """
+        rid = "%s/%s" % (site, container)
+        if rid not in self.room_passwords:
+            return
+        self.set_room_password(rid, "")
+        if self.auth_db is not None:
+            try:
+                self.auth_db.set_room_kv(rid, "Password", "")
+            except Exception:
+                pass
+        if self.rich_events:
+            self.emit_custom("room_password", room=rid, password="")
+
+    def apply_site(self, site, rooms, st_obj=None):
+        """只刷新一个站点的房间（独立轮询线程用），其他站点原样保留。"""
+        with self.cond:
+            merged = {k: list(v.values()) for k, v in self.sites.items()}
+            status = dict(self.status)
+        if rooms is not None:
+            merged[site] = rooms
+        else:
+            merged.pop(site, None)
+        if st_obj is not None:
+            status[site] = st_obj
+        return self.apply(merged, status)
+
     def get_recent_rcon(self, room, limit=80):
         limit = max(1, min(int(limit or 80), 200))
         with self.cond:
@@ -297,6 +348,9 @@ class Store(object):
                 self.seq += 1
                 event = {"seq": self.seq, "kind": kind, "at": round(time.time(), 3)}
                 event.update(fields)
+                # 房间事件额外带全局唯一 room_id，权限过滤与前端展示据此精确区分节点
+                if event.get("site") and event.get("room"):
+                    event["room_id"] = "%s/%s" % (event["site"], event["room"])
                 self.events.append(event)
                 out.append(event)
 
@@ -323,6 +377,9 @@ class Store(object):
                         continue
                     if old["map"] != cur["map"]:
                         emit("map", site=site, room=container, frm=old["map"], to=cur["map"])
+                    # BUG-037：外部/看门狗重启也会让游戏服按 variables.ini 重置参数
+                    if _int(old.get("boot_count"), 0) < _int(cur.get("boot_count"), 0):
+                        self.clear_password_after_boot(site, container)
                     if old["phase"] != cur["phase"]:
                         emit("phase", site=site, room=container, frm=old["phase"], to=cur["phase"])
                     if self.rich_events and (
@@ -374,7 +431,7 @@ class Store(object):
             for name, rooms in self.sites.items():
                 filtered_sites[name] = [
                     rooms[c] for c in sorted(rooms)
-                    if _allow_room(c, allowed_rooms)
+                    if _allow_room("%s/%s" % (name, c), allowed_rooms)
                 ]
             return {
                 "seq": self.seq,
@@ -399,7 +456,8 @@ class Store(object):
             evs = [
                 e for e in self.events
                 if e["seq"] > since
-                and (not e.get("room") or _allow_room(e["room"], allowed_rooms))
+                and (not (e.get("room_id") or e.get("room"))
+                     or _allow_room(e.get("room_id") or e.get("room"), allowed_rooms))
             ]
             return evs, complete, cur_seq
 
@@ -440,6 +498,8 @@ class Handler(BaseHTTPRequestHandler):
     data_root = None
     maps = {}
     maps_list = []
+    image_base_url = ""     # 卡图 CDN 前缀（如 https://cdn.xxx），留空走相对路径
+    poke_hook = None        # 写操作后立刻唤醒对应站点轮询线程的回调
     auth_db = None          # AuthDB 实例；为 None 时保持本地只读模式
     ops = None              # BaseOpsBackend 实例
     deck_engine = None      # DeckEngine 实例
@@ -487,6 +547,21 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return self.auth_db.verify_session(self._cookie_token())
 
+    def _normalize_room_segs(self, segs):
+        """把 /api/rooms/<site>/<container>/<action> 两段式合并成 room_id。
+
+        首段是已知节点名（且第二段不是 deck）时合并为 site/container；
+        单段式（含 URL 编码的 VPS1%2Fwarno-server1）与旧裸名都不受影响。
+        """
+        if len(segs) >= 3 and segs[1] != "deck":
+            try:
+                sites = set(self.store.sites.keys())
+            except Exception:
+                sites = set()
+            if segs[0] in sites:
+                return ["%s/%s" % (segs[0], segs[1])] + segs[2:]
+        return segs
+
     def _filter_events_for_user(self, events, user):
         """按用户权限过滤事件：rcon_log 只给对该房间有 rcon 权限的账号。"""
         out = []
@@ -497,6 +572,16 @@ class Handler(BaseHTTPRequestHandler):
                         continue
             out.append(e)
         return out
+
+    def _poke_room(self, room):
+        """BUG-038：写操作成功后立刻唤醒该房间所属站点的轮询线程，让结果秒上屏。"""
+        fn = getattr(self, "poke_hook", None)
+        if fn is None:
+            return
+        try:
+            fn(room)
+        except Exception:
+            pass
 
     def _record_bytes(self, n, category="api", user=None):
         if self.traffic is not None:
@@ -624,6 +709,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True, "protocol": PROTOCOL, "version": VERSION,
                 "seq": snap["seq"], "snapshot": snap, "maps": self.maps,
                 "room_passwords": self.store.get_room_passwords(allowed_rooms=rooms_scope),
+                "image_base_url": getattr(self, "image_base_url", "") or "",
                 "user": user,
             }, user=user)
 
@@ -760,6 +846,7 @@ class Handler(BaseHTTPRequestHandler):
         # ---- 房间级读接口 ----
         if path.startswith("/api/rooms/"):
             segs = [unquote(s) for s in path[len("/api/rooms/"):].split("/") if s]
+            segs = self._normalize_room_segs(segs)
             if len(segs) == 2 and segs[1] == "rcon-history":
                 room = segs[0]
                 user, err = self._require_auth("rcon", room=room)
@@ -1130,6 +1217,7 @@ class Handler(BaseHTTPRequestHandler):
         # ---- 房间操作接口 ----
         if path.startswith("/api/rooms/"):
             segs = [unquote(s) for s in path[len("/api/rooms/"):].split("/") if s]
+            segs = self._normalize_room_segs(segs)
             if len(segs) == 2:
                 return self._handle_room_post(segs[0], segs[1])
 
@@ -1185,6 +1273,7 @@ class Handler(BaseHTTPRequestHandler):
                 res = self.ops.kick(room, pid)
                 _rcon_log(room, res["command"], res["reply"], res["ok"])
                 _audit("kick", target=pid, detail=res, ok=res["ok"], result=res["reply"])
+                self._poke_room(room)
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
             if action == "switch-side":
@@ -1192,6 +1281,7 @@ class Handler(BaseHTTPRequestHandler):
                 res = self.ops.switch_side(room, pid, body.get("alliance"))
                 _rcon_log(room, res["command"], res["reply"], res["ok"])
                 _audit("switch_side", target=pid, detail=res, ok=res["ok"], result=res["reply"])
+                self._poke_room(room)
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
             if action == "rename":
@@ -1199,6 +1289,7 @@ class Handler(BaseHTTPRequestHandler):
                 res = self.ops.rename(room, pid, body.get("name"))
                 _rcon_log(room, res["command"], res["reply"], res["ok"])
                 _audit("rename", target=pid, detail=res, ok=res["ok"], result=res["reply"])
+                self._poke_room(room)
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
             if action == "ban":
@@ -1248,6 +1339,7 @@ class Handler(BaseHTTPRequestHandler):
                        detail={"hours": hours, "rooms": persist_rooms, "reason": reason,
                                "merge_all": merge_all, "count": len(pids)},
                        ok=res["ok"], result=res["reply"])
+                self._poke_room(room)
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
             if action == "unban":
@@ -1279,6 +1371,7 @@ class Handler(BaseHTTPRequestHandler):
                 _audit("unban", target=",".join(pids),
                        detail={"rooms": persist_rooms, "merge_all": merge_all, "count": len(pids)},
                        ok=res["ok"], result=res["reply"])
+                self._poke_room(room)
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
             if action == "ban-sync":
@@ -1320,6 +1413,7 @@ class Handler(BaseHTTPRequestHandler):
                                "remove_ids": remove_ids, "merge_all": merge_all,
                                "persist": res.get("persist")},
                        ok=bool(res.get("ok")))
+                self._poke_room(room)
                 return self._json(res, 200 if res.get("ok") else 502, user=user)
 
             if action == "map":
@@ -1328,6 +1422,7 @@ class Handler(BaseHTTPRequestHandler):
                 _rcon_log(room, res["command"], res["reply"], res["ok"])
                 _audit("change_map", target=str(mcode or ""), detail=res,
                        ok=res["ok"], result=res["reply"])
+                self._poke_room(room)
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
             if action == "rotation":
@@ -1352,6 +1447,7 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                 _audit("set_rotation", detail={"count": len(maps)},
                        ok=bool(res.get("ok")), result=str(res.get("note") or ""))
+                self._poke_room(room)
                 return self._json(res, 200 if res.get("ok") else 400, user=user)
 
             if action == "setting":
@@ -1370,11 +1466,23 @@ class Handler(BaseHTTPRequestHandler):
                     res["room_password"] = pw_clean
                     if self.store.rich_events:
                         self.store.emit_custom("room_password", room=room, password=pw_clean)
+                self._poke_room(room)
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
             if action == "restart":
                 res = self.ops.restart_rooms([room])
                 _audit("restart", detail=res, ok=bool(res.get("ok")))
+                # BUG-037：重启后游戏服按 variables.ini 重新初始化，网页侧的房密缓存必须一起清掉
+                if res.get("ok"):
+                    self.store.set_room_password(room, "")
+                    if self.auth_db:
+                        try:
+                            self.auth_db.set_room_kv(room, "Password", "")
+                        except Exception:
+                            pass
+                    if self.store.rich_events:
+                        self.store.emit_custom("room_password", room=room, password="")
+                self._poke_room(room)
                 return self._json(res, 200 if res.get("ok") else 502, user=user)
 
             if action == "guard":
@@ -1405,6 +1513,7 @@ class Handler(BaseHTTPRequestHandler):
                 if res.get("ok") and self.store.rich_events:
                     self.store.emit_custom("guard_update", room=room,
                                            enabled=res["enabled"], banned=res["banned"])
+                self._poke_room(room)
                 return self._json(res, 200 if res.get("ok") else 400, user=user)
 
             if action == "deck-push":
@@ -1414,6 +1523,7 @@ class Handler(BaseHTTPRequestHandler):
                 _rcon_log(room, res["command"], res["reply"], res["ok"], source="deck_edit")
                 _audit("deck_push", target=pid, detail={"deck_len": len(str(code or ""))},
                        ok=res["ok"], result=res["reply"])
+                self._poke_room(room)
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
             if action == "rcon":
@@ -1434,6 +1544,7 @@ class Handler(BaseHTTPRequestHandler):
                         res["room_password"] = pw_raw
                         if self.store.rich_events:
                             self.store.emit_custom("room_password", room=room, password=pw_raw)
+                self._poke_room(room)
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
         except (ValueError, TypeError) as e:
@@ -1764,6 +1875,10 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             etag = ""
         extra["Cache-Control"] = "public, max-age=31536000, immutable" if is_immutable else "no-cache"
+        # 卡图要能被 cdn. 子域名（另一 Origin）直接跨域加载
+        if force_img or ext in (".webp", ".png", ".svg", ".jpg", ".jpeg"):
+            extra["Access-Control-Allow-Origin"] = "*"
+            extra["Timing-Allow-Origin"] = "*"
         if etag:
             extra["ETag"] = etag
             inm = (self.headers.get("If-None-Match") or "").strip()
@@ -1800,7 +1915,7 @@ class Server(ThreadingHTTPServer):
 def serve(store, port, static_dir, maps=None, host="127.0.0.1",
           auth_db=None, ops=None, traffic=None, cookie_secure=False,
           deck_engine=None, images_dir=None, maps_list=None, data_root=None,
-          trust_proxy="cloudflare"):
+          trust_proxy="cloudflare", image_base_url="", poke_hook=None):
     """启动网页服务，返回 (服务对象, 后台线程)。"""
     if auth_db is not None:
         if getattr(store, "auth_db", None) is None:
@@ -1826,6 +1941,8 @@ def serve(store, port, static_dir, maps=None, host="127.0.0.1",
         "traffic": traffic if traffic is not None else TrafficMeter(),
         "cookie_secure": bool(cookie_secure),
         "trust_proxy": trust_proxy,
+        "image_base_url": (image_base_url or "").rstrip("/"),
+        "poke_hook": poke_hook,
         "_sse_lock": threading.Lock(),
         "_sse_total": 0,
         "_sse_by_user": {},
@@ -1836,24 +1953,65 @@ def serve(store, port, static_dir, maps=None, host="127.0.0.1",
     return httpd, thread
 
 
-def load_maps_list(path=None):
-    """返回完整地图列表 [{code, name, zh, mode}, ...]（供换图与轮换池页面搜索）。"""
-    path = path or os.path.join(_ROOT, "data", "maps_pool.json")
+def _parse_maps_pool(path):
+    """读取 {"maps": [...]} 结构的地图池，失败返回 None。"""
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        out = []
-        for m in data.get("maps", []):
-            if m.get("code"):
-                out.append({
-                    "code": m["code"],
-                    "name": m.get("name") or m["code"],
-                    "zh": m.get("zh") or m.get("name") or m["code"],
-                    "mode": m.get("mode") or "",
-                })
-        return out
-    except (OSError, ValueError, KeyError, TypeError):
-        return []
+    except (OSError, ValueError):
+        return None
+    out = []
+    for m in (data.get("maps") or []):
+        if isinstance(m, dict) and m.get("code"):
+            out.append({
+                "code": m["code"],
+                "name": m.get("name") or m["code"],
+                "zh": m.get("zh") or m.get("name") or m["code"],
+                "mode": m.get("mode") or "",
+            })
+    return out or None
+
+
+def _parse_maps_json(path):
+    """读取 meta/maps.json（官方地图列表数组），失败返回 None。"""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict):
+        data = data.get("maps") or []
+    if not isinstance(data, list):
+        return None
+    out = []
+    for m in data:
+        if isinstance(m, dict) and m.get("code"):
+            out.append({
+                "code": m["code"],
+                "name": m.get("name") or m["code"],
+                "zh": m.get("zh") or m.get("name") or m["code"],
+                "mode": m.get("mode") or "",
+            })
+    return out or None
+
+
+def load_maps_list(path=None):
+    """返回完整地图列表 [{code, name, zh, mode}, ...]（供换图与轮换池页面搜索）。
+
+    BUG-035：data/ 属于运行目录（不入库、不随部署包分发），线上漏传就整页「无匹配地图」。
+    这里做多级回退：显式路径或 data/maps_pool.json → meta/maps_pool.json → meta/maps.json。
+    """
+    candidates = []
+    if path:
+        candidates.append(("pool", path))
+    candidates.append(("pool", os.path.join(_ROOT, "data", "maps_pool.json")))
+    candidates.append(("pool", os.path.join(_ROOT, "meta", "maps_pool.json")))
+    candidates.append(("json", os.path.join(_ROOT, "meta", "maps.json")))
+    for kind, p in candidates:
+        out = _parse_maps_pool(p) if kind == "pool" else _parse_maps_json(p)
+        if out:
+            return out
+    return []
 
 
 def load_maps(path=None):
@@ -1872,8 +2030,11 @@ class ConfigSource(object):
         self.deck_engine = deck_engine
         self.clients = []
         self._room_lock = threading.Lock()
-        self._room_clients = {}
+        self._room_clients = {}   # room_id(site/container) -> AgentClient
+        self._bare_clients = {}   # 裸容器名 -> AgentClient（仅该裸名在全局唯一时才填）
+        self._bare_conflict = set()  # 多节点重名的裸容器名，必须用 room_id 精确指定
         self._last_rooms = {}   # (site, container) -> 上一次成功的 public_room，防单房瞬断丢人
+        self._poke_events = {}  # 站点名 -> Event，写操作后立刻唤醒该站点的独立轮询线程
         used_names = {}
         for group in cfg.get("groups", []):
             g_name = group.get("name") or group.get("id") or "服务器"
@@ -1886,16 +2047,96 @@ class ConfigSource(object):
                 self.clients.append((site_name, AgentClient(
                     srv.get("agent_url") or "", srv.get("agent_token") or "",
                     timeout=6.0, fingerprint=srv.get("agent_fingerprint") or "")))
+        for site_name, _ in self.clients:
+            self._poke_events[site_name] = threading.Event()
+
+    # ---------------- BUG-038：每站点独立轮询 + 写后秒刷 ----------------
+    def site_names(self):
+        return [n for n, _ in self.clients]
+
+    def poke_event(self, site_name):
+        return self._poke_events.get(site_name)
+
+    def poke_site(self, site_name):
+        ev = self._poke_events.get(site_name)
+        if ev is not None:
+            ev.set()
+
+    def poke_room(self, room_id):
+        """写操作成功后按 room_id 找到所属站点，立刻唤醒它的轮询线程。"""
+        rm = str(room_id or "")
+        if not rm:
+            return
+        if "/" in rm:
+            self.poke_site(rm.split("/", 1)[0])
+            return
+        with self._room_lock:
+            c = self._room_clients.get(rm) or self._bare_clients.get(rm)
+        if c is None:
+            return
+        for n, cl in self.clients:
+            if cl is c:
+                self.poke_site(n)
+                return
+
+    def fetch_one(self, name):
+        """只取一个站点的数据（独立轮询线程用），并维护该站点的房间路由。"""
+        client = dict(self.clients).get(name)
+        if client is None:
+            return None, {"ok": False, "error": "未知节点", "latency_ms": None, "at": time.time()}
+        eng = getattr(self, "deck_engine", None)
+        with self._room_lock:
+            site_prev = {c: rm for (s, c), rm in self._last_rooms.items() if s == name}
+        rooms, st_obj = self.fetch_site(name, client, deck_engine=eng, prev_rooms=site_prev)
+        if rooms is not None:
+            with self._room_lock:
+                live = set()
+                prefix = name + "/"
+                for rm in rooms:
+                    cn = rm.get("container")
+                    if cn:
+                        self._room_clients["%s%s" % (prefix, cn)] = client
+                        live.add(cn)
+                        self._last_rooms[(name, cn)] = rm
+                for k in [k for k in self._room_clients if k.startswith(prefix)
+                          and k.split("/", 1)[1] not in live]:
+                    self._room_clients.pop(k, None)
+                for k in [k for k in self._last_rooms if k[0] == name and k[1] not in live]:
+                    self._last_rooms.pop(k, None)
+                self._rebuild_bare_map(self._room_clients)
+        return rooms, st_obj
 
     def client_for_room(self, room):
+        """按 room_id(site/container) 精确路由到节点采集器；裸名仅在全局唯一时兼容。"""
+        rm = str(room or "")
         lock = getattr(self, "_room_lock", None)
         clients_map = getattr(self, "_room_clients", None)
         if lock is not None and clients_map is not None:
             with lock:
-                c = clients_map.get(room)
+                c = clients_map.get(rm)
+                if c is None and "/" not in rm:
+                    bare = getattr(self, "_bare_clients", None) or {}
+                    conflict = getattr(self, "_bare_conflict", None) or set()
+                    if rm in bare and rm not in conflict:
+                        c = bare[rm]
             if c is not None:
                 return c
         return self.clients[0][1] if len(self.clients) == 1 else None
+
+    def _rebuild_bare_map(self, clients_map):
+        """重算裸容器名兼容映射：同名的跨节点房间一律标记为冲突，禁止再走裸名。"""
+        bare, conflict = {}, set()
+        for rid, c in clients_map.items():
+            if "/" not in rid:
+                continue
+            b = rid.split("/", 1)[1]
+            if b in bare and bare[b] is not c:
+                conflict.add(b)
+            bare[b] = c
+        for b in conflict:
+            bare.pop(b, None)
+        self._bare_clients = bare
+        self._bare_conflict = conflict
 
     def fetch(self):
         sites, status = {}, {}
@@ -1929,7 +2170,8 @@ class ConfigSource(object):
                         for rm in rooms:
                             c_name = rm.get("container")
                             if c_name:
-                                clients_map[c_name] = client
+                                rid = "%s/%s" % (name, c_name)
+                                clients_map[rid] = client
                                 live_set.add(c_name)
                                 if isinstance(prev_map, dict):
                                     prev_map[(name, c_name)] = rm
@@ -1948,62 +2190,102 @@ class ConfigSource(object):
             t.start()
         for t in threads:
             t.join()
+        # 取数完成后按 site/container 精确重建路由表，并重算裸名兼容映射
+        if lock is not None and clients_map is not None:
+            client_by_site = dict(self.clients)
+            with lock:
+                for sname, rms in (sites or {}).items():
+                    c = client_by_site.get(sname)
+                    if c is None:
+                        continue
+                    prefix = sname + "/"
+                    for k in [k for k in clients_map if k.startswith(prefix)]:
+                        clients_map.pop(k, None)
+                    for rm in rms:
+                        cn = rm.get("container")
+                        if cn:
+                            clients_map["%s/%s" % (sname, cn)] = c
+                self._rebuild_bare_map(clients_map)
         return sites, status
+
+    @staticmethod
+    def _build_rooms(name, details, guard_cfg, deck_engine=None, prev_rooms=None):
+        """把采集器返回的房间详情整理成 public_room 列表（含卡组解码补全）。"""
+        prev_rooms = prev_rooms or {}
+        rooms = []
+        agent_version = ""
+        for container in sorted(details.keys()):
+            detail = details.get(container)
+            if not isinstance(detail, dict) or detail.get("ok") is False:
+                # 容器仍在列表里但单次取详情失败：保留上次缓存，不把人清零
+                if container in prev_rooms:
+                    rooms.append(prev_rooms[container])
+                continue
+            if not agent_version and detail.get("agent_version"):
+                agent_version = str(detail.get("agent_version"))
+            if deck_engine is not None:
+                g = guard_cfg.get(container) or {}
+                banned_ids = {
+                    int(b["id"]) for b in (g.get("banned") or [])
+                    if isinstance(b, dict) and isinstance(b.get("id"), int)
+                } if g.get("enabled") else set()
+                for p in (detail.get("online_players") or []):
+                    if not isinstance(p, dict):
+                        continue
+                    code = (p.get("deck") or "").strip()
+                    if not code:
+                        continue
+                    need_meta = (p.get("division") is None) or (p.get("coalition") is None)
+                    if not banned_ids and not need_meta:
+                        continue
+                    dec = deck_engine.decode_deck(code, banned_ids=banned_ids or None)
+                    if dec.get("ok"):
+                        if banned_ids:
+                            p["hits"] = int(dec.get("hits") or 0)
+                        if p.get("division") is None and dec.get("division") is not None:
+                            p["division"] = dec.get("division")
+                        if (
+                            p.get("coalition") is None
+                            and not dec.get("modded")
+                            and dec.get("coal") in (0, 1)
+                        ):
+                            p["coalition"] = dec.get("coal")
+            rooms.append(public_room(detail, name, name))
+        return rooms, agent_version
 
     @staticmethod
     def fetch_site(name, client, deck_engine=None, prev_rooms=None):
         t0 = time.monotonic()
         prev_rooms = prev_rooms or {}
         try:
-            containers = client._get("/servers").get("containers") or []
-            guard_cfg = {}
-            if deck_engine is not None:
-                try:
-                    guard_cfg = (client.deckguard() or {}).get("config") or {}
-                except Exception:
-                    guard_cfg = {}
-            rooms = []
-            agent_version = ""
-            for container in sorted(containers):
-                try:
-                    detail = client.room(container)
-                except Exception:
-                    detail = {"ok": False}
-                if not isinstance(detail, dict) or detail.get("ok") is False:
-                    # 容器仍在 /servers 列表里但单次取详情失败：保留上次缓存，不把人清零
-                    if container in prev_rooms:
-                        rooms.append(prev_rooms[container])
-                    continue
-                if not agent_version and detail.get("agent_version"):
-                    agent_version = str(detail.get("agent_version"))
+            details, guard_cfg, agent_version = {}, {}, ""
+            # BUG-038：优先走批量 /states（1 次请求拿全节点），旧采集器 404 时自动退回逐房
+            try:
+                batch = client.states()
+                if (isinstance(batch, dict) and batch.get("ok")
+                        and isinstance(batch.get("containers"), dict)):
+                    details = dict(batch["containers"])
+                    guard_cfg = ((batch.get("deckguard") or {}).get("config")) or {}
+                    agent_version = str(batch.get("agent_version") or "")
+            except Exception:
+                details = {}
+            if not details:
+                containers = client._get("/servers").get("containers") or []
                 if deck_engine is not None:
-                    g = guard_cfg.get(container) or {}
-                    banned_ids = {
-                        int(b["id"]) for b in (g.get("banned") or [])
-                        if isinstance(b, dict) and isinstance(b.get("id"), int)
-                    } if g.get("enabled") else set()
-                    for p in (detail.get("online_players") or []):
-                        if not isinstance(p, dict):
-                            continue
-                        code = (p.get("deck") or "").strip()
-                        if not code:
-                            continue
-                        need_meta = (p.get("division") is None) or (p.get("coalition") is None)
-                        if not banned_ids and not need_meta:
-                            continue
-                        dec = deck_engine.decode_deck(code, banned_ids=banned_ids or None)
-                        if dec.get("ok"):
-                            if banned_ids:
-                                p["hits"] = int(dec.get("hits") or 0)
-                            if p.get("division") is None and dec.get("division") is not None:
-                                p["division"] = dec.get("division")
-                            if (
-                                p.get("coalition") is None
-                                and not dec.get("modded")
-                                and dec.get("coal") in (0, 1)
-                            ):
-                                p["coalition"] = dec.get("coal")
-                rooms.append(public_room(detail, name, name))
+                    try:
+                        guard_cfg = (client.deckguard() or {}).get("config") or {}
+                    except Exception:
+                        guard_cfg = {}
+                for container in sorted(containers):
+                    try:
+                        details[container] = client.room(container)
+                    except Exception:
+                        details[container] = {"ok": False}
+            rooms, av = ConfigSource._build_rooms(
+                name, details, guard_cfg, deck_engine=deck_engine, prev_rooms=prev_rooms
+            )
+            if not agent_version:
+                agent_version = av
             now_ts = time.time()
             return rooms, {
                 "ok": True,
@@ -2177,18 +2459,66 @@ def run_poller(store, source, interval):
         time.sleep(interval)
 
 
+def run_poller_sites(store, source, interval):
+    """BUG-038：每个站点一个独立轮询线程。
+
+    VPS1 绝不等待跨国 VPS3 返回；写操作后 poke_site() 会立刻唤醒对应线程，
+    把操作上屏从「等下一个 3 秒周期」压到一次单程网络时间。
+    """
+    threads = []
+    for name in source.site_names():
+        ev = source.poke_event(name)
+
+        def work(n=name, e=ev):
+            while True:
+                try:
+                    rooms, st_obj = source.fetch_one(n)
+                    if rooms is None:
+                        # 取数失败：保留上一帧数据，只更新状态，绝不把人清零
+                        with store.cond:
+                            old = store.sites.get(n) or {}
+                            prev_st = store.status.get(n) or {}
+                        if st_obj is not None and prev_st:
+                            if prev_st.get("last_ok_at") and not st_obj.get("last_ok_at"):
+                                st_obj["last_ok_at"] = prev_st["last_ok_at"]
+                            if prev_st.get("agent_version") and not st_obj.get("agent_version"):
+                                st_obj["agent_version"] = prev_st["agent_version"]
+                            if prev_st.get("version_warning") and not st_obj.get("version_warning"):
+                                st_obj["version_warning"] = prev_st["version_warning"]
+                        if not old:
+                            with store.cond:
+                                if st_obj is not None:
+                                    store.status[n] = st_obj
+                            e.wait(interval)
+                            e.clear()
+                            continue
+                        rooms = [old[c] for c in sorted(old)]
+                    store.apply_site(n, rooms, st_obj)
+                except Exception as ex:
+                    sys.stderr.write("[取数] %s 出错：%s\n" % (n, ex))
+                e.wait(interval)
+                e.clear()
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        threads.append(t)
+    return threads
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="WARNO 控制器网页版服务端 v2")
     ap.add_argument("--config", default=os.path.join(_ROOT, "config.json"))
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--bind", default="127.0.0.1")
-    ap.add_argument("--interval", type=float, default=2.0, help="隔几秒取一次数")
+    ap.add_argument("--interval", type=float, default=0.5, help="隔几秒取一次数（BUG-038 提速后默认 0.5）")
     ap.add_argument("--demo", action="store_true", help="用假数据，不连服务器")
     ap.add_argument("--db", default="", help="启用 SQLite 认证与审计数据库路径（留空则本机免登录只读）")
     ap.add_argument("--secure-cookie", action="store_true", help="HTTPS 反代模式下开启 Secure Cookie")
     ap.add_argument("--trust-proxy", choices=("cloudflare", "nginx", "none"), default="cloudflare",
                     help="回环代理透传 IP 模式（默认 cloudflare 读取 CF-Connecting-IP）")
     ap.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
+    ap.add_argument("--image-base-url", default="",
+                    help="卡图 CDN 前缀（如 https://cdn.dingzhenzhengzhu.eu.cc），留空走相对路径")
     a = ap.parse_args(argv)
 
     auth_db = _auth.AuthDB(a.db) if a.db else None
@@ -2203,12 +2533,20 @@ def main(argv=None):
         source = ConfigSource(a.config, deck_engine=deck_engine)
         ops = AgentClientOpsBackend(source.client_for_room)
     static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+    poke_hook = None
+    if not a.demo:
+        poke_hook = source.poke_room
     httpd, _ = serve(
         store, a.port, static_dir, maps=load_maps(), host=a.bind,
         auth_db=auth_db, ops=ops, cookie_secure=a.secure_cookie,
         deck_engine=deck_engine, trust_proxy=a.trust_proxy,
+        image_base_url=a.image_base_url, poke_hook=poke_hook,
     )
-    threading.Thread(target=run_poller, args=(store, source, a.interval), daemon=True).start()
+    if a.demo:
+        # 演示模式只有一个假站点，沿用原来的单线程轮询
+        threading.Thread(target=run_poller, args=(store, source, a.interval), daemon=True).start()
+    else:
+        run_poller_sites(store, source, a.interval)
     url = "http://%s:%d/" % (a.bind, httpd.server_address[1])
     print("网页版服务端 v%s 已启动：%s   按 Ctrl+C 停止" % (VERSION, url))
     if a.open:

@@ -45,6 +45,7 @@ const {
   divisions,
   textOnly,
   roomPasswords,
+  imageBaseUrl,
 } = useAppState();
 const viewMode = ref<"coalition" | "table">("coalition");
 const hideEmpty = ref(false);
@@ -131,7 +132,7 @@ const selectedPlayers = computed(() =>
 );
 
 watch(
-  () => currentRoom.value?.container,
+  () => currentRoom.value?.id,
   () => {
     selectedIds.value = [];
     renameTarget.value = null;
@@ -206,7 +207,7 @@ async function doKick(p: Player) {
   if (
     !(await askConfirm({
       title: "踢出玩家",
-      message: `确定将玩家「${p.name}」(#${p.id}) 踢出房间「${roomDisplayName(r.container)}」吗？`,
+      message: `确定将玩家「${p.name}」(#${p.id}) 踢出房间「${roomDisplayName(r.id)}」吗？`,
       confirmText: "确认踢出",
       danger: true,
     }))
@@ -215,8 +216,8 @@ async function doKick(p: Player) {
   }
   busyKey.value = `kick-${p.id}`;
   try {
-    await api.kick(r.container, p.id);
-    toast(`已将 ${p.name} 踢出 ${roomDisplayName(r.container)}`, "success");
+    await api.kick(r.id, p.id);
+    toast(`已将 ${p.name} 踢出 ${roomDisplayName(r.id)}`, "success");
   } catch (e: any) {
     toast(e?.message || "踢出失败", "error");
   } finally {
@@ -230,7 +231,7 @@ async function doSwitchSide(p: Player) {
   const targetAlliance: 0 | 1 = p.coalition === 0 ? 1 : 0;
   busyKey.value = `side-${p.id}`;
   try {
-    await api.switchSide(r.container, p.id, targetAlliance);
+    await api.switchSide(r.id, p.id, targetAlliance);
     toast(`已将 ${p.name} 切换至${targetAlliance === 0 ? "北约(蓝方)" : "华约(红方)"}`, "success");
   } catch (e: any) {
     toast(e?.message || "跳边失败", "error");
@@ -251,7 +252,7 @@ async function submitRename(customName?: string) {
   if (!r || !p || !targetName) return;
   busyKey.value = `rename-${p.id}`;
   try {
-    await api.rename(r.container, p.id, targetName);
+    await api.rename(r.id, p.id, targetName);
     toast(`已将 #${p.id} 改名为 ${targetName}`, "success");
     renameTarget.value = null;
   } catch (e: any) {
@@ -269,17 +270,17 @@ function openBan(targets: Player | Player[]) {
   banReason.value = "";
   banScope.value = "room";
   banMergeAll.value = false;
-  banRooms.value = currentRoom.value ? [currentRoom.value.container] : [];
+  banRooms.value = currentRoom.value ? [currentRoom.value.id] : [];
 }
 
 function setBanScope(scope: "room" | "global") {
   banScope.value = scope;
-  const cur = currentRoom.value?.container;
+  const cur = currentRoom.value?.id;
   if (scope === "room") {
     banRooms.value = cur ? [cur] : [];
     banMergeAll.value = false;
   } else {
-    banRooms.value = rooms.value.filter((rm) => can("ban", rm.container)).map((rm) => rm.container);
+    banRooms.value = rooms.value.filter((rm) => can("ban", rm.id)).map((rm) => rm.id);
   }
 }
 
@@ -296,11 +297,11 @@ async function submitBan() {
   const r = currentRoom.value;
   const targets = banTargets.value;
   if (!r || !targets.length) return;
-  const targetRooms = banRooms.value.length ? banRooms.value : [r.container];
+  const targetRooms = banRooms.value.length ? banRooms.value : [r.id];
   const ids = targets.map((t) => t.id);
   busyKey.value = `ban-${ids[0]}`;
   try {
-    await api.ban(r.container, ids.length === 1 ? ids[0] : ids, Number(banHours.value) || 24, targetRooms, {
+    await api.ban(r.id, ids.length === 1 ? ids[0] : ids, Number(banHours.value) || 24, targetRooms, {
       reason: banReason.value.trim(),
       merge_all: banScope.value === "global" && banMergeAll.value,
       scope: banScope.value,
@@ -330,7 +331,7 @@ async function batchSwitchSide(alliance: 0 | 1) {
   let okCount = 0;
   try {
     for (const p of list) {
-      await api.switchSide(r.container, p.id, alliance);
+      await api.switchSide(r.id, p.id, alliance);
       okCount += 1;
     }
     toast(`已将 ${okCount} 名玩家切换至${alliance === 0 ? "北约" : "华约"}`, "success");
@@ -349,7 +350,7 @@ async function batchKick() {
   if (
     !(await askConfirm({
       title: "批量踢出玩家",
-      message: `确定要将选中的 ${list.length} 名玩家全部踢出房间「${roomDisplayName(r.container)}」吗？`,
+      message: `确定要将选中的 ${list.length} 名玩家全部踢出房间「${roomDisplayName(r.id)}」吗？`,
       confirmText: `踢出 ${list.length} 人`,
       danger: true,
     }))
@@ -360,10 +361,10 @@ async function batchKick() {
   let okCount = 0;
   try {
     for (const p of list) {
-      await api.kick(r.container, p.id);
+      await api.kick(r.id, p.id);
       okCount += 1;
     }
-    toast(`已从 ${roomDisplayName(r.container)} 批量踢出 ${okCount} 名玩家`, "success");
+    toast(`已从 ${roomDisplayName(r.id)} 批量踢出 ${okCount} 名玩家`, "success");
     selectedIds.value = [];
   } catch (e: any) {
     toast(e?.message || "批量踢出部分失败", "error");
@@ -390,10 +391,10 @@ function getOfflineRooms(): string[] {
   const r = currentRoom.value;
   if (!r) return [];
   if (offlineScope.value === "global") {
-    const all = rooms.value.filter((rm) => can("ban", rm.container)).map((rm) => rm.container);
-    return all.length ? all : [r.container];
+    const all = rooms.value.filter((rm) => can("ban", rm.id)).map((rm) => rm.id);
+    return all.length ? all : [r.id];
   }
-  return [r.container];
+  return [r.id];
 }
 
 async function doOfflineBan() {
@@ -403,7 +404,7 @@ async function doOfflineBan() {
   const targetRooms = getOfflineRooms();
   busyKey.value = "offline-ban";
   try {
-    await api.ban(r.container, ids, Number(offlineHours.value) || 24, targetRooms, {
+    await api.ban(r.id, ids, Number(offlineHours.value) || 24, targetRooms, {
       reason: offlineReason.value.trim(),
       merge_all: offlineScope.value === "global",
       scope: offlineScope.value,
@@ -425,7 +426,7 @@ async function doOfflineUnban() {
   const targetRooms = getOfflineRooms();
   busyKey.value = "offline-unban";
   try {
-    await api.unban(r.container, ids, targetRooms, {
+    await api.unban(r.id, ids, targetRooms, {
       merge_all: offlineScope.value === "global",
     });
     const scopeText =
@@ -445,9 +446,9 @@ async function doOfflineKick() {
   busyKey.value = "offline-kick";
   try {
     for (const pid of ids) {
-      await api.kick(r.container, pid);
+      await api.kick(r.id, pid);
     }
-    toast(`已向 ${roomDisplayName(r.container)} 发送 ${ids.length} 条踢出指令`, "success");
+    toast(`已向 ${roomDisplayName(r.id)} 发送 ${ids.length} 条踢出指令`, "success");
   } catch (e: any) {
     toast(e?.message || "按 ID 踢出失败", "error");
   } finally {
@@ -467,9 +468,9 @@ async function doOfflineRename() {
   busyKey.value = "offline-rename";
   try {
     for (const pid of ids) {
-      await api.rename(r.container, pid, nm);
+      await api.rename(r.id, pid, nm);
     }
-    toast(`已向 ${roomDisplayName(r.container)} 发送 ${ids.length} 条改名指令`, "success");
+    toast(`已向 ${roomDisplayName(r.id)} 发送 ${ids.length} 条改名指令`, "success");
   } catch (e: any) {
     toast(e?.message || "按 ID 改名失败", "error");
   } finally {
@@ -495,7 +496,7 @@ async function restartCurrentRoom() {
   if (
     !(await askConfirm({
       title: "重启房间",
-      message: `确定要重启房间「${roomDisplayName(r.container)}」吗？${onlineWarn}`,
+      message: `确定要重启房间「${roomDisplayName(r.id)}」吗？${onlineWarn}`,
       confirmText: r.players_online > 0 ? `仍要重启（${r.players_online}人在线）` : "确认重启",
       danger: true,
     }))
@@ -504,8 +505,8 @@ async function restartCurrentRoom() {
   }
   busyKey.value = "restart-room";
   try {
-    await api.restartRoom(r.container);
-    toast(`已向 ${roomDisplayName(r.container)} 发送重启指令`, "success");
+    await api.restartRoom(r.id);
+    toast(`已向 ${roomDisplayName(r.id)} 发送重启指令`, "success");
   } catch (e: any) {
     toast(e?.message || "重启房间失败", "error");
   } finally {
@@ -563,21 +564,21 @@ onUnmounted(() => {
       <div class="surface-card rounded-2xl p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4">
         <div class="space-y-1 min-w-0">
           <div class="flex items-center gap-2.5 flex-wrap">
-            <h1 class="text-base font-semibold text-[var(--ink)] truncate" :title="currentRoom.container">
-              {{ roomDisplayName(currentRoom.container) }}
+            <h1 class="text-base font-semibold text-[var(--ink)] truncate" :title="currentRoom.id">
+              {{ roomDisplayName(currentRoom.id) }}
             </h1>
             <span class="px-2 py-0.5 rounded-md bg-[var(--ok-soft)] text-[var(--ok)] text-xs font-medium">
               {{ currentRoom.phase || "大厅" }}
             </span>
             <button
-              v-if="roomPasswords[currentRoom.container]"
+              v-if="roomPasswords[currentRoom.id]"
               type="button"
               class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--warn-soft)] text-[var(--warn)] text-xs font-mono font-medium cursor-pointer hover:opacity-85 transition"
               title="点击复制当前房间密码"
-              @click="copyRoomPassword(roomPasswords[currentRoom.container])"
+              @click="copyRoomPassword(roomPasswords[currentRoom.id])"
             >
               <Lock class="w-3 h-3" />
-              房密：{{ roomPasswords[currentRoom.container] }}
+              房密：{{ roomPasswords[currentRoom.id] }}
             </button>
           </div>
           <div class="text-xs text-[var(--ink-2)]">
@@ -622,7 +623,7 @@ onUnmounted(() => {
           </div>
 
           <button
-            v-if="can('room_ops', currentRoom.container)"
+            v-if="can('room_ops', currentRoom.id)"
             type="button"
             :disabled="busyKey === 'restart-room'"
             class="btn-tactile inline-flex items-center gap-1.5 rounded-lg bg-[var(--pact-soft)] hover:bg-[var(--pact)] text-[var(--pact)] hover:text-white px-3 py-1.5 text-xs font-medium cursor-pointer transition shrink-0 disabled:opacity-50"
@@ -673,7 +674,7 @@ onUnmounted(() => {
           </button>
 
           <button
-            v-if="can('moderate', currentRoom.container) || can('ban', currentRoom.container)"
+            v-if="can('moderate', currentRoom.id) || can('ban', currentRoom.id)"
             type="button"
             class="btn-tactile inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
             :class="
@@ -787,7 +788,7 @@ onUnmounted(() => {
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button
-            v-if="can('ban', currentRoom.container)"
+            v-if="can('ban', currentRoom.id)"
             type="button"
             :disabled="busyKey === 'offline-ban'"
             class="btn-tactile rounded-lg bg-[var(--pact)] hover:opacity-90 px-3 py-1.5 font-semibold text-white cursor-pointer disabled:opacity-40"
@@ -796,7 +797,7 @@ onUnmounted(() => {
             按 ID 封禁（支持离线）
           </button>
           <button
-            v-if="can('ban', currentRoom.container)"
+            v-if="can('ban', currentRoom.id)"
             type="button"
             :disabled="busyKey === 'offline-unban'"
             class="btn-tactile rounded-lg bg-[var(--ok-soft)] px-3 py-1.5 font-medium text-[var(--ok)] cursor-pointer disabled:opacity-40"
@@ -805,7 +806,7 @@ onUnmounted(() => {
             按 ID 解封（支持离线）
           </button>
           <button
-            v-if="can('moderate', currentRoom.container)"
+            v-if="can('moderate', currentRoom.id)"
             type="button"
             :disabled="busyKey === 'offline-rename'"
             class="btn-tactile surface-control rounded-lg px-3 py-1.5 text-[var(--ink)] cursor-pointer disabled:opacity-40"
@@ -814,7 +815,7 @@ onUnmounted(() => {
             按 ID 改名
           </button>
           <button
-            v-if="can('moderate', currentRoom.container)"
+            v-if="can('moderate', currentRoom.id)"
             type="button"
             :disabled="busyKey === 'offline-kick'"
             class="btn-tactile rounded-lg bg-[var(--warn-soft)] px-3 py-1.5 text-[var(--warn)] cursor-pointer disabled:opacity-40"
@@ -846,12 +847,12 @@ onUnmounted(() => {
                 >
                   <div
                     class="flex items-center gap-3 min-w-0 flex-1 cursor-pointer"
-                    @click="emit('open-deck', { room: currentRoom.container, player: p })"
+                    @click="emit('open-deck', { room: currentRoom.id, player: p })"
                   >
                     <span class="font-mono text-xs text-[var(--ink-3)] w-5 shrink-0 tabular-nums">{{ slotNo(idx) }}</span>
                     <img
                       v-if="!textOnly && p.division"
-                      :src="`/images/divisions/${p.division}.webp?v=${encodeURIComponent(dataVersion)}`"
+                      :src="`${imageBaseUrl}/images/divisions/${p.division}.webp?v=${encodeURIComponent(dataVersion)}`"
                       alt=""
                       class="w-9 h-9 rounded-lg bg-[var(--bg-subtle)] object-contain shrink-0"
                       @error="($event.target as HTMLImageElement).style.display = 'none'"
@@ -910,13 +911,13 @@ onUnmounted(() => {
                       type="button"
                       class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] transition cursor-pointer"
                       title="查看 / 修改卡组"
-                      @click="emit('open-deck', { room: currentRoom.container, player: p })"
+                      @click="emit('open-deck', { room: currentRoom.id, player: p })"
                     >
                       <Layers class="w-3.5 h-3.5" />卡组
                     </button>
 
                     <button
-                      v-if="can('moderate', currentRoom.container)"
+                      v-if="can('moderate', currentRoom.id)"
                       type="button"
                       :disabled="busyKey === `side-${p.id}`"
                       class="surface-control rounded-lg hover:bg-[var(--pact-soft)] hover:text-[var(--pact)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
@@ -927,7 +928,7 @@ onUnmounted(() => {
                     </button>
 
                     <button
-                      v-if="can('moderate', currentRoom.container)"
+                      v-if="can('moderate', currentRoom.id)"
                       type="button"
                       class="surface-control rounded-lg hover:bg-[var(--bg-hover)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] transition cursor-pointer"
                       title="修改昵称 / 一键还原原名"
@@ -937,11 +938,11 @@ onUnmounted(() => {
                     </button>
 
                     <div
-                      v-if="can('moderate', currentRoom.container) || can('ban', currentRoom.container)"
+                      v-if="can('moderate', currentRoom.id) || can('ban', currentRoom.id)"
                       class="flex items-center gap-1 ml-1 pl-1.5 border-l border-[var(--border)]"
                     >
                       <button
-                        v-if="can('moderate', currentRoom.container)"
+                        v-if="can('moderate', currentRoom.id)"
                         type="button"
                         :disabled="busyKey === `kick-${p.id}`"
                         class="surface-control rounded-lg hover:bg-[var(--warn-soft)] hover:text-[var(--warn)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
@@ -952,7 +953,7 @@ onUnmounted(() => {
                       </button>
 
                       <button
-                        v-if="can('ban', currentRoom.container)"
+                        v-if="can('ban', currentRoom.id)"
                         type="button"
                         class="surface-control rounded-lg hover:bg-[var(--pact-soft)] hover:text-[var(--pact)] p-1.5 text-[var(--ink-2)] transition cursor-pointer"
                         title="封禁玩家"
@@ -994,12 +995,12 @@ onUnmounted(() => {
                 >
                   <div
                     class="flex items-center gap-3 min-w-0 flex-1 cursor-pointer"
-                    @click="emit('open-deck', { room: currentRoom.container, player: p })"
+                    @click="emit('open-deck', { room: currentRoom.id, player: p })"
                   >
                     <span class="font-mono text-xs text-[var(--ink-3)] w-5 shrink-0 tabular-nums">{{ slotNo(idx) }}</span>
                     <img
                       v-if="!textOnly && p.division"
-                      :src="`/images/divisions/${p.division}.webp?v=${encodeURIComponent(dataVersion)}`"
+                      :src="`${imageBaseUrl}/images/divisions/${p.division}.webp?v=${encodeURIComponent(dataVersion)}`"
                       alt=""
                       class="w-9 h-9 rounded-lg bg-[var(--bg-subtle)] object-contain shrink-0"
                       @error="($event.target as HTMLImageElement).style.display = 'none'"
@@ -1058,13 +1059,13 @@ onUnmounted(() => {
                       type="button"
                       class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] transition cursor-pointer"
                       title="查看 / 修改卡组"
-                      @click="emit('open-deck', { room: currentRoom.container, player: p })"
+                      @click="emit('open-deck', { room: currentRoom.id, player: p })"
                     >
                       <Layers class="w-3.5 h-3.5" />卡组
                     </button>
 
                     <button
-                      v-if="can('moderate', currentRoom.container)"
+                      v-if="can('moderate', currentRoom.id)"
                       type="button"
                       :disabled="busyKey === `side-${p.id}`"
                       class="surface-control rounded-lg hover:bg-[var(--nato-soft)] hover:text-[var(--nato)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
@@ -1075,7 +1076,7 @@ onUnmounted(() => {
                     </button>
 
                     <button
-                      v-if="can('moderate', currentRoom.container)"
+                      v-if="can('moderate', currentRoom.id)"
                       type="button"
                       class="surface-control rounded-lg hover:bg-[var(--bg-hover)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] transition cursor-pointer"
                       title="修改昵称 / 一键还原原名"
@@ -1085,11 +1086,11 @@ onUnmounted(() => {
                     </button>
 
                     <div
-                      v-if="can('moderate', currentRoom.container) || can('ban', currentRoom.container)"
+                      v-if="can('moderate', currentRoom.id) || can('ban', currentRoom.id)"
                       class="flex items-center gap-1 ml-1 pl-1.5 border-l border-[var(--border)]"
                     >
                       <button
-                        v-if="can('moderate', currentRoom.container)"
+                        v-if="can('moderate', currentRoom.id)"
                         type="button"
                         :disabled="busyKey === `kick-${p.id}`"
                         class="surface-control rounded-lg hover:bg-[var(--warn-soft)] hover:text-[var(--warn)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
@@ -1100,7 +1101,7 @@ onUnmounted(() => {
                       </button>
 
                       <button
-                        v-if="can('ban', currentRoom.container)"
+                        v-if="can('ban', currentRoom.id)"
                         type="button"
                         class="surface-control rounded-lg hover:bg-[var(--pact-soft)] hover:text-[var(--pact)] p-1.5 text-[var(--ink-2)] transition cursor-pointer"
                         title="封禁玩家"
@@ -1141,7 +1142,7 @@ onUnmounted(() => {
               <button
                 type="button"
                 class="rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)] px-3 py-1 text-xs font-medium cursor-pointer"
-                @click="emit('open-deck', { room: currentRoom.container, player: p })"
+                @click="emit('open-deck', { room: currentRoom.id, player: p })"
               >
                 卡组
               </button>
@@ -1154,13 +1155,13 @@ onUnmounted(() => {
       <div v-else class="space-y-3">
         <!-- 多选批量操作栏 -->
         <div
-          v-if="selectedIds.length && (can('moderate', currentRoom.container) || can('ban', currentRoom.container))"
+          v-if="selectedIds.length && (can('moderate', currentRoom.id) || can('ban', currentRoom.id))"
           class="surface-card rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
         >
           <span class="font-semibold text-[var(--ink)]">已选 {{ selectedIds.length }} 名玩家</span>
           <div class="flex items-center gap-2 flex-wrap">
             <button
-              v-if="can('moderate', currentRoom.container)"
+              v-if="can('moderate', currentRoom.id)"
               type="button"
               :disabled="busyKey === 'batch-side'"
               class="rounded-lg bg-[var(--nato-soft)] px-2.5 py-1 text-[var(--nato)] font-medium cursor-pointer"
@@ -1169,7 +1170,7 @@ onUnmounted(() => {
               批量转北约
             </button>
             <button
-              v-if="can('moderate', currentRoom.container)"
+              v-if="can('moderate', currentRoom.id)"
               type="button"
               :disabled="busyKey === 'batch-side'"
               class="rounded-lg bg-[var(--pact-soft)] px-2.5 py-1 text-[var(--pact)] font-medium cursor-pointer"
@@ -1178,7 +1179,7 @@ onUnmounted(() => {
               批量转华约
             </button>
             <button
-              v-if="can('moderate', currentRoom.container)"
+              v-if="can('moderate', currentRoom.id)"
               type="button"
               :disabled="busyKey === 'batch-kick'"
               class="rounded-lg bg-[var(--warn-soft)] px-2.5 py-1 text-[var(--warn)] font-medium cursor-pointer"
@@ -1187,7 +1188,7 @@ onUnmounted(() => {
               批量踢出
             </button>
             <button
-              v-if="can('ban', currentRoom.container)"
+              v-if="can('ban', currentRoom.id)"
               type="button"
               class="rounded-lg bg-[var(--pact)] px-2.5 py-1 text-white font-semibold cursor-pointer"
               @click="openBan(selectedPlayers)"
@@ -1299,12 +1300,12 @@ onUnmounted(() => {
                       <button
                         type="button"
                         class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] px-2.5 py-1 text-xs font-medium text-[var(--ink)] cursor-pointer transition"
-                        @click="emit('open-deck', { room: currentRoom.container, player: p })"
+                        @click="emit('open-deck', { room: currentRoom.id, player: p })"
                       >
                         <Layers class="w-3.5 h-3.5" />卡组
                       </button>
                       <button
-                        v-if="can('moderate', currentRoom.container)"
+                        v-if="can('moderate', currentRoom.id)"
                         type="button"
                         class="surface-control rounded-lg px-2 py-1 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
                         @click="doSwitchSide(p)"
@@ -1312,7 +1313,7 @@ onUnmounted(() => {
                         跳边
                       </button>
                       <button
-                        v-if="can('moderate', currentRoom.container)"
+                        v-if="can('moderate', currentRoom.id)"
                         type="button"
                         class="surface-control rounded-lg px-2 py-1 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
                         @click="openRename(p)"
@@ -1320,7 +1321,7 @@ onUnmounted(() => {
                         改名
                       </button>
                       <button
-                        v-if="can('moderate', currentRoom.container)"
+                        v-if="can('moderate', currentRoom.id)"
                         type="button"
                         class="rounded-lg bg-[var(--warn-soft)] px-2 py-1 text-xs text-[var(--warn)] cursor-pointer"
                         @click="doKick(p)"
@@ -1328,7 +1329,7 @@ onUnmounted(() => {
                         踢出
                       </button>
                       <button
-                        v-if="can('ban', currentRoom.container)"
+                        v-if="can('ban', currentRoom.id)"
                         type="button"
                         class="rounded-lg bg-[var(--pact-soft)] px-2 py-1 text-xs text-[var(--pact)] cursor-pointer"
                         @click="openBan(p)"
@@ -1476,19 +1477,19 @@ onUnmounted(() => {
           <label class="text-xs font-medium text-[var(--ink-2)]">作用房间（即时 RCON + 落盘）</label>
           <div class="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
             <button
-              v-for="r in rooms.filter((rm) => can('ban', rm.container))"
-              :key="r.container"
+              v-for="r in rooms.filter((rm) => can('ban', rm.id))"
+              :key="r.id"
               type="button"
               class="btn-tactile rounded-lg px-2.5 py-1 text-xs cursor-pointer"
               :class="
-                banRooms.includes(r.container)
+                banRooms.includes(r.id)
                   ? 'bg-[var(--pact-soft)] text-[var(--pact)] font-semibold'
                   : 'surface-control text-[var(--ink-2)] hover:text-[var(--ink)]'
               "
-              :title="r.container"
-              @click="toggleBanRoom(r.container)"
+              :title="r.id"
+              @click="toggleBanRoom(r.id)"
             >
-              {{ roomDisplayName(r.container) }}
+              <span class="opacity-70 mr-1">{{ r.site }}</span>{{ roomDisplayName(r.id) }}
             </button>
           </div>
           <label

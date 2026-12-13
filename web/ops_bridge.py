@@ -455,9 +455,22 @@ class AgentClientOpsBackend(BaseOpsBackend):
             raise KeyError("未找到房间对应的采集器: %s" % room)
         return c
 
+    @staticmethod
+    def _bare(room):
+        """room_id(site/container) -> 裸容器名（发给采集器时永远只用裸名）。"""
+        rm = str(room or "")
+        if "/" in rm:
+            return rm.split("/", 1)[1]
+        return rm
+
+    def _split_room(self, room_id):
+        """room_id -> (该房间所属节点的 AgentClient, 裸容器名)。"""
+        return self._c(room_id), self._bare(room_id)
+
     def send_rcon(self, room, command):
         try:
-            res = self._c(room).rcon(room, command)
+            c, bare = self._split_room(room)
+            res = c.rcon(bare, command)
         except Exception as e:
             return False, str(e) or "RCON 失败"
         if not isinstance(res, dict) or not res.get("ok"):
@@ -465,14 +478,16 @@ class AgentClientOpsBackend(BaseOpsBackend):
         return True, str(res.get("reply") or "")
 
     def list_online_players_raw(self, room):
-        detail = self._c(room).room(room, full=False)
+        c, bare = self._split_room(room)
+        detail = c.room(bare, full=False)
         return list(detail.get("online_players") or [])
 
     def _group_rooms_by_client(self, rooms):
+        """按节点分组，返回 {client_id: (client, [裸容器名...])}，跨节点互不冲突。"""
         grouped = {}
         for rm in (rooms or []):
             c = self._c(rm)
-            grouped.setdefault(id(c), (c, []))[1].append(rm)
+            grouped.setdefault(id(c), (c, []))[1].append(self._bare(rm))
         return grouped
 
     def ban_persist(self, rooms, player_ids, hours):
@@ -604,12 +619,17 @@ class AgentClientOpsBackend(BaseOpsBackend):
         }
 
     def get_bans(self, room):
-        return self._c(room).bans(room)
+        c, bare = self._split_room(room)
+        res = c.bans(bare)
+        if isinstance(res, dict):
+            res = dict(res, room=str(room))
+        return res
 
     def get_rotation(self, room):
-        detail = self._c(room).room(room, full=False)
+        c, bare = self._split_room(room)
+        detail = c.room(bare, full=False)
         srv = (detail.get("server") or {}) if isinstance(detail, dict) else {}
-        return {"ok": True, "room": room, "maps": list(srv.get("rotation") or [])}
+        return {"ok": True, "room": str(room), "maps": list(srv.get("rotation") or [])}
 
     def set_rotation(self, room, maps):
         if not isinstance(maps, list) or not maps:
@@ -617,7 +637,8 @@ class AgentClientOpsBackend(BaseOpsBackend):
         for m in maps:
             if not isinstance(m, str) or not R.VALID_MAP_RE.match(m):
                 raise ValueError("地图代号不合法: %r" % (m,))
-        return self._c(room).set_maps(room, maps)
+        c, bare = self._split_room(room)
+        return c.set_maps(bare, maps)
 
     def restart_rooms(self, rooms):
         if not rooms:
@@ -635,10 +656,13 @@ class AgentClientOpsBackend(BaseOpsBackend):
         return {"ok": ok_all, "results": all_res}
 
     def get_guard(self, room):
-        cfg = self._c(room).deckguard().get("config") or {}
-        g = cfg.get(room) or {"enabled": False, "banned": []}
-        return {"ok": True, "room": room, "enabled": bool(g.get("enabled")),
+        # 采集器侧保安配置以裸容器名为键，必须剥离 site 前缀
+        c, bare = self._split_room(room)
+        cfg = c.deckguard().get("config") or {}
+        g = cfg.get(bare) or {"enabled": False, "banned": []}
+        return {"ok": True, "room": str(room), "enabled": bool(g.get("enabled")),
                 "banned": list(g.get("banned") or [])}
 
     def save_guard(self, room, enabled, banned):
-        return self._c(room).set_deckguard(room, enabled, banned)
+        c, bare = self._split_room(room)
+        return c.set_deckguard(bare, enabled, banned)

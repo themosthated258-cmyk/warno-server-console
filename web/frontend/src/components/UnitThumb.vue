@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import { imageBaseUrl } from "../composables/useAppState";
 
 const props = withDefaults(
   defineProps<{
@@ -15,7 +16,7 @@ const props = withDefaults(
 );
 
 const failed = ref(false);
-watch(() => [props.uid, props.dataVersion], () => {
+watch(() => [props.uid, props.dataVersion, imageBaseUrl.value], () => {
   failed.value = false;
 });
 
@@ -31,7 +32,11 @@ const CAT_SHORT: Record<string, string> = {
 };
 
 const shortCode = computed(() => CAT_SHORT[props.cat] || "UNIT");
-const imgSrc = computed(() => `/images/units/${props.uid}.webp?v=${encodeURIComponent(props.dataVersion || "v1")}`);
+// 卡图走独立 CDN 子域（服务端下发 image_base_url）时零源站流量；未配置则退回相对路径
+const imgSrc = computed(() => {
+  const base = (imageBaseUrl.value || "").replace(/\/+$/, "");
+  return `${base}/images/units/${props.uid}.webp?v=${encodeURIComponent(props.dataVersion || "v1")}`;
+});
 </script>
 
 <template>

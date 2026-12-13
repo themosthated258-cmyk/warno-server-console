@@ -37,7 +37,7 @@ const emit = defineEmits<{
   (e: "close"): void;
 }>();
 
-const { state, divisions, can, toast, confirmDialog, askConfirm, textOnly, ensureAllUnits, allUnits } = useAppState();
+const { state, divisions, can, toast, confirmDialog, askConfirm, textOnly, ensureAllUnits, allUnits, imageBaseUrl } = useAppState();
 
 const CATEGORY_ORDER = ["Logistic", "Infantry", "Art", "Tanks", "Recons", "DCA", "Helis", "Planes"] as const;
 const CATEGORY_LABELS: Record<string, string> = {
@@ -206,7 +206,7 @@ function emptySlotCosts(cat: string): number[] {
   return rule.slot_costs.slice(used);
 }
 
-async function loadPlayerDeck() {
+async function loadPlayerDeck(opts: { retryOnEmpty?: boolean } = {}) {
   if (!props.player) return;
   loading.value = true;
   selectedCardKey.value = null;
@@ -227,8 +227,13 @@ async function loadPlayerDeck() {
       decoded.value = null;
       catalog.value = null;
       draftCards.value = [];
+      // BUG-036：玩家刚进房/刚推送时日志可能只回显了空包，1.2 秒后静默重拉一次
+      if (opts.retryOnEmpty !== false && props.player) {
+        scheduleEmptyRetry();
+      }
       return;
     }
+    emptyRetried.value = false;
     const dec = await api.decodeDeck(rawCode.value, bannedIds);
     decoded.value = dec;
     draftDivision.value = dec.division;
@@ -244,6 +249,29 @@ async function loadPlayerDeck() {
   } finally {
     loading.value = false;
   }
+}
+
+// ---- BUG-036：空卡组自恢复 ----
+const emptyRetried = ref(false);
+let emptyRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearEmptyRetry() {
+  if (emptyRetryTimer) {
+    clearTimeout(emptyRetryTimer);
+    emptyRetryTimer = null;
+  }
+}
+
+function scheduleEmptyRetry() {
+  if (emptyRetried.value || emptyRetryTimer) return;
+  emptyRetried.value = true;
+  emptyRetryTimer = setTimeout(() => {
+    emptyRetryTimer = null;
+    // 只在仍是同一名玩家且仍为空时重拉，避免覆盖用户已经编辑出的内容
+    if (props.player && !rawCode.value) {
+      loadPlayerDeck({ retryOnEmpty: false });
+    }
+  }, 1200);
 }
 
 function syncDraftFromDecoded(dec: DecodedDeck) {
@@ -578,9 +606,22 @@ async function pushPastedCodeDirect() {
 watch(
   () => [props.room, props.player?.id],
   () => {
+    clearEmptyRetry();
+    emptyRetried.value = false;
     if (props.player) loadPlayerDeck();
   },
   { immediate: true }
+);
+
+// BUG-036：玩家师号从空变成有值（说明真卡组到了），自动重拉一次
+watch(
+  () => props.player?.division,
+  (now, before) => {
+    if (!props.player) return;
+    if (before == null && now != null && !rawCode.value) {
+      loadPlayerDeck({ retryOnEmpty: false });
+    }
+  }
 );
 
 function closePasteModal() {
@@ -607,6 +648,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   document.removeEventListener("keydown", onKeydown);
+  clearEmptyRetry();
 });
 </script>
 
@@ -627,7 +669,7 @@ onUnmounted(() => {
 
         <img
           v-if="!textOnly && draftDivision"
-          :src="`/images/divisions/${draftDivision}.webp?v=${encodeURIComponent(dataVersion)}`"
+          :src="`${imageBaseUrl}/images/divisions/${draftDivision}.webp?v=${encodeURIComponent(dataVersion)}`"
           alt=""
           class="w-11 h-11 rounded-xl bg-[var(--bg-subtle)] object-contain shrink-0"
           @error="($event.target as HTMLImageElement).style.display = 'none'"
@@ -760,14 +802,24 @@ onUnmounted(() => {
 
       <div v-else-if="!draftCards.length && !catalog" class="py-24 text-center space-y-3">
         <p class="text-sm text-[var(--ink-2)]">该玩家当前尚未配置卡组。</p>
-        <button
-          v-if="canEdit && divisions.length"
-          type="button"
-          class="rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer"
-          @click="onSwitchDivision(divisions[0].id)"
-        >
-          从官方师创建新卡组
-        </button>
+        <div class="flex items-center justify-center gap-2">
+          <button
+            type="button"
+            :disabled="loading"
+            class="surface-control rounded-lg hover:bg-[var(--bg-hover)] px-4 py-2 text-xs font-medium text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+            @click="loadPlayerDeck()"
+          >
+            重新读取
+          </button>
+          <button
+            v-if="canEdit && divisions.length"
+            type="button"
+            class="rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer"
+            @click="onSwitchDivision(divisions[0].id)"
+          >
+            从官方师创建新卡组
+          </button>
+        </div>
       </div>
 
       <template v-else>

@@ -100,7 +100,7 @@ const sortedRooms = computed(() =>
   [...rooms.value].sort((a, b) => {
     if (a.running !== b.running) return a.running ? -1 : 1;
     if (b.players_online !== a.players_online) return b.players_online - a.players_online;
-    return roomDisplayName(a.container).localeCompare(roomDisplayName(b.container), "zh-CN");
+    return roomDisplayName(a.id).localeCompare(roomDisplayName(b.id), "zh-CN");
   })
 );
 
@@ -108,7 +108,7 @@ const filteredSwitcherRooms = computed(() => {
   const q = roomFilter.value.trim();
   if (!q) return sortedRooms.value;
   return sortedRooms.value.filter((r) =>
-    matchesFuzzyQuery(q, [r.name, r.container, maps.value[r.map], r.map, r.site])
+    matchesFuzzyQuery(q, [r.name, r.id, maps.value[r.map], r.map, r.site])
   );
 });
 
@@ -229,7 +229,7 @@ onUnmounted(() => {
             <button
               type="button"
               class="btn-tactile surface-control inline-flex items-center gap-2 rounded-lg hover:bg-[var(--bg-hover)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] cursor-pointer max-w-[200px] sm:max-w-[280px]"
-              :title="`${roomDisplayName(currentRoom.container)} (${currentRoom.container})`"
+              :title="`${roomDisplayName(currentRoom.id)} (${currentRoom.id})`"
               aria-haspopup="listbox"
               :aria-expanded="roomMenuOpen"
               @click="toggleRoomMenu"
@@ -238,7 +238,7 @@ onUnmounted(() => {
                 class="w-2 h-2 rounded-full shrink-0"
                 :class="currentRoom.running ? 'bg-[var(--ok)]' : 'bg-[var(--pact)]'"
               />
-              <span class="truncate font-semibold">{{ roomDisplayName(currentRoom.container) }}</span>
+              <span class="truncate font-semibold">{{ roomDisplayName(currentRoom.id) }}</span>
               <span class="font-mono text-[11px] text-[var(--ink-2)] tabular-nums shrink-0">
                 {{ currentRoom.players_online }}/{{ currentRoom.players_max || 20 }}
               </span>
@@ -282,32 +282,32 @@ onUnmounted(() => {
               <div class="max-h-72 overflow-y-auto p-1.5 space-y-0.5" role="listbox">
                 <button
                   v-for="r in filteredSwitcherRooms"
-                  :key="r.container"
+                  :key="r.id"
                   type="button"
                   role="option"
-                  :aria-selected="currentRoom.container === r.container"
+                  :aria-selected="currentRoom.id === r.id"
                   class="w-full flex items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs cursor-pointer transition"
                   :class="
-                    currentRoom.container === r.container
+                    currentRoom.id === r.id
                       ? 'bg-[var(--accent-soft)] text-[var(--ink)] font-semibold'
                       : 'text-[var(--ink-2)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink)]'
                   "
-                  :title="`${roomDisplayName(r.container)} (${r.container})`"
-                  @click="pickRoom(r.container)"
+                  :title="`${roomDisplayName(r.id)} (${r.id})`"
+                  @click="pickRoom(r.id)"
                 >
                   <div class="flex items-center gap-2 min-w-0 flex-1">
                     <span
                       class="w-2 h-2 rounded-full shrink-0"
                       :class="r.running ? 'bg-[var(--ok)]' : 'bg-[var(--pact)]'"
                     />
-                    <span class="truncate text-[var(--ink)]">{{ roomDisplayName(r.container) }}</span>
+                    <span class="truncate text-[var(--ink)]">{{ roomDisplayName(r.id) }}</span>
                   </div>
                   <div class="flex items-center gap-2 shrink-0">
                     <span class="font-mono text-[11px] text-[var(--ink-2)] tabular-nums">
                       {{ r.players_online }}/{{ r.players_max || 20 }}
                     </span>
                     <Check
-                      v-if="currentRoom.container === r.container"
+                      v-if="currentRoom.id === r.id"
                       class="w-3.5 h-3.5 text-[var(--accent)]"
                     />
                   </div>
@@ -417,13 +417,13 @@ onUnmounted(() => {
             :class="currentRoom.running ? 'bg-[var(--ok)]' : 'bg-[var(--pact)]'"
           />
           <select
-            :value="currentRoom.container"
+            :value="currentRoom.id"
             aria-label="切换房间"
             class="surface-control rounded-lg px-2.5 py-1 text-xs font-semibold text-[var(--ink)] max-w-[70vw] truncate"
             @change="pickRoom(($event.target as HTMLSelectElement).value)"
           >
-            <option v-for="r in sortedRooms" :key="r.container" :value="r.container">
-              {{ roomDisplayName(r.container) }} ({{ r.players_online }}/{{ r.players_max || 20 }})
+            <option v-for="r in sortedRooms" :key="r.id" :value="r.id">
+              {{ roomDisplayName(r.id) }} ({{ r.players_online }}/{{ r.players_max || 20 }})
             </option>
           </select>
         </div>

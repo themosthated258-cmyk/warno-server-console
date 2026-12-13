@@ -23,6 +23,7 @@ import { GAME_FIELDS, type GameFieldSpec } from "../gamefields";
 import type { BanDetail, GuardConfig, GuardUnit } from "../types";
 import UnitThumb from "./UnitThumb.vue";
 import { formatMapTitle, parseMapMeta, type MapSizeFilter } from "../utils/mapMeta";
+import { formatRemainingDays } from "../utils/banTime";
 import { matchesFuzzyQuery } from "../utils/playerSearch";
 
 const {
@@ -48,7 +49,7 @@ const {
 } = useAppState();
 
 const tabs = computed<Array<{ key: LobbySideTab; label: string; show: boolean }>>(() => {
-  const c = currentRoom.value?.container;
+  const c = currentRoom.value?.id;
   const raw: Array<{ key: LobbySideTab; label: string; show: boolean }> = [
     { key: "maps", label: "地图", show: true },
     { key: "settings", label: "参数", show: true },
@@ -101,9 +102,9 @@ async function switchNow(code: string) {
   if (!r) return;
   mapBusy.value = code;
   try {
-    await api.changeMap(r.container, code);
+    await api.changeMap(r.id, code);
     toast(
-      `已向 ${roomDisplayName(r.container)} 下发换图：${formatMapTitle(maps.value[code] || code, code)}`,
+      `已向 ${roomDisplayName(r.id)} 下发换图：${formatMapTitle(maps.value[code] || code, code)}`,
       "success"
     );
   } catch (e: any) {
@@ -126,7 +127,7 @@ async function saveRotation() {
   if (!r || !rotationPool.value.length) return;
   mapBusy.value = "save-rot";
   try {
-    const res = await api.setRotation(r.container, rotationPool.value);
+    const res = await api.setRotation(r.id, rotationPool.value);
     toast(`已保存 ${res.count} 张轮换地图（${res.note || "重启房间后生效"}）`, "success");
   } catch (e: any) {
     toast(e?.message || "保存轮换池失败", "error");
@@ -174,11 +175,12 @@ async function applyField(f: GameFieldSpec) {
     return;
   }
   busyVar.value = f.var;
+  editingVar.value = f.var;
   try {
-    await api.applySetting(r.container, f.var, val);
+    await api.applySetting(r.id, f.var, val);
     if (f.var === "Password") {
       const cleanPw = String(val ?? "").trim();
-      setLocalRoomPassword(r.container, cleanPw);
+      setLocalRoomPassword(r.id, cleanPw);
       toast(cleanPw ? `已设置房间密码：${cleanPw}` : "已清除房间密码", "success");
     } else {
       toast(`已下发 setsvar ${f.var}`, "success");
@@ -187,6 +189,7 @@ async function applyField(f: GameFieldSpec) {
     toast(e?.message || `设置 ${f.label} 失败`, "error");
   } finally {
     busyVar.value = "";
+    editingVar.value = "";
   }
 }
 
@@ -216,7 +219,7 @@ async function doRestart() {
   if (
     !(await askConfirm({
       title: "重启房间",
-      message: `确定要重启房间「${roomDisplayName(r.container)}」吗？${onlineWarn}`,
+      message: `确定要重启房间「${roomDisplayName(r.id)}」吗？${onlineWarn}`,
       confirmText: r.players_online > 0 ? `仍要重启（${r.players_online}人在线）` : "确认重启",
       danger: true,
     }))
@@ -225,8 +228,15 @@ async function doRestart() {
   }
   restarting.value = true;
   try {
-    await api.restartRoom(r.container);
-    toast(`已向 ${roomDisplayName(r.container)} 发送重启指令`, "success");
+    await api.restartRoom(r.id);
+    // BUG-037：重启后游戏服按 variables.ini 重置，网页侧草稿与房密输入框立刻清空，
+    // 真正的参数值随后由服务端 settings / boot_count 推回来。
+    for (const f of GAME_FIELDS) {
+      values[f.var] = f.defaultVal;
+    }
+    values.Password = "";
+    setLocalRoomPassword(r.id, "");
+    toast(`已向 ${roomDisplayName(r.id)} 发送重启指令`, "success");
   } catch (e: any) {
     toast(e?.message || "重启房间失败", "error");
   } finally {
@@ -277,17 +287,17 @@ let bansReqSeq = 0;
 async function loadGuard() {
   const r = currentRoom.value;
   if (!r) return;
-  const targetRoom = r.container;
+  const targetRoom = r.id;
   const seq = ++guardReqSeq;
   guardLoading.value = true;
   lastRescan.value = null;
   try {
     const res = await api.getGuard(targetRoom);
-    if (seq !== guardReqSeq || currentRoom.value?.container !== targetRoom) return;
+    if (seq !== guardReqSeq || currentRoom.value?.id !== targetRoom) return;
     guardEnabled.value = Boolean(res.enabled);
     guardBanned.value = Array.isArray(res.banned) ? [...res.banned] : [];
   } catch {
-    if (seq === guardReqSeq && currentRoom.value?.container === targetRoom) {
+    if (seq === guardReqSeq && currentRoom.value?.id === targetRoom) {
       guardEnabled.value = false;
       guardBanned.value = [];
     }
@@ -307,12 +317,12 @@ function removeBanned(id: number) {
 async function saveGuard() {
   const r = currentRoom.value;
   if (!r) return;
-  const targetRoom = r.container;
+  const targetRoom = r.id;
   guardSaving.value = true;
   try {
     const res = await api.saveGuard(targetRoom, guardEnabled.value, guardBanned.value);
     const pushedCount = res.rescan?.pushed?.length || 0;
-    if (currentRoom.value?.container === targetRoom) {
+    if (currentRoom.value?.id === targetRoom) {
       guardEnabled.value = Boolean(res.enabled);
       guardBanned.value = res.banned || [];
       lastRescan.value = res.rescan || null;
@@ -357,7 +367,7 @@ function applyRconTemplate(tpl: RconTemplate) {
 }
 
 const currentRconLogs = computed(() => {
-  const c = currentRoom.value?.container;
+  const c = currentRoom.value?.id;
   return c ? rconLogsByRoom.value[c] || [] : [];
 });
 
@@ -378,7 +388,7 @@ function formatRconAt(at: number) {
 }
 
 async function refreshRconHistory() {
-  const c = currentRoom.value?.container;
+  const c = currentRoom.value?.id;
   if (!c) return;
   rconLoading.value = true;
   try {
@@ -394,13 +404,13 @@ async function sendCmd() {
   if (!r || !cmd) return;
   rconBusy.value = true;
   try {
-    const res = await api.rcon(r.container, cmd);
+    const res = await api.rcon(r.id, cmd);
     const pwMatch = res.command.match(/^setsvar\s+password(?:\s+(.*))?$/i);
     if (res.ok && pwMatch) {
       let pw = (pwMatch[1] || "").trim();
       if (pw.length >= 2 && pw.startsWith("[") && pw.endsWith("]")) pw = pw.slice(1, -1);
-      setLocalRoomPassword(r.container, pw);
-      if (currentRoom.value?.container === r.container) {
+      setLocalRoomPassword(r.id, pw);
+      if (currentRoom.value?.id === r.id) {
         values.Password = pw;
       }
     }
@@ -409,7 +419,7 @@ async function sendCmd() {
       appendRoomRconLog({
         id: lineId++,
         at: Date.now() / 1000,
-        room: r.container,
+        room: r.id,
         username: "",
         source: "console",
         command: res.command || cmd,
@@ -422,7 +432,7 @@ async function sendCmd() {
     appendRoomRconLog({
       id: lineId++,
       at: Date.now() / 1000,
-      room: r.container,
+      room: r.id,
       username: "",
       source: "console",
       command: cmd,
@@ -476,17 +486,17 @@ async function copyBanId(val: string, label: string) {
 
 async function loadBans() {
   const r = currentRoom.value;
-  if (!r || !can("ban", r.container)) return;
-  const targetRoom = r.container;
+  if (!r || !can("ban", r.id)) return;
+  const targetRoom = r.id;
   const seq = ++bansReqSeq;
   bansLoading.value = true;
   try {
     const res = await api.getBans(targetRoom);
-    if (seq !== bansReqSeq || currentRoom.value?.container !== targetRoom) return;
+    if (seq !== bansReqSeq || currentRoom.value?.id !== targetRoom) return;
     bansMap.value = res.bans || {};
     banDetails.value = res.details || {};
   } catch (e: any) {
-    if (seq === bansReqSeq && currentRoom.value?.container === targetRoom) {
+    if (seq === bansReqSeq && currentRoom.value?.id === targetRoom) {
       bansMap.value = {};
       banDetails.value = {};
       toast(e?.message || "读取封禁名单失败", "error");
@@ -500,14 +510,14 @@ async function doUnban(pid: string, globalAll = false) {
   const r = currentRoom.value;
   if (!r) return;
   const targetRooms = globalAll
-    ? rooms.value.filter((rm) => can("ban", rm.container)).map((rm) => rm.container)
-    : [r.container];
+    ? rooms.value.filter((rm) => can("ban", rm.id)).map((rm) => rm.id)
+    : [r.id];
   try {
-    await api.unban(r.container, pid, targetRooms, { merge_all: globalAll });
+    await api.unban(r.id, pid, targetRooms, { merge_all: globalAll });
     toast(
       globalAll
         ? `已全服解封 #${pid}（${targetRooms.length} 房）`
-        : `已从 ${roomDisplayName(r.container)} 解封 #${pid}`,
+        : `已从 ${roomDisplayName(r.id)} 解封 #${pid}`,
       "success"
     );
     await loadBans();
@@ -519,7 +529,7 @@ async function doUnban(pid: string, globalAll = false) {
 async function doBanSyncAll() {
   const r = currentRoom.value;
   if (!r) return;
-  const targetRooms = rooms.value.filter((rm) => can("ban", rm.container)).map((rm) => rm.container);
+  const targetRooms = rooms.value.filter((rm) => can("ban", rm.id)).map((rm) => rm.id);
   if (!targetRooms.length) return;
   if (
     !(await askConfirm({
@@ -532,7 +542,7 @@ async function doBanSyncAll() {
   }
   banSyncBusy.value = true;
   try {
-    const res = await api.banSync(r.container, { rooms: targetRooms, merge_all: true });
+    const res = await api.banSync(r.id, { rooms: targetRooms, merge_all: true });
     const p = res.persist;
     toast(
       `全服合并重写完成：共 ${p.total_bans} 条，清理过期 ${p.expired_pruned} 条，修正溢出 ${p.clamped_overflow} 条`,
@@ -552,6 +562,9 @@ function formatEndTs(tsStr: string) {
   return new Date(n * 1000).toLocaleString("zh-CN");
 }
 
+// BUG-040：把封禁到期时间戳换成人话「剩余 X 天 / 剩余 X 小时 / 永久 / 已过期」
+// 纯函数放在 utils/banTime.ts 里，这里直接引用（也方便单独跑单测）
+
 function resetRoomLocalDrafts(container?: string) {
   rotationPool.value = [];
   guardEnabled.value = false;
@@ -565,8 +578,59 @@ function resetRoomLocalDrafts(container?: string) {
   values.Password = container ? roomPasswords.value[container] || "" : "";
 }
 
+// BUG-037：把参数输入框回填成房间真实值（variables.ini + RCON 实时值）。
+// 正在编辑（刚点过应用/刚改过）的字段不覆盖，避免打断输入。
+const editingVar = ref("");
+const liveSettings = computed(() => currentRoom.value?.settings || {});
+
+function backfillFromRoomSettings(force = false) {
+  const s = liveSettings.value as Record<string, unknown>;
+  if (!s) return;
+  for (const f of GAME_FIELDS) {
+    if (f.var === "Password") continue;
+    if (!force && editingVar.value === f.var) continue;
+    const raw = s[f.var];
+    if (raw === undefined || raw === null || raw === "") continue;
+    if (f.kind === "int" || f.kind === "enum") {
+      const n = Number(raw);
+      if (Number.isFinite(n)) values[f.var] = n;
+    } else {
+      values[f.var] = String(raw);
+    }
+  }
+}
+
 watch(
-  () => currentRoom.value?.container,
+  () => currentRoom.value?.id,
+  () => {
+    backfillFromRoomSettings(true);
+  }
+);
+
+// 参数实时变化：只回填没在编辑的字段，避免打断输入
+watch(
+  () => JSON.stringify(currentRoom.value?.settings || {}),
+  () => {
+    backfillFromRoomSettings(false);
+  }
+);
+
+// BUG-037：房间重启（boot_count 增长）后参数与房密一律重置回 variables.ini 真实值
+watch(
+  () => currentRoom.value?.boot_count,
+  (now, before) => {
+    if (now != null && before != null && now > before) {
+      for (const f of GAME_FIELDS) {
+        values[f.var] = f.defaultVal;
+      }
+      values.Password = "";
+      backfillFromRoomSettings(true);
+    }
+  }
+);
+
+watch(
+  () => currentRoom.value?.id,
   (c) => {
     resetRoomLocalDrafts(c);
     loadGuard();
@@ -576,7 +640,7 @@ watch(
 );
 
 watch(
-  () => (currentRoom.value?.container ? roomPasswords.value[currentRoom.value.container] || "" : ""),
+  () => (currentRoom.value?.id ? roomPasswords.value[currentRoom.value.id] || "" : ""),
   (pw) => {
     values.Password = pw;
   }
@@ -585,10 +649,11 @@ watch(
 watch(activeSubTab, (t) => {
   if (t === "bans") loadBans();
   if (t === "rcon") refreshRconHistory();
+  if (t === "settings") backfillFromRoomSettings(true);
 });
 
 onMounted(async () => {
-  resetRoomLocalDrafts(currentRoom.value?.container);
+  resetRoomLocalDrafts(currentRoom.value?.id);
   ensureAllUnits().catch(() => {});
   loadGuard();
   if (activeSubTab.value === "bans") loadBans();
@@ -690,7 +755,7 @@ onMounted(async () => {
                 </div>
                 <div class="text-[11px] font-mono text-[var(--ink-3)] truncate mt-0.5">{{ m.code }}</div>
               </div>
-              <div v-if="can('room_ops', currentRoom.container)" class="flex items-center gap-1 shrink-0">
+              <div v-if="can('room_ops', currentRoom.id)" class="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
                   class="btn-tactile rounded-md bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-2 py-1 text-[11px] text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
@@ -716,7 +781,7 @@ onMounted(async () => {
           <div class="flex items-center justify-between">
             <span class="font-semibold text-[var(--ink)]">轮换池（{{ rotationPool.length }}）</span>
             <button
-              v-if="can('room_ops', currentRoom.container) && rotationPool.length"
+              v-if="can('room_ops', currentRoom.id) && rotationPool.length"
               type="button"
               :disabled="mapBusy === 'save-rot'"
               class="inline-flex items-center gap-1 rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)] px-2.5 py-1 text-[11px] font-semibold cursor-pointer"
@@ -768,7 +833,7 @@ onMounted(async () => {
             </button>
           </div>
           <button
-            v-if="can('room_ops', currentRoom.container)"
+            v-if="can('room_ops', currentRoom.id)"
             type="button"
             :disabled="restarting"
             class="inline-flex items-center gap-1 rounded-lg bg-[var(--pact-soft)] hover:bg-[var(--pact)] hover:text-white px-2.5 py-1.5 text-xs font-medium text-[var(--pact)] cursor-pointer transition shrink-0"
@@ -816,7 +881,7 @@ onMounted(async () => {
                 :class="f.var === 'Password' ? 'font-mono' : ''"
               />
               <button
-                v-if="can('room_ops', currentRoom.container)"
+                v-if="can('room_ops', currentRoom.id)"
                 type="button"
                 :disabled="busyVar === f.var"
                 class="btn-tactile rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent-text)] hover:text-white cursor-pointer shrink-0 disabled:opacity-40"
@@ -826,20 +891,20 @@ onMounted(async () => {
               </button>
             </div>
             <div v-if="f.var === 'Password'" class="flex items-center justify-between gap-2 text-[11px] pt-0.5">
-              <span v-if="roomPasswords[currentRoom.container]" class="font-mono text-[var(--warn)] truncate">
-                当前房密：{{ roomPasswords[currentRoom.container] }}
+              <span v-if="roomPasswords[currentRoom.id]" class="font-mono text-[var(--warn)] truncate">
+                当前房密：{{ roomPasswords[currentRoom.id] }}
               </span>
               <span v-else class="text-[var(--ink-3)]">当前未设置房密</span>
-              <div v-if="roomPasswords[currentRoom.container]" class="flex items-center gap-1.5 shrink-0">
+              <div v-if="roomPasswords[currentRoom.id]" class="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   class="text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
-                  @click="copyCurrentPw(roomPasswords[currentRoom.container])"
+                  @click="copyCurrentPw(roomPasswords[currentRoom.id])"
                 >
                   复制
                 </button>
                 <button
-                  v-if="can('room_ops', currentRoom.container)"
+                  v-if="can('room_ops', currentRoom.id)"
                   type="button"
                   class="text-[var(--pact)] hover:opacity-80 cursor-pointer"
                   @click="clearRoomPassword"
@@ -862,7 +927,7 @@ onMounted(async () => {
             <div class="text-[11px] text-[var(--ink-2)] mt-0.5">保存后全房复扫并自动回推</div>
           </div>
           <button
-            v-if="can('guard', currentRoom.container)"
+            v-if="can('guard', currentRoom.id)"
             type="button"
             role="switch"
             :aria-checked="guardEnabled"
@@ -890,7 +955,7 @@ onMounted(async () => {
             >
               <span>{{ b.name }}</span>
               <button
-                v-if="can('guard', currentRoom.container)"
+                v-if="can('guard', currentRoom.id)"
                 type="button"
                 class="cursor-pointer hover:opacity-70"
                 @click="removeBanned(b.id)"
@@ -963,7 +1028,7 @@ onMounted(async () => {
                 </div>
               </div>
               <button
-                v-if="can('guard', currentRoom.container)"
+                v-if="can('guard', currentRoom.id)"
                 type="button"
                 :disabled="bannedIds.has(u.id)"
                 class="btn-tactile rounded-md px-2 py-1 text-[11px] shrink-0 cursor-pointer disabled:opacity-40"
@@ -977,7 +1042,7 @@ onMounted(async () => {
         </div>
 
         <button
-          v-if="can('guard', currentRoom.container)"
+          v-if="can('guard', currentRoom.id)"
           type="button"
           :disabled="guardSaving"
           class="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] disabled:opacity-50 px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer transition"
@@ -1153,7 +1218,7 @@ onMounted(async () => {
                   解封
                 </button>
                 <button
-                  v-if="rooms.filter((rm) => can('ban', rm.container)).length > 1"
+                  v-if="rooms.filter((rm) => can('ban', rm.id)).length > 1"
                   type="button"
                   class="surface-control rounded-lg px-2 py-1 text-[11px] text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
                   title="从所有授权房间同时解封"
@@ -1164,6 +1229,17 @@ onMounted(async () => {
               </div>
             </div>
             <div class="text-[11px] text-[var(--ink-3)] flex flex-wrap items-center gap-x-2">
+              <span
+                class="rounded px-1.5 py-0.5 font-semibold"
+                :class="{
+                  'bg-[var(--pact-soft)] text-[var(--pact)]': formatRemainingDays(item.endTs).tone === 'permanent',
+                  'bg-[var(--bg-subtle)] text-[var(--ink-3)]': formatRemainingDays(item.endTs).tone === 'expired',
+                  'bg-[var(--warn-soft)] text-[var(--warn)]': formatRemainingDays(item.endTs).tone === 'soon',
+                  'bg-[var(--ok-soft)] text-[var(--ok)]': formatRemainingDays(item.endTs).tone === 'normal',
+                }"
+              >
+                {{ formatRemainingDays(item.endTs).text }}
+              </span>
               <span>到期：{{ formatEndTs(item.endTs) }}</span>
               <span v-if="item.detail?.reason" class="text-[var(--ink-2)]">· {{ item.detail.reason }}</span>
               <span v-if="item.detail?.banned_by">· 操作人：{{ item.detail.banned_by }}</span>

@@ -130,6 +130,20 @@ def hash_token(raw_token):
     return hashlib.sha256((raw_token or "").encode("utf-8")).hexdigest()
 
 
+def _room_in_scope(room, allowed):
+    """房间是否落在授权列表里。
+
+    room 可以是裸容器名（warno-server1）或全局唯一 room_id（VPS1/warno-server1）。
+    兼容旧授权：授权裸名时，两个节点上同名的房间都算在内；授权完整 room_id 时精确到节点。
+    """
+    rm = str(room or "")
+    if rm in allowed:
+        return True
+    if "/" in rm:
+        return rm.split("/", 1)[1] in allowed
+    return False
+
+
 def redact_command(cmd):
     """游戏房间密码（setsvar Password）保留明文便于核对。"""
     if not isinstance(cmd, str):
@@ -698,7 +712,10 @@ class AuthDB(object):
     # ---------------- 权限判定 ----------------
     @staticmethod
     def can(user, perm, room=None):
-        """核心鉴权函数：判断用户是否拥有指定权限（以及指定房间授权）。"""
+        """核心鉴权函数：判断用户是否拥有指定权限（以及指定房间授权）。
+
+        room 可以是裸容器名或 site/container；旧的裸名授权对两个节点的同名房间都生效。
+        """
         if not user or not user.get("enabled"):
             return False
         if user.get("role") == "superadmin":
@@ -709,7 +726,7 @@ class AuthDB(object):
             return False
         if room is not None:
             allowed = user.get("allowed_rooms") or []
-            if "*" not in allowed and room not in allowed:
+            if "*" not in allowed and not _room_in_scope(room, allowed):
                 return False
         return True
 
@@ -720,7 +737,7 @@ class AuthDB(object):
         if user.get("role") == "superadmin":
             return True
         allowed = user.get("allowed_rooms") or []
-        return ("*" in allowed) or (room in allowed)
+        return ("*" in allowed) or _room_in_scope(room, allowed)
 
     # ---------------- 审计与 RCON 历史 ----------------
     def log_audit(self, username, role, ip, action, room="", target="",

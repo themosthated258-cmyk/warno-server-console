@@ -82,6 +82,12 @@ export interface Room {
   checked_at: number | null;
   updated_at: number;
   players: Player[];
+  /** 房间实时参数（variables.ini + RCON 实时值），房密已剔除 */
+  settings?: Record<string, string | number>;
+  /** 是否设置了房密（明文不外泄） */
+  password_set?: boolean;
+  /** 采集器观察到的服务器启动次数，增长即代表房间重启过 */
+  boot_count?: number;
 }
 
 export interface SiteStatus {
@@ -109,6 +115,8 @@ export interface Ev {
   at: number;
   site?: string;
   room?: string;
+  /** 全局唯一房间键 site/container（房间事件必带），展示与权限都按它精确区分节点 */
+  room_id?: string;
   player?: Player;
   frm?: string;
   to?: string;

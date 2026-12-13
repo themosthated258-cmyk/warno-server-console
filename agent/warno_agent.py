@@ -35,7 +35,7 @@ from collections import OrderedDict, deque
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.1"   # 2026-12-13：实时混合名单(hybrid)+RCON自愈纠偏 + 阵营(师属/PlayerAlliance时间戳融合) + online_players副本安全
+VERSION = "0.2.2"   # 2026-12-13：BUG-036 卡组同步(空包保护+setpvar同步) + BUG-037 重启重置回 variables.ini + BUG-038 批量 /states
 # 打包时刻：用来确认服务器上跑的到底是不是最新这一份
 BUILD = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime())
 
@@ -300,6 +300,40 @@ CONTAINER_CHECK_INTERVAL = 120 # 多久检查一次容器还在不在
 PLAYER_TTL = 3 * 3600          # 离线超过 3 小时就清掉
 MAX_OFFLINE_PLAYERS = 200      # 每个房间最多保留这么多离线玩家
 PRUNE_EVERY = 3000             # 每解析这么多行清理一次
+# BUG-036：玩家进房会先发一行空 PlayerDeckContent，几百毫秒后才是真卡组码；
+# 管理员 RCON 推送后游戏服也不一定回显。刚写入有效卡组后的这段窗口内，
+# 收到空包一律不覆盖，避免网页端偶发读到「玩家没配置卡组」。
+DECK_EMPTY_GRACE_S = 10.0
+# setpvar <pid> PlayerDeckContent <code...>（client_req / rcon_cmd 共用）
+DECK_SETPVAR_RE = re.compile(r'^setpvar\s+(\d+)\s+PlayerDeckContent\s+(\S.*)$', re.I)
+
+
+def sync_deck_state(p, val, at):
+    """把一份卡组码同步进玩家状态（deck / division / coalition / deck_at）。
+
+    client_var（服务器权威回显）、client_req（玩家上报）与 rcon_cmd（管理员推送）共用，
+    这样即使游戏服没有回显 `variable ... set to`，网页也能立刻读到最新卡组。
+    只更新内存状态，不触发任何 RCON 下发（保安复扫仍只在权威 client_var 上做）。
+    """
+    p["deck_len"] = len(val or "")
+    p["deck"] = val or ""
+    p["deck_at"] = at
+    try:
+        d = parse_deck(val) if val else None
+        p["division"] = d['division'] if d else None
+        # Mod 师号即便与原版可玩师碰撞也不猜阵营；
+        # 若有官方师归属且不早于显式 PlayerAlliance，则按师属对齐阵营。
+        m = DIV_META.get(d['division']) if (d and not d['modded']) else None
+        if m is not None:
+            if at >= (p.get("alliance_at") or 0):
+                p["coalition"] = m['coal']
+        elif not (p.get("alliance_at") or 0):
+            p["coalition"] = None
+    except Exception:
+        # 坏码不拖垮解析
+        p["division"] = None
+        if not (p.get("alliance_at") or 0):
+            p["coalition"] = None
 
 
 class State:
@@ -612,30 +646,32 @@ def parse_line(st, line, ts=None):
                             p["coalition"] = coal_val
                         p["alliance_at"] = max(at, p.get("alliance_at") or 0)
                 elif key == "PlayerDeckContent":
-                    p["deck_len"] = len(val or "")
-                    p["deck"] = val or ""
-                    p["deck_at"] = at   # T4-fix1：最新 deck 事件时间戳，供 2.0 消费侧单调锁比较
-                    try:
-                        d = parse_deck(val) if val else None
-                        p["division"] = d['division'] if d else None   # T4：审计/投影用真实师号
-                        # T4-fix1：Mod 师号即便与原版可玩师碰撞也不猜阵营；
-                        # 若有官方师归属且不早于显式 PlayerAlliance，则按师属对齐阵营。
-                        m = DIV_META.get(d['division']) if (d and not d['modded']) else None
-                        if m is not None:
-                            if at >= (p.get("alliance_at") or 0):
-                                p["coalition"] = m['coal']
-                        elif not (p.get("alliance_at") or 0):
-                            p["coalition"] = None
-                    except Exception:
-                        # 坏码只记 skip_invalid（下方 maybe_guard 会给出该态），不拖垮解析
-                        p["division"] = None
-                        if not (p.get("alliance_at") or 0):
-                            p["coalition"] = None
+                    # BUG-036：刚写入有效卡组后的短窗口内，空包一律不覆盖（进房初始化瞬态）
+                    if not val and p.get("deck") and (at - (p.get("deck_at") or 0)) <= DECK_EMPTY_GRACE_S:
+                        matched_kind = kind
+                        break
+                    sync_deck_state(p, val, at)
                     act, nc = maybe_guard(st, pid, val, DIV_META, UNIT_NAMES)
                     if act == 'push' and st.rcon_link is not None:
                         guard_push_job = (st.rcon_link, pid, val, nc, list(st.guard['banned']))
                     elif act in ('degrade_complex', 'degrade_emptied', 'skip_strat', 'skip_invalid'):
                         audit('guard_' + act, {'room': st.container, 'player': pid, 'division': p.get('division')})
+                matched_kind = kind
+                break
+
+            # ---- 玩家/管理员主动上报或推送卡组（BUG-036：不依赖服务器回显） ----
+            if kind in ("client_req", "rcon_cmd"):
+                cmd = g.get("cmd") or ""
+                m_deck = DECK_SETPVAR_RE.match(cmd.strip())
+                if m_deck:
+                    d_pid, d_code = m_deck.group(1), m_deck.group(2).strip()
+                    if d_code:
+                        p = st.player(d_pid)
+                        p["last_seen"] = time.time()
+                        sync_deck_state(p, d_code, at)
+                if kind == "rcon_cmd":
+                    st.rcon_log.append({"at": time.time(), "cmd": cmd})
+                    st.emit("rcon", "RCON 指令：%s" % cmd, cmd=cmd)
                 matched_kind = kind
                 break
 
@@ -762,6 +798,11 @@ def parse_line(st, line, ts=None):
             if kind == "server_boot":
                 st.server["boot_count"] += 1
                 st.drop_online()          # 重启 = 之前的连接全没了
+                # BUG-037：重启后游戏服一律按 variables.ini 重新初始化，
+                # 这里把重启前 RCON setsvar 改过的残留值彻底清掉并立刻重读 ini。
+                st.server["settings"] = {}
+                st.server["password_set"] = False
+                load_settings_ini(st, only_missing=False)
                 st.emit("boot", "服务器正在启动")
                 matched_kind = kind
                 break
@@ -778,12 +819,6 @@ def parse_line(st, line, ts=None):
                 break
 
             # ---- RCON 审计 ----
-            if kind == "rcon_cmd":
-                st.rcon_log.append({"at": time.time(), "cmd": g["cmd"]})
-                st.emit("rcon", "RCON 指令：%s" % g["cmd"], cmd=g["cmd"])
-                matched_kind = kind
-                break
-
             if kind == "public_addr":
                 st.server["public_addr"] = "%s:%s" % (g["ip"], g["port"])
                 matched_kind = kind
@@ -2579,6 +2614,18 @@ def op_restart(rooms, states):
             results[room] = "ok" if out.returncode == 0 else ("失败: " + (out.stderr or "")[-200:])
         except Exception as e:
             results[room] = "异常: %s" % e
+        # BUG-037：重启成功后立刻把参数重置回 variables.ini，
+        # 不用等日志里的 server_boot（万一日志没回放到就会一直残留旧值）。
+        if results[room] == "ok":
+            st = (states or {}).get(room)
+            if st is not None:
+                try:
+                    with st.lock:
+                        st.server["settings"] = {}
+                        st.server["password_set"] = False
+                    load_settings_ini(st, only_missing=False)
+                except Exception:
+                    pass
     return results
 
 
@@ -2724,6 +2771,22 @@ class Handler(BaseHTTPRequestHandler):
                        "banned": st.guard.get("banned", [])}
                    for n, st in self.states.items()}
             self._send({"ok": True, "config": cfg})
+
+        elif path == "/states":
+            # BUG-038 提速：一次请求返回本节点全部容器的详情 + 保安配置。
+            # 网页服务端原先要 /servers + 每房 /state + /deckguard 串行十几次，
+            # 这里压成 1 次（VPS1 的 10 房实测 < 5ms）。
+            full = q.get("full", ["0"])[0].lower() not in ("0", "", "false", "no")
+            cfg = {n: {"enabled": st.guard.get("enabled", False),
+                       "banned": st.guard.get("banned", [])}
+                   for n, st in self.states.items()}
+            self._send({
+                "ok": True,
+                "agent_version": VERSION,
+                "build": BUILD,
+                "containers": {n: st.snapshot(full=full) for n, st in self.states.items()},
+                "deckguard": {"ok": True, "config": cfg},
+            })
 
         elif path in ("/", "/index.html"):
             # 浏览器面板已砍掉。这个服务只给客户端程序用 ——

@@ -85,7 +85,7 @@ const roleDefaults = ref<Record<RoleKey, PermKey[]>>(ROLE_DEFAULTS_FALLBACK);
 const activeTab = ref<NavTab>("rooms");
 const lobbySideTab = ref<LobbySideTab>("maps");
 const mobileLobbyPane = ref<MobileLobbyPane>("lobby");
-const selectedRoomContainer = ref<string>("");
+const selectedRoomId = ref<string>("");
 const pendingPlayerFocus = ref<string>("");
 const textOnly = ref<boolean>(
   typeof localStorage !== "undefined" && localStorage.getItem("warno_text_only") === "1"
@@ -111,6 +111,8 @@ const allUnits = ref<UnitBrief[]>([]);
 const divisions = ref<DivisionSummary[]>([]);
 const roomPasswords = ref<Record<string, string>>({});
 const rconLogsByRoom = ref<Record<string, RoomRconItem[]>>({});
+/** 卡图 CDN 前缀（服务端 /api/hello 下发），留空则走相对路径 */
+export const imageBaseUrl = ref<string>("");
 
 const toasts = reactive<ToastItem[]>([]);
 let toastSeq = 1;
@@ -196,19 +198,22 @@ const totalOnline = computed(() => onlineTotal(state.value));
 const currentRoom = computed<Room | null>(() => {
   const list = rooms.value;
   if (!list.length) return null;
-  const hit = list.find((r) => r.container === selectedRoomContainer.value);
+  // 按全局唯一 room.id（site/container）精确命中，杜绝 VPS1/VPS3 同名容器串房
+  const hit = list.find((r) => r.id === selectedRoomId.value);
   return hit || list[0];
 });
 
-function roomDisplayName(container: string): string {
-  const c = String(container || "").trim();
-  if (!c) return "";
-  const hit = rooms.value.find((r) => r.container === c);
-  return (hit?.name || c).trim();
+function roomDisplayName(roomIdOrContainer: string): string {
+  const key = String(roomIdOrContainer || "").trim();
+  if (!key) return "";
+  // 优先按唯一 room.id 查找；找不到才退回按裸容器名（兼容旧审计/快照里的裸名）
+  const hit =
+    rooms.value.find((r) => r.id === key) || rooms.value.find((r) => r.container === key);
+  return (hit?.name || key).trim();
 }
 
-function selectRoom(container: string, tab?: NavTab, focusPlayer?: string) {
-  selectedRoomContainer.value = container;
+function selectRoom(roomId: string, tab?: NavTab, focusPlayer?: string) {
+  selectedRoomId.value = roomId;
   if (focusPlayer !== undefined) {
     pendingPlayerFocus.value = focusPlayer;
   }
@@ -246,10 +251,11 @@ async function fetchSnapshot() {
   serverVersion.value = res.version || "0.2.0";
   maps.value = res.maps || {};
   roomPasswords.value = res.room_passwords || {};
+  imageBaseUrl.value = (res as any).image_base_url || "";
   state.value = { ...fromSnapshot(res.snapshot), log: state.value.log };
-  if (!selectedRoomContainer.value) {
+  if (!selectedRoomId.value) {
     const first = allRooms(state.value)[0];
-    if (first) selectedRoomContainer.value = first.container;
+    if (first) selectedRoomId.value = first.id;
   }
   lastHeartbeatAt.value = Date.now();
 }
@@ -301,7 +307,7 @@ function resetSessionState() {
   stopRealtime();
   user.value = null;
   activeTab.value = "rooms";
-  selectedRoomContainer.value = "";
+  selectedRoomId.value = "";
   pendingPlayerFocus.value = "";
   roomPasswords.value = {};
   rconLogsByRoom.value = {};
@@ -538,7 +544,7 @@ export function useAppState() {
     activeTab,
     lobbySideTab,
     mobileLobbyPane,
-    selectedRoomContainer,
+    selectedRoomId,
     pendingPlayerFocus,
     currentRoom,
     roomDisplayName,
@@ -554,6 +560,7 @@ export function useAppState() {
     allUnits,
     divisions,
     roomPasswords,
+    imageBaseUrl,
     setLocalRoomPassword,
     rconLogsByRoom,
     loadRoomRconHistory,
