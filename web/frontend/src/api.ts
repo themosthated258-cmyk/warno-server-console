@@ -3,6 +3,7 @@ import type {
   AuthMeResponse,
   BanDetail,
   BanSyncPersist,
+  ConfigSnapshotItem,
   DecodedDeck,
   DivisionCatalog,
   DivisionSummary,
@@ -325,4 +326,22 @@ export const api = {
   },
 
   traffic: () => req<{ ok: boolean; traffic: TrafficSnapshot }>("/api/admin/traffic"),
+
+  listSnapshots: (params: { scope?: string; room?: string; limit?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (params.scope) q.set("scope", params.scope);
+    if (params.room) q.set("room", params.room);
+    if (params.limit) q.set("limit", String(params.limit));
+    return req<{ ok: boolean; items: ConfigSnapshotItem[] }>(`/api/admin/snapshots?${q.toString()}`);
+  },
+  createSnapshot: (payload: { scope: "guard" | "rotation" | "users"; room?: string; label?: string }) =>
+    req<{ ok: boolean; snapshot: ConfigSnapshotItem }>("/api/admin/snapshots", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  rollbackSnapshot: (id: number) =>
+    req<{ ok: boolean; rolled_back: number; scope: string; room: string; result?: any }>(
+      `/api/admin/snapshots/${encodeURIComponent(String(id))}/rollback`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
 };

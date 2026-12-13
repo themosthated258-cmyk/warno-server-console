@@ -873,6 +873,112 @@ class TestWebV2EndToEnd(unittest.TestCase):
         self.assertIn("333", n1.data)
         self.assertIn("111", n3.data)
 
+    def test_phase3_snapshots_rollback_agent_version_cf_ip_and_etag(self):
+        owner = _Client(self.port)
+        st, _, _ = owner.req("POST", "/api/auth/login",
+                             {"username": "2779304136", "password": "OwnerSecret#1"})
+        self.assertEqual(st, 200)
+
+        # 1. 保安修改自动拍快照 + 一键回滚
+        st, _, _ = owner.req("POST", "/api/rooms/warno-server1/guard", {
+            "enabled": True, "banned": [{"id": 93, "name": "BMP-2"}],
+        })
+        self.assertEqual(st, 200)
+        st, _, _ = owner.req("POST", "/api/rooms/warno-server1/guard", {
+            "enabled": False, "banned": [],
+        })
+        self.assertEqual(st, 200)
+        st, _, snaps = owner.req("GET", "/api/admin/snapshots?scope=guard")
+        self.assertEqual(st, 200)
+        # 找到保留着 BMP-2 的自动快照并回滚
+        hit_snap = next(s for s in snaps["items"] if s["payload"].get("enabled") is True)
+        st, _, rb = owner.req("POST", "/api/admin/snapshots/%d/rollback" % hit_snap["id"], {})
+        self.assertEqual(st, 200)
+        self.assertTrue(rb["ok"])
+        g_after = self.ops.get_guard("warno-server1")
+        self.assertTrue(g_after["enabled"])
+        self.assertEqual([b["id"] for b in g_after["banned"]], [93])
+
+        # 2. 地图轮换池手动快照 + 修改 + 一键回滚
+        st, _, _ = owner.req("POST", "/api/rooms/warno-server1/rotation", {
+            "maps": ["_2x2_Hesse_2vs2_CONQ"],
+        })
+        self.assertEqual(st, 200)
+        st, _, msnap = owner.req("POST", "/api/admin/snapshots", {
+            "scope": "rotation", "room": "warno-server1", "label": "周末赛事基线",
+        })
+        self.assertEqual(st, 201)
+        st, _, _ = owner.req("POST", "/api/rooms/warno-server1/rotation", {
+            "maps": ["_4x2_DarkStream_10vs10_CONQ"],
+        })
+        self.assertEqual(st, 200)
+        st, _, _ = owner.req("POST", "/api/admin/snapshots/%d/rollback" % msnap["snapshot"]["id"], {})
+        self.assertEqual(st, 200)
+        self.assertEqual(self.ops.get_rotation("warno-server1")["maps"], ["_2x2_Hesse_2vs2_CONQ"])
+
+        # 3. 账号权限快照 + 改权限 + 一键回滚（且绝不泄露密码哈希）
+        st, _, _ = owner.req("POST", "/api/admin/users", {
+            "username": "rb_mod", "password": "ModPass#123", "role": "moderator",
+            "permissions": ["view", "moderate"], "allowed_rooms": ["warno-server1"],
+        })
+        self.assertEqual(st, 201)
+        st, _, usnap = owner.req("POST", "/api/admin/snapshots", {
+            "scope": "users", "label": "协管权限基线",
+        })
+        self.assertEqual(st, 201)
+        self.assertNotIn("pw_hash", json.dumps(usnap))
+        # 修改 rb_mod 权限并新建一个额外账号
+        st, _, _ = owner.req("PATCH", "/api/admin/users/rb_mod", {
+            "role": "viewer", "permissions": ["view"],
+        })
+        self.assertEqual(st, 200)
+        st, _, _ = owner.req("POST", "/api/admin/users", {
+            "username": "extra_u", "password": "ExtraPass#1", "role": "viewer",
+            "permissions": ["view"], "allowed_rooms": ["*"],
+        })
+        self.assertEqual(st, 201)
+        # 回滚到 usnap：rb_mod 恢复 moderator，extra_u 被自动停用，当前超管仍启用
+        st, _, _ = owner.req("POST", "/api/admin/snapshots/%d/rollback" % usnap["snapshot"]["id"], {})
+        self.assertEqual(st, 200)
+        self.assertEqual(self.db.get_user("rb_mod")["role"], "moderator")
+        self.assertFalse(self.db.get_user("extra_u")["enabled"])
+        self.assertTrue(self.db.get_user("2779304136")["enabled"])
+
+        # 4. 采集器版本握手告警逻辑
+        self.assertEqual(W._agent_version_warning("0.2.1"), "")
+        self.assertIn("推荐升级", W._agent_version_warning("0.1.5"))
+        self.assertIn("过旧", W._agent_version_warning("0.0.9"))
+
+        # 5. Cloudflare CF-Connecting-IP 真实 IP 提取（本机回环信任）+ 静态资源 ETag 304
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        conn.request("POST", "/api/rooms/warno-server1/kick",
+                     body=json.dumps({"player_id": "1001"}).encode("utf-8"),
+                     headers={"Cookie": owner.cookie, "Content-Type": "application/json",
+                              "CF-Connecting-IP": "203.0.113.77"})
+        resp = conn.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 200)
+        audit_rows = self.db.query_audit(action="kick", limit=5)
+        self.assertEqual(audit_rows[0]["ip"], "203.0.113.77")
+
+        # 静态 assets 强缓存 + ETag + 304
+        os.makedirs(os.path.join(self.static, "assets"), exist_ok=True)
+        with open(os.path.join(self.static, "assets", "app.js"), "wb") as f:
+            f.write(b"console.log('v3');")
+        conn.request("GET", "/assets/app.js")
+        r1 = conn.getresponse()
+        r1.read()
+        self.assertEqual(r1.status, 200)
+        etag = r1.getheader("ETag")
+        self.assertTrue(etag)
+        self.assertIn("immutable", r1.getheader("Cache-Control") or "")
+        conn.request("GET", "/assets/app.js", headers={"If-None-Match": etag})
+        r2 = conn.getresponse()
+        b2 = r2.read()
+        self.assertEqual(r2.status, 304)
+        self.assertEqual(b2, b"")
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

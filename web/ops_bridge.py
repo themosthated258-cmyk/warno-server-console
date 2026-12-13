@@ -86,6 +86,9 @@ class BaseOpsBackend(object):
     def get_bans(self, room):
         raise NotImplementedError
 
+    def get_rotation(self, room):
+        return {"ok": True, "room": room, "maps": []}
+
     def set_rotation(self, room, maps):
         raise NotImplementedError
 
@@ -409,6 +412,10 @@ class DemoOpsBackend(BaseOpsBackend):
         with self._lock:
             return {"ok": True, "room": room, "bans": dict(self.bans.get(room, {}))}
 
+    def get_rotation(self, room):
+        with self._lock:
+            return {"ok": True, "room": room, "maps": list(self.rotations.get(room, []))}
+
     def set_rotation(self, room, maps):
         if not isinstance(maps, list) or not maps:
             raise ValueError("地图轮换池不能为空")
@@ -548,6 +555,11 @@ class AgentClientOpsBackend(BaseOpsBackend):
 
     def get_bans(self, room):
         return self._c(room).bans(room)
+
+    def get_rotation(self, room):
+        detail = self._c(room).room(room, full=False)
+        srv = (detail.get("server") or {}) if isinstance(detail, dict) else {}
+        return {"ok": True, "room": room, "maps": list(srv.get("rotation") or [])}
 
     def set_rotation(self, room, maps):
         return self._c(room).set_maps(room, maps)

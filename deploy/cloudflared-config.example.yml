@@ -1,0 +1,13 @@
+# Cloudflare Tunnel 配置示例（VPS1 纯出站加密隧道，公网零开放 80/443/8765）
+# 实际部署时替换 <TUNNEL_UUID> 与凭证路径（绝不提交真实凭证到 Git）
+tunnel: <TUNNEL_UUID>
+credentials-file: /etc/cloudflared/<TUNNEL_UUID>.json
+
+ingress:
+  - hostname: warno.dingzhenzhengzhu.eu.cc
+    service: http://127.0.0.1:8765
+    originRequest:
+      connectTimeout: 10s
+      # SSE 长连接不超时截断
+      keepAliveTimeout: 90s
+  - service: http_status:404

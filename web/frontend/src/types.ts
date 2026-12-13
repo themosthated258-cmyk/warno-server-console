@@ -90,6 +90,9 @@ export interface SiteStatus {
   rooms?: number;
   latency_ms: number | null;
   at: number;
+  last_ok_at?: number;
+  agent_version?: string;
+  version_warning?: string;
 }
 
 export interface Snapshot {
@@ -297,4 +300,16 @@ export interface TrafficSnapshot {
   by_category: Record<string, number>;
   by_user: Record<string, { bytes: number; requests: number }>;
   by_day: Record<string, number>;
+}
+
+export interface ConfigSnapshotItem {
+  id: number;
+  at: number;
+  scope: "guard" | "rotation" | "users";
+  room: string;
+  label: string;
+  created_by: string;
+  auto: boolean;
+  summary: string;
+  payload: Record<string, any>;
 }

@@ -31,7 +31,9 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
+MIN_AGENT_VERSION = "0.1.0"
+REC_AGENT_VERSION = "0.2.0"
 PROTOCOL = 1          # 浏览器和这个服务约定好的协议版本；对不上时网页会提示刷新
 HEARTBEAT_S = 15      # 推送连接多久发一次心跳（防运营商把空闲连接掐掉）
 SEND_TIMEOUT_S = 30   # 往浏览器写数据最多等多久
@@ -60,6 +62,27 @@ def _int(value, default=0):
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _ver_tuple(ver):
+    if not ver:
+        return (0, 0, 0)
+    nums = [int(x) for x in re.findall(r"\d+", str(ver))[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+
+def _agent_version_warning(agent_version):
+    v = str(agent_version or "").strip()
+    if not v:
+        return ""
+    vt = _ver_tuple(v)
+    if vt < _ver_tuple(MIN_AGENT_VERSION):
+        return "采集器版本过旧（v%s < 最低要求 v%s），请尽快升级" % (v, MIN_AGENT_VERSION)
+    if vt < _ver_tuple(REC_AGENT_VERSION):
+        return "采集器版本偏旧（v%s，推荐升级至 v%s+）" % (v, REC_AGENT_VERSION)
+    return ""
 
 
 def public_room(raw, site, site_name=None):
@@ -330,9 +353,13 @@ class Store(object):
 
             if self.rich_events and status is not None:
                 for sname in sorted(set(old_status) | set(self.status)):
-                    o_ok = (old_status.get(sname) or {}).get("ok")
+                    o_st = old_status.get(sname) or {}
                     n_st = self.status.get(sname) or {}
-                    if o_ok is not None and o_ok != n_st.get("ok"):
+                    if o_st and (
+                        o_st.get("ok") != n_st.get("ok")
+                        or o_st.get("version_warning") != n_st.get("version_warning")
+                        or o_st.get("agent_version") != n_st.get("agent_version")
+                    ):
                         emit("site_status", site=sname, status=dict(n_st))
 
             self.sites = new
@@ -421,10 +448,13 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _client_ip(self):
-        # 若经本机 Nginx 反向代理，可读取 X-Real-IP（仅限来自回环地址时信任）
+        # 仅来自本机回环（cloudflared / Nginx）时才信任透传头：优先 CF-Connecting-IP，其次 X-Real-IP
         peer = self.address_string()
         if peer in ("127.0.0.1", "::1"):
-            real = (self.headers.get("X-Real-IP") or "").strip()
+            cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()[:64]
+            if cf_ip:
+                return cf_ip
+            real = (self.headers.get("X-Real-IP") or "").strip()[:64]
             if real:
                 return real
         return peer
@@ -651,6 +681,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             snap = self.traffic.snapshot() if self.traffic else {}
             return self._json({"ok": True, "traffic": snap}, user=user)
+
+        if path == "/api/admin/snapshots":
+            user, err = self._require_auth("superadmin")
+            if err:
+                return
+            items = self.auth_db.list_snapshots(
+                scope=(query.get("scope") or [None])[0],
+                room=(query.get("room") or [None])[0],
+                limit=_int((query.get("limit") or ["50"])[0], 50),
+            )
+            return self._json({"ok": True, "items": items}, user=user)
 
         if path == "/api/admin/data-manifest":
             user, err = self._require_auth("superadmin")
@@ -886,6 +927,14 @@ class Handler(BaseHTTPRequestHandler):
             if jerr:
                 return self._json({"ok": False, "error": jerr[0]}, jerr[1], user=user)
             try:
+                self.auth_db.save_snapshot(
+                    "users", self.auth_db.export_users_snapshot(),
+                    label="新建账号 %s 前自动快照" % (body.get("username") or ""),
+                    created_by=user["username"], auto=True,
+                )
+            except Exception:
+                pass
+            try:
                 created = self.auth_db.create_user(
                     username=body.get("username"),
                     password=body.get("password"),
@@ -905,6 +954,134 @@ class Handler(BaseHTTPRequestHandler):
                         "allowed_rooms": created["allowed_rooms"]},
             )
             return self._json({"ok": True, "user": created}, 201, user=user)
+
+        if path == "/api/admin/snapshots":
+            user, err = self._require_auth("superadmin")
+            if err:
+                return
+            body, jerr = self._read_json()
+            if jerr:
+                return self._json({"ok": False, "error": jerr[0]}, jerr[1], user=user)
+            scope = str(body.get("scope") or "").strip().lower()
+            room = str(body.get("room") or "").strip()
+            label = str(body.get("label") or "").strip() or "手动快照"
+            try:
+                if scope == "users":
+                    payload = self.auth_db.export_users_snapshot()
+                elif scope == "guard":
+                    if not room:
+                        return self._json({"ok": False, "error": "guard 快照必须指定房间"}, 400, user=user)
+                    if self.ops is None:
+                        return self._json({"ok": False, "error": "操作后端未挂载"}, 503, user=user)
+                    g = self.ops.get_guard(room)
+                    payload = {"enabled": bool(g.get("enabled")), "banned": list(g.get("banned") or [])}
+                elif scope == "rotation":
+                    if not room:
+                        return self._json({"ok": False, "error": "rotation 快照必须指定房间"}, 400, user=user)
+                    if self.ops is None:
+                        return self._json({"ok": False, "error": "操作后端未挂载"}, 503, user=user)
+                    rot = self.ops.get_rotation(room)
+                    payload = {"maps": list(rot.get("maps") or [])}
+                else:
+                    return self._json({"ok": False, "error": "仅支持 guard / rotation / users 三类快照"}, 400, user=user)
+                snap = self.auth_db.save_snapshot(
+                    scope, payload, room=room, label=label,
+                    created_by=user["username"], auto=False,
+                )
+            except KeyError as e:
+                return self._json({"ok": False, "error": str(e)}, 404, user=user)
+            except (OSError, RuntimeError, TimeoutError):
+                return self._json({"ok": False, "error": "采集器暂时离线，无法抓取房间配置快照"}, 502, user=user)
+            except ValueError as e:
+                return self._json({"ok": False, "error": str(e)}, 400, user=user)
+            self.auth_db.log_audit(
+                user["username"], user["role"], self._client_ip(),
+                "snapshot_create", room=room, target=str(snap["id"]),
+                detail={"scope": scope, "label": label, "summary": snap["summary"]},
+            )
+            return self._json({"ok": True, "snapshot": snap}, 201, user=user)
+
+        if path.startswith("/api/admin/snapshots/") and path.endswith("/rollback"):
+            user, err = self._require_auth("superadmin")
+            if err:
+                return
+            sid_s = path[len("/api/admin/snapshots/"):-len("/rollback")].strip("/")
+            if not sid_s.isdigit():
+                return self._json({"ok": False, "error": "无效的快照 ID"}, 400, user=user)
+            snap = self.auth_db.get_snapshot(int(sid_s))
+            if snap is None:
+                return self._json({"ok": False, "error": "快照不存在"}, 404, user=user)
+            scope = snap["scope"]
+            room = snap["room"]
+            payload = snap.get("payload") or {}
+            ip = self._client_ip()
+            try:
+                if scope == "users":
+                    self.auth_db.save_snapshot(
+                        "users", self.auth_db.export_users_snapshot(),
+                        label="回滚 #%d 前自动备份" % snap["id"],
+                        created_by=user["username"], auto=True,
+                    )
+                    res_detail = self.auth_db.apply_users_snapshot(
+                        payload.get("users"), actor_username=user["username"],
+                    )
+                elif scope == "guard":
+                    if self.ops is None:
+                        return self._json({"ok": False, "error": "操作后端未挂载"}, 503, user=user)
+                    cur_g = self.ops.get_guard(room)
+                    self.auth_db.save_snapshot(
+                        "guard",
+                        {"enabled": bool(cur_g.get("enabled")), "banned": list(cur_g.get("banned") or [])},
+                        room=room, label="回滚 #%d 前自动备份" % snap["id"],
+                        created_by=user["username"], auto=True,
+                    )
+                    def _rb_rcon_log(rm, cmd, rep, ok):
+                        if self.auth_db:
+                            self.auth_db.log_rcon(user["username"], user["role"], ip, rm, cmd,
+                                                  reply=rep, source="guard", ok=ok)
+                        self.store.record_rcon(rm, user["username"], "guard", cmd, reply=rep, ok=ok)
+                    res_detail = self.ops.update_guard_and_rescan(
+                        room, bool(payload.get("enabled")), list(payload.get("banned") or []),
+                        rcon_logger=_rb_rcon_log,
+                    )
+                    if not res_detail.get("ok"):
+                        return self._json({"ok": False, "error": res_detail.get("error") or "回滚保安失败"}, 400, user=user)
+                    if self.store.rich_events:
+                        self.store.emit_custom("guard_update", room=room,
+                                               enabled=res_detail["enabled"], banned=res_detail["banned"])
+                elif scope == "rotation":
+                    if self.ops is None:
+                        return self._json({"ok": False, "error": "操作后端未挂载"}, 503, user=user)
+                    maps_target = list(payload.get("maps") or [])
+                    if not maps_target:
+                        return self._json({"ok": False, "error": "该轮换池快照为空，无法直接写入空池"}, 400, user=user)
+                    try:
+                        cur_rot = self.ops.get_rotation(room)
+                        if cur_rot.get("maps"):
+                            self.auth_db.save_snapshot(
+                                "rotation", {"maps": list(cur_rot.get("maps") or [])},
+                                room=room, label="回滚 #%d 前自动备份" % snap["id"],
+                                created_by=user["username"], auto=True,
+                            )
+                    except Exception:
+                        pass
+                    res_detail = self.ops.set_rotation(room, maps_target)
+                    if not res_detail.get("ok"):
+                        return self._json({"ok": False, "error": res_detail.get("error") or "回滚轮换池失败"}, 400, user=user)
+                else:
+                    return self._json({"ok": False, "error": "不支持回滚的快照类型"}, 400, user=user)
+            except KeyError as e:
+                return self._json({"ok": False, "error": str(e)}, 404, user=user)
+            except ValueError as e:
+                return self._json({"ok": False, "error": str(e)}, 400, user=user)
+            except (OSError, RuntimeError, TimeoutError):
+                return self._json({"ok": False, "error": "采集器暂时离线，回滚失败"}, 502, user=user)
+            self.auth_db.log_audit(
+                user["username"], user["role"], ip,
+                "snapshot_rollback", room=room, target=str(snap["id"]),
+                detail={"scope": scope, "label": snap["label"], "summary": snap["summary"]},
+            )
+            return self._json({"ok": True, "rolled_back": snap["id"], "scope": scope, "room": room, "result": res_detail}, user=user)
 
         if path == "/api/admin/data-sync":
             return self._handle_data_sync()
@@ -1122,6 +1299,17 @@ class Handler(BaseHTTPRequestHandler):
 
             if action == "rotation":
                 maps = body.get("maps")
+                if self.auth_db:
+                    try:
+                        prev_rot = self.ops.get_rotation(room)
+                        if prev_rot.get("maps"):
+                            self.auth_db.save_snapshot(
+                                "rotation", {"maps": list(prev_rot.get("maps") or [])},
+                                room=room, label="修改轮换池前自动快照",
+                                created_by=uname, auto=True,
+                            )
+                    except Exception:
+                        pass
                 res = self.ops.set_rotation(room, maps)
                 _audit("set_rotation", detail={"count": len(maps or [])},
                        ok=bool(res.get("ok")), result=str(res.get("note") or ""))
@@ -1151,6 +1339,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(res, 200 if res.get("ok") else 502, user=user)
 
             if action == "guard":
+                if self.auth_db:
+                    try:
+                        prev_g = self.ops.get_guard(room)
+                        self.auth_db.save_snapshot(
+                            "guard",
+                            {"enabled": bool(prev_g.get("enabled")), "banned": list(prev_g.get("banned") or [])},
+                            room=room, label="修改卡组保安前自动快照",
+                            created_by=uname, auto=True,
+                        )
+                    except Exception:
+                        pass
                 res = self.ops.update_guard_and_rescan(
                     room, body.get("enabled"), body.get("banned"),
                     rcon_logger=lambda rm, cmd, rep, ok: _rcon_log(rm, cmd, rep, ok, source="guard"),
@@ -1360,6 +1559,14 @@ class Handler(BaseHTTPRequestHandler):
             if jerr:
                 return self._json({"ok": False, "error": jerr[0]}, jerr[1], user=user)
             try:
+                self.auth_db.save_snapshot(
+                    "users", self.auth_db.export_users_snapshot(),
+                    label="编辑账号 %s 前自动快照" % target,
+                    created_by=user["username"], auto=True,
+                )
+            except Exception:
+                pass
+            try:
                 updated = self.auth_db.update_user(
                     target,
                     display_name=body.get("display_name"),
@@ -1391,6 +1598,14 @@ class Handler(BaseHTTPRequestHandler):
             user, err = self._require_auth("superadmin")
             if err:
                 return
+            try:
+                self.auth_db.save_snapshot(
+                    "users", self.auth_db.export_users_snapshot(),
+                    label="删除账号 %s 前自动快照" % target,
+                    created_by=user["username"], auto=True,
+                )
+            except Exception:
+                pass
             try:
                 self.auth_db.delete_user(target)
             except KeyError as e:
@@ -1488,13 +1703,29 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, b"not found", "text/plain; charset=utf-8", category="static")
         ext = os.path.splitext(full)[1].lower()
         ctype = _MIME.get(ext, "application/octet-stream")
-        with open(full, "rb") as f:
-            body = f.read()
         is_img = force_img or ext in (".webp", ".png", ".svg", ".ico", ".jpg", ".jpeg")
+        is_immutable = is_img or "/assets/" in ("/" + rel)
         cat = "images" if is_img else "static"
         extra = {}
-        if is_img or "/assets/" in ("/" + rel):
+        try:
+            st_info = os.stat(full)
+            etag = '"%x-%x"' % (st_info.st_size, getattr(st_info, "st_mtime_ns", int(st_info.st_mtime * 1e9)))
+        except OSError:
+            etag = ""
+        if is_immutable:
             extra["Cache-Control"] = "public, max-age=31536000, immutable"
+        if etag:
+            extra["ETag"] = etag
+            inm = (self.headers.get("If-None-Match") or "").strip()
+            if inm and (inm == etag or inm == ("W/" + etag)):
+                self.send_response(304)
+                for k, v in extra.items():
+                    self.send_header(k, v)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                return
+        with open(full, "rb") as f:
+            body = f.read()
         self._send(200, body, ctype, extra=extra, category=cat)
 
     def _static(self, path):
@@ -1670,6 +1901,7 @@ class ConfigSource(object):
                 except Exception:
                     guard_cfg = {}
             rooms = []
+            agent_version = ""
             for container in sorted(containers):
                 try:
                     detail = client.room(container)
@@ -1680,6 +1912,8 @@ class ConfigSource(object):
                     if container in prev_rooms:
                         rooms.append(prev_rooms[container])
                     continue
+                if not agent_version and detail.get("agent_version"):
+                    agent_version = str(detail.get("agent_version"))
                 if deck_engine is not None:
                     g = guard_cfg.get(container) or {}
                     banned_ids = {
@@ -1708,12 +1942,24 @@ class ConfigSource(object):
                             ):
                                 p["coalition"] = dec.get("coal")
                 rooms.append(public_room(detail, name, name))
-            return rooms, {"ok": True, "error": "", "rooms": len(rooms),
-                           "latency_ms": int((time.monotonic() - t0) * 1000),
-                           "at": time.time()}
+            now_ts = time.time()
+            return rooms, {
+                "ok": True,
+                "error": "",
+                "rooms": len(rooms),
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "at": now_ts,
+                "last_ok_at": now_ts,
+                "agent_version": agent_version,
+                "version_warning": _agent_version_warning(agent_version),
+            }
         except Exception:
-            return None, {"ok": False, "error": "连不上这台服务器的采集器",
-                          "latency_ms": None, "at": time.time()}
+            return None, {
+                "ok": False,
+                "error": "连不上这台服务器的采集器",
+                "latency_ms": None,
+                "at": time.time(),
+            }
 
 
 class DemoSource(object):
@@ -1856,6 +2102,13 @@ def run_poller(store, source, interval):
                         old = store.sites.get(name, {})
                         if old:
                             sites[name] = [old[c] for c in sorted(old)]
+                        prev_st = store.status.get(name) or {}
+                        if prev_st.get("last_ok_at") and not s.get("last_ok_at"):
+                            s["last_ok_at"] = prev_st["last_ok_at"]
+                        if prev_st.get("agent_version") and not s.get("agent_version"):
+                            s["agent_version"] = prev_st["agent_version"]
+                        if prev_st.get("version_warning") and not s.get("version_warning"):
+                            s["version_warning"] = prev_st["version_warning"]
             store.apply(sites, status)
         except Exception as e:
             sys.stderr.write("[取数] 出错：%s\n" % e)

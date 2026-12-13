@@ -361,6 +361,18 @@ class AuthDB(object):
                 updated_at REAL NOT NULL,
                 PRIMARY KEY (room, key)
             );
+
+            CREATE TABLE IF NOT EXISTS config_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at REAL NOT NULL,
+                scope TEXT NOT NULL,
+                room TEXT NOT NULL DEFAULT '',
+                label TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '',
+                auto INTEGER NOT NULL DEFAULT 1,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_snapshots_scope_at ON config_snapshots(scope, at DESC);
         """)
         self._conn.commit()
 
@@ -1020,3 +1032,187 @@ class AuthDB(object):
                 (k,),
             ).fetchall()
             return {r["room"]: r["value"] for r in rows if r["value"]}
+
+    # ---------------- 配置快照与一键回滚（仅 guard / rotation / users，绝不碰 variables.ini） ----------------
+    SNAPSHOT_SCOPES = frozenset({"guard", "rotation", "users"})
+
+    @staticmethod
+    def _summarize_snapshot(scope, payload):
+        if not isinstance(payload, dict):
+            return ""
+        if scope == "guard":
+            en = "已开启" if payload.get("enabled") else "已关闭"
+            cnt = len(payload.get("banned") or [])
+            return "保安%s · 黑名单 %d 项" % (en, cnt)
+        if scope == "rotation":
+            cnt = len(payload.get("maps") or [])
+            return "轮换池 %d 张图" % cnt
+        if scope == "users":
+            us = payload.get("users") or []
+            active = sum(1 for u in us if u.get("enabled", True))
+            return "账号 %d 个（启用 %d）" % (len(us), active)
+        return ""
+
+    def save_snapshot(self, scope, payload, room="", label="", created_by="system",
+                      auto=True, keep_max=30):
+        sc = str(scope or "").strip().lower()
+        if sc not in self.SNAPSHOT_SCOPES:
+            raise ValueError("不支持的快照类型: %s" % scope)
+        rm = "" if sc == "users" else str(room or "").strip()[:64]
+        lbl = str(label or "").strip()[:80]
+        by = str(created_by or "system").strip()[:64]
+        now = time.time()
+        raw = json.dumps(payload or {}, ensure_ascii=False, separators=(",", ":"))
+        with self._lock:
+            cur = self._conn.execute(
+                """INSERT INTO config_snapshots
+                   (at, scope, room, label, created_by, auto, payload_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (now, sc, rm, lbl, by, 1 if auto else 0, raw),
+            )
+            snap_id = cur.lastrowid
+            # 按 (scope, room) 裁剪超出上限的旧快照
+            if keep_max and keep_max > 0:
+                old_rows = self._conn.execute(
+                    """SELECT id FROM config_snapshots
+                       WHERE scope=? AND room=?
+                       ORDER BY id DESC LIMIT -1 OFFSET ?""",
+                    (sc, rm, int(keep_max)),
+                ).fetchall()
+                if old_rows:
+                    self._conn.executemany(
+                        "DELETE FROM config_snapshots WHERE id=?",
+                        [(r["id"],) for r in old_rows],
+                    )
+            self._conn.commit()
+            return self.get_snapshot(snap_id)
+
+    def _row_to_snapshot(self, row):
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except Exception:
+            payload = {}
+        return {
+            "id": row["id"],
+            "at": row["at"],
+            "scope": row["scope"],
+            "room": row["room"],
+            "label": row["label"],
+            "created_by": row["created_by"],
+            "auto": bool(row["auto"]),
+            "summary": self._summarize_snapshot(row["scope"], payload),
+            "payload": payload,
+        }
+
+    def get_snapshot(self, snap_id):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM config_snapshots WHERE id=?", (int(snap_id),)
+            ).fetchone()
+            return self._row_to_snapshot(row)
+
+    def list_snapshots(self, scope=None, room=None, limit=50):
+        limit = max(1, min(int(limit or 50), 200))
+        conds, args = [], []
+        if scope:
+            conds.append("scope=?")
+            args.append(str(scope).strip().lower())
+        if room:
+            conds.append("room=?")
+            args.append(str(room).strip())
+        where = (" WHERE " + " AND ".join(conds)) if conds else ""
+        sql = "SELECT * FROM config_snapshots%s ORDER BY id DESC LIMIT ?" % where
+        args.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+            return [self._row_to_snapshot(r) for r in rows]
+
+    def export_users_snapshot(self):
+        """导出账号 RBAC 配置快照（绝不包含密码哈希）。"""
+        users = []
+        for u in self.list_users():
+            users.append({
+                "username": u["username"],
+                "display_name": u["display_name"],
+                "role": u["role"],
+                "permissions": list(u["permissions"]),
+                "allowed_rooms": list(u["allowed_rooms"]),
+                "enabled": bool(u["enabled"]),
+            })
+        return {"users": users}
+
+    def apply_users_snapshot(self, users_list, actor_username=""):
+        """安全回滚账号 RBAC 权限：保留密码哈希，保护操作者与至少一名超级管理员可用。"""
+        if not isinstance(users_list, list) or not users_list:
+            raise ValueError("快照中缺少合法的账号配置")
+        snap_by_name = {}
+        for item in users_list:
+            if not isinstance(item, dict) or not item.get("username"):
+                continue
+            un = str(item["username"]).strip()
+            role = item.get("role") or "viewer"
+            if role not in VALID_ROLES:
+                raise ValueError("快照包含未知角色: %s" % role)
+            snap_by_name[un] = {
+                "display_name": str(item.get("display_name") or un).strip()[:40],
+                "role": role,
+                "permissions": normalize_permissions(item.get("permissions"), role=role),
+                "allowed_rooms": normalize_rooms(item.get("allowed_rooms"), role=role),
+                "enabled": bool(item.get("enabled", True)),
+            }
+
+        now = time.time()
+        restored = 0
+        disabled_extra = 0
+        skipped_missing = []
+        with self._lock:
+            existing_rows = self._conn.execute("SELECT username, role, enabled FROM users").fetchall()
+            existing_names = {r["username"] for r in existing_rows}
+
+            # 保护底线：确保回滚后至少有一名启用中的超级管理员，且不误锁当前操作超管
+            final_active_sa = 0
+            for un in existing_names:
+                if un == actor_username:
+                    final_active_sa += 1
+                    continue
+                if un in snap_by_name and snap_by_name[un]["role"] == "superadmin" and snap_by_name[un]["enabled"]:
+                    final_active_sa += 1
+            if final_active_sa < 1:
+                raise ValueError("回滚后将不存在任何启用的超级管理员，已拦截")
+
+            for un, cfg in snap_by_name.items():
+                if un not in existing_names:
+                    skipped_missing.append(un)
+                    continue
+                if un == actor_username:
+                    # 绝不降级或禁用正在执行回滚的当前超管
+                    cfg = dict(cfg, role="superadmin", enabled=True,
+                               permissions=list(ALL_PERMISSIONS), allowed_rooms=["*"])
+                self._conn.execute(
+                    """UPDATE users SET display_name=?, role=?, permissions=?,
+                       allowed_rooms=?, enabled=?, updated_at=? WHERE username=?""",
+                    (cfg["display_name"], cfg["role"],
+                     json.dumps(cfg["permissions"], ensure_ascii=False),
+                     json.dumps(cfg["allowed_rooms"], ensure_ascii=False),
+                     1 if cfg["enabled"] else 0, now, un),
+                )
+                if not cfg["enabled"]:
+                    self._conn.execute("UPDATE sessions SET revoked=1 WHERE username=?", (un,))
+                restored += 1
+
+            # 快照之后新建的账号：停用并吊销会话（不直接删，留审计痕迹且可再次恢复）
+            for un in existing_names:
+                if un not in snap_by_name and un != actor_username:
+                    self._conn.execute(
+                        "UPDATE users SET enabled=0, updated_at=? WHERE username=?", (now, un)
+                    )
+                    self._conn.execute("UPDATE sessions SET revoked=1 WHERE username=?", (un,))
+                    disabled_extra += 1
+            self._conn.commit()
+        return {
+            "restored": restored,
+            "disabled_extra": disabled_extra,
+            "skipped_missing": skipped_missing,
+        }

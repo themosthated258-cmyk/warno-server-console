@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, reactive, ref } from "vue";
-import { Activity, Edit2, Plus, RefreshCw, ScrollText, Shield, Terminal, Trash2, Users } from "lucide-vue-next";
+import { Activity, Camera, Edit2, History, Plus, RefreshCw, RotateCcw, ScrollText, Shield, Terminal, Trash2, Users } from "lucide-vue-next";
 import { api } from "../api";
 import { useAppState } from "../composables/useAppState";
 import { formatBytes } from "../model";
-import type { AuditLogItem, PermKey, RconHistoryItem, RoleKey, TrafficSnapshot, UserInfo } from "../types";
+import type { AuditLogItem, ConfigSnapshotItem, PermKey, RconHistoryItem, RoleKey, TrafficSnapshot, UserInfo } from "../types";
 
 const { rooms, roomDisplayName, roleLabels, permLabels, roleDefaults, toast, confirmDialog, askConfirm } = useAppState();
 
-const subTab = ref<"users" | "audit" | "traffic">("users");
+const subTab = ref<"users" | "audit" | "snapshots" | "traffic">("users");
 
 const users = ref<UserInfo[]>([]);
 const userModalOpen = ref(false);
@@ -31,6 +31,92 @@ const filterSource = ref("");
 const auditItems = ref<AuditLogItem[]>([]);
 const rconItems = ref<RconHistoryItem[]>([]);
 const traffic = ref<TrafficSnapshot | null>(null);
+
+// 配置快照与回滚（保安黑名单 / 地图轮换池 / 账号权限，绝不触碰 variables.ini）
+const snapshots = ref<ConfigSnapshotItem[]>([]);
+const snapFilterScope = ref<"" | "guard" | "rotation" | "users">("");
+const snapCreateScope = ref<"guard" | "rotation" | "users">("guard");
+const snapCreateRoom = ref("");
+const snapCreateLabel = ref("");
+const snapBusy = ref(false);
+const rollbackBusyId = ref<number | null>(null);
+
+const SNAP_SCOPE_LABELS: Record<string, string> = {
+  guard: "卡组保安",
+  rotation: "地图轮换池",
+  users: "账号权限",
+};
+
+async function loadSnapshots() {
+  try {
+    const res = await api.listSnapshots({
+      scope: snapFilterScope.value || undefined,
+      limit: 60,
+    });
+    snapshots.value = res.items || [];
+    if (!snapCreateRoom.value && rooms.value.length) {
+      snapCreateRoom.value = rooms.value[0].container;
+    }
+  } catch (e: any) {
+    toast(e?.message || "读取配置快照失败", "error");
+  }
+}
+
+async function createManualSnapshot() {
+  const sc = snapCreateScope.value;
+  const rm = sc === "users" ? "" : snapCreateRoom.value || rooms.value[0]?.container || "";
+  if (sc !== "users" && !rm) {
+    toast("请先选择要拍快照的房间", "error");
+    return;
+  }
+  snapBusy.value = true;
+  try {
+    const res = await api.createSnapshot({
+      scope: sc,
+      room: rm || undefined,
+      label: snapCreateLabel.value.trim() || "手动命名快照",
+    });
+    snapCreateLabel.value = "";
+    toast(`已创建快照 #${res.snapshot.id}（${res.snapshot.summary}）`, "success");
+    await loadSnapshots();
+  } catch (e: any) {
+    toast(e?.message || "创建快照失败", "error");
+  } finally {
+    snapBusy.value = false;
+  }
+}
+
+async function doRollbackSnapshot(s: ConfigSnapshotItem) {
+  const scopeText = SNAP_SCOPE_LABELS[s.scope] || s.scope;
+  const roomHint = s.room ? `房间「${roomDisplayName(s.room)}」的` : "";
+  const extra =
+    s.scope === "guard"
+      ? "\n回滚后会自动复扫该房在线玩家卡组。"
+      : s.scope === "rotation"
+      ? "\n回滚后需重启房间生效（绝不改动 variables.ini）。"
+      : "\n回滚将恢复账号权限与启停状态（保留密码哈希，且不会锁定您当前超管账号）。";
+  if (
+    !(await askConfirm({
+      title: `回滚配置快照 #${s.id}`,
+      message: `确定将${roomHint}「${scopeText}」回滚至快照「${s.label || "自动快照"}」（${s.summary}）吗？\n系统会在回滚前先自动备份当前配置。${extra}`,
+      confirmText: "确认一键回滚",
+      danger: true,
+    }))
+  ) {
+    return;
+  }
+  rollbackBusyId.value = s.id;
+  try {
+    await api.rollbackSnapshot(s.id);
+    toast(`已成功回滚至快照 #${s.id}（${scopeText}）`, "success");
+    await loadSnapshots();
+    if (s.scope === "users") await loadUsers();
+  } catch (e: any) {
+    toast(e?.message || "回滚失败", "error");
+  } finally {
+    rollbackBusyId.value = null;
+  }
+}
 
 const ALL_PERMS: PermKey[] = ["view", "moderate", "ban", "room_ops", "guard", "deck_edit", "rcon"];
 const ALL_ROLES: RoleKey[] = ["superadmin", "admin", "moderator", "viewer"];
@@ -219,6 +305,14 @@ onUnmounted(() => {
           @click="subTab = 'audit'; loadLogs()"
         >
           <ScrollText class="w-3.5 h-3.5" />操作审计与 RCON 归属
+        </button>
+        <button
+          type="button"
+          class="segmented-item inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium cursor-pointer"
+          :class="subTab === 'snapshots' ? 'segmented-item-active' : ''"
+          @click="subTab = 'snapshots'; loadSnapshots()"
+        >
+          <History class="w-3.5 h-3.5" />配置快照与回滚
         </button>
         <button
           type="button"
@@ -449,6 +543,146 @@ onUnmounted(() => {
             </tr>
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <div v-if="subTab === 'snapshots'" class="space-y-4">
+      <!-- 手动拍快照栏 -->
+      <div class="surface-card rounded-2xl p-4 sm:px-5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold text-[var(--ink)]">配置快照与一键回滚</h2>
+            <p class="text-xs text-[var(--ink-2)] mt-0.5">
+              每次修改「卡组保安 / 地图轮换池 / 账号权限」前都会自动留存快照（每类保留最近 30 份），绝不触碰 variables.ini。
+            </p>
+          </div>
+          <button
+            type="button"
+            class="surface-control rounded-lg px-3 py-1.5 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] inline-flex items-center gap-1.5 cursor-pointer"
+            @click="loadSnapshots"
+          >
+            <RefreshCw class="w-3.5 h-3.5" />刷新
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <select
+            v-model="snapCreateScope"
+            class="surface-control rounded-lg px-3 py-1.5 text-xs text-[var(--ink)]"
+          >
+            <option value="guard">卡组保安黑名单</option>
+            <option value="rotation">地图轮换池</option>
+            <option value="users">账号权限配置</option>
+          </select>
+
+          <select
+            v-if="snapCreateScope !== 'users'"
+            v-model="snapCreateRoom"
+            class="surface-control rounded-lg px-3 py-1.5 text-xs text-[var(--ink)] max-w-[240px]"
+          >
+            <option v-for="r in rooms" :key="r.container" :value="r.container">
+              {{ roomDisplayName(r.container) }}
+            </option>
+          </select>
+
+          <input
+            v-model="snapCreateLabel"
+            type="text"
+            maxlength="60"
+            placeholder="快照备注（如：周末赛事前基线）"
+            class="surface-control flex-1 min-w-[180px] rounded-lg px-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+            @keyup.enter="createManualSnapshot"
+          />
+
+          <button
+            type="button"
+            :disabled="snapBusy"
+            class="btn-tactile inline-flex items-center gap-1.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-3.5 py-1.5 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer disabled:opacity-50"
+            @click="createManualSnapshot"
+          >
+            <Camera class="w-3.5 h-3.5" />
+            <span>{{ snapBusy ? "保存中..." : "手动拍快照" }}</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 快照列表 -->
+      <div class="surface-card rounded-2xl overflow-hidden">
+        <div class="px-5 py-3 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
+          <div class="segmented-track inline-flex items-center gap-0.5 text-xs">
+            <button
+              v-for="opt in [
+                { k: '', l: '全部' },
+                { k: 'guard', l: '卡组保安' },
+                { k: 'rotation', l: '地图轮换池' },
+                { k: 'users', l: '账号权限' },
+              ]"
+              :key="opt.k"
+              type="button"
+              class="segmented-item px-3 py-1 text-xs cursor-pointer"
+              :class="snapFilterScope === opt.k ? 'segmented-item-active' : ''"
+              @click="snapFilterScope = opt.k as any; loadSnapshots()"
+            >
+              {{ opt.l }}
+            </button>
+          </div>
+          <span class="text-xs text-[var(--ink-3)] font-mono">共 {{ snapshots.length }} 条</span>
+        </div>
+
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-[var(--bg-subtle)] text-[var(--ink-2)] border-b border-[var(--border)]">
+              <tr>
+                <th class="px-4 py-3 font-medium">时间</th>
+                <th class="px-4 py-3 font-medium">类型 / 房间</th>
+                <th class="px-4 py-3 font-medium">备注</th>
+                <th class="px-4 py-3 font-medium">内容摘要</th>
+                <th class="px-4 py-3 font-medium">来源</th>
+                <th class="px-4 py-3 font-medium text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[var(--border)]">
+              <tr v-for="s in snapshots" :key="s.id" class="hover:bg-[var(--bg-hover)] transition">
+                <td class="px-4 py-2.5 font-mono text-[var(--ink-2)] whitespace-nowrap">{{ fmtTs(s.at) }}</td>
+                <td class="px-4 py-2.5">
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    <span class="px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium">
+                      {{ SNAP_SCOPE_LABELS[s.scope] || s.scope }}
+                    </span>
+                    <span v-if="s.room" class="text-[var(--ink)] font-medium" :title="s.room">
+                      {{ roomDisplayName(s.room) }}
+                    </span>
+                    <span v-else class="text-[var(--ink-3)]">全服</span>
+                  </div>
+                </td>
+                <td class="px-4 py-2.5 text-[var(--ink)]">{{ s.label || "-" }}</td>
+                <td class="px-4 py-2.5 font-mono text-[var(--ink-2)]">{{ s.summary }}</td>
+                <td class="px-4 py-2.5 text-[var(--ink-2)]">
+                  <span>{{ s.created_by }}</span>
+                  <span class="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-3)]">
+                    {{ s.auto ? "自动" : "手动" }}
+                  </span>
+                </td>
+                <td class="px-4 py-2.5 text-right">
+                  <button
+                    type="button"
+                    :disabled="rollbackBusyId === s.id"
+                    class="btn-tactile inline-flex items-center gap-1 rounded-lg bg-[var(--warn-soft)] hover:bg-[var(--warn)] text-[var(--warn)] hover:text-white px-2.5 py-1 text-xs font-medium cursor-pointer transition disabled:opacity-50"
+                    @click="doRollbackSnapshot(s)"
+                  >
+                    <RotateCcw class="w-3 h-3" :class="rollbackBusyId === s.id ? 'animate-spin' : ''" />
+                    <span>回滚</span>
+                  </button>
+                </td>
+              </tr>
+              <tr v-if="!snapshots.length">
+                <td colspan="6" class="px-4 py-10 text-center text-[var(--ink-3)]">
+                  暂无配置快照（修改保安/轮换池/账号时会自动保存，也可在上方手动拍快照）
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
 

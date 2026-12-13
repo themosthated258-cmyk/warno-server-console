@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   KeyRound,
@@ -35,6 +36,7 @@ const {
   user,
   roleLabels,
   activeTab,
+  state,
   rooms,
   currentRoom,
   roomDisplayName,
@@ -67,6 +69,21 @@ const isLobbyView = computed(
 const showRoomSwitcher = computed(
   () => Boolean(currentRoom.value) && (isLobbyView.value || Boolean(deckModal.value))
 );
+
+const degradedSites = computed(() => {
+  const entries = Object.entries(state.value.status || {});
+  const out: Array<{ name: string; offline: boolean; text: string }> = [];
+  for (const [name, st] of entries) {
+    if (!st.ok) {
+      const ago = st.last_ok_at ? Math.max(1, Math.round((Date.now() / 1000 - st.last_ok_at) / 60)) : null;
+      const tail = ago ? `（已离线约 ${ago} 分钟，保留离线前快照，写操作暂不可用）` : "（采集器离线，写操作暂不可用）";
+      out.push({ name, offline: true, text: `${name}：${st.error || "采集器失联"}${tail}` });
+    } else if (st.version_warning) {
+      out.push({ name, offline: false, text: `${name}：${st.version_warning}` });
+    }
+  }
+  return out;
+});
 
 const sortedRooms = computed(() =>
   [...rooms.value].sort((a, b) => {
@@ -376,6 +393,24 @@ onUnmounted(() => {
           </div>
         </div>
       </header>
+
+      <!-- 采集器离线 / 版本过旧非阻塞告警条（全部正常时不占位） -->
+      <div
+        v-if="degradedSites.length"
+        class="border-b border-[var(--border)] bg-[var(--warn-soft)] px-4 sm:px-6 py-2"
+      >
+        <div class="max-w-[1520px] mx-auto flex flex-wrap items-center gap-x-5 gap-y-1 text-xs">
+          <div
+            v-for="item in degradedSites"
+            :key="item.name"
+            class="inline-flex items-center gap-1.5 font-medium"
+            :class="item.offline ? 'text-[var(--pact)]' : 'text-[var(--warn)]'"
+          >
+            <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
+            <span>{{ item.text }}</span>
+          </div>
+        </div>
+      </div>
 
       <!-- 全宽主舞台 -->
       <main class="flex-1 max-w-[1520px] w-full mx-auto p-4 sm:p-6">
