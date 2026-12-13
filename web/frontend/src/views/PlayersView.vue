@@ -1,16 +1,18 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import {
   ArrowLeftRight,
   Ban,
   Columns2,
+  Copy,
   Edit3,
   EyeOff,
   Layers,
   List,
   Lock,
-  MoreHorizontal,
+  RotateCcw,
   Search,
+  UserCog,
   UserMinus,
 } from "lucide-vue-next";
 import { api } from "../api";
@@ -27,11 +29,25 @@ const viewMode = ref<"coalition" | "table">("coalition");
 const hideEmpty = ref(false);
 const search = ref("");
 const busyKey = ref("");
-const openMenuId = ref<string | null>(null);
 
-const banTarget = ref<Player | null>(null);
+// 批量多选（全员列表模式）
+const selectedIds = ref<string[]>([]);
+
+// 离线按欧根 ID 批量操作面板
+const showOfflineOps = ref(false);
+const offlineIdsText = ref("");
+const offlineHours = ref<number>(24);
+const offlineReason = ref("");
+const offlineRename = ref("");
+const offlineScope = ref<"room" | "global">("room");
+
+// 封禁弹窗（支持单人 & 批量）
+const banTargets = ref<Player[]>([]);
 const banHours = ref<number>(24);
 const banRooms = ref<string[]>([]);
+const banScope = ref<"room" | "global">("room");
+const banReason = ref("");
+const banMergeAll = ref(false);
 
 const renameTarget = ref<Player | null>(null);
 const renameVal = ref("");
@@ -49,13 +65,47 @@ function matchesSearch(p: Player) {
   if (!q) return true;
   return (
     p.name.toLowerCase().includes(q) ||
+    (p.original_name || "").toLowerCase().includes(q) ||
     p.id.toLowerCase().includes(q) ||
+    (p.steam_id || "").toLowerCase().includes(q) ||
     String(p.division || "").includes(q) ||
     (p.division ? (divNameMap.value[p.division] || "").toLowerCase().includes(q) : false)
   );
 }
 
 const filteredPlayers = computed(() => (currentRoom.value?.players || []).filter(matchesSearch));
+
+const allFilteredSelected = computed(() => {
+  if (!filteredPlayers.value.length) return false;
+  return filteredPlayers.value.every((p) => selectedIds.value.includes(p.id));
+});
+
+function toggleSelectAll() {
+  if (allFilteredSelected.value) {
+    selectedIds.value = [];
+  } else {
+    selectedIds.value = filteredPlayers.value.map((p) => p.id);
+  }
+}
+
+function toggleSelectOne(pid: string) {
+  if (selectedIds.value.includes(pid)) {
+    selectedIds.value = selectedIds.value.filter((x) => x !== pid);
+  } else {
+    selectedIds.value = [...selectedIds.value, pid];
+  }
+}
+
+const selectedPlayers = computed(() =>
+  (currentRoom.value?.players || []).filter((p) => selectedIds.value.includes(p.id))
+);
+
+watch(
+  () => currentRoom.value?.container,
+  () => {
+    selectedIds.value = [];
+  }
+);
 
 const slotsPerSide = computed(() => {
   const max = currentRoom.value?.players_max || 20;
@@ -99,26 +149,17 @@ function buildSlots(list: Player[]): Array<Player | null> {
 const natoSlots = computed(() => buildSlots(natoPlayers.value));
 const pactSlots = computed(() => buildSlots(pactPlayers.value));
 
-function closeMenus() {
-  openMenuId.value = null;
-}
-
-function toggleMenu(id: string) {
-  openMenuId.value = openMenuId.value === id ? null : id;
-}
-
-onMounted(() => document.addEventListener("click", closeMenus));
-onBeforeUnmount(() => document.removeEventListener("click", closeMenus));
-
-watch(
-  () => currentRoom.value?.container,
-  () => {
-    openMenuId.value = null;
+async function copyText(val: string, label: string) {
+  if (!val) return;
+  try {
+    await navigator.clipboard.writeText(val);
+    toast(`已复制${label}：${val}`, "success");
+  } catch {
+    toast(`${label}：${val}`, "info");
   }
-);
+}
 
 async function doKick(p: Player) {
-  openMenuId.value = null;
   const r = currentRoom.value;
   if (!r) return;
   if (!confirm(`确定将玩家「${p.name}」(#${p.id}) 踢出房间 ${r.container} 吗？`)) return;
@@ -134,7 +175,6 @@ async function doKick(p: Player) {
 }
 
 async function doSwitchSide(p: Player) {
-  openMenuId.value = null;
   const r = currentRoom.value;
   if (!r) return;
   const targetAlliance: 0 | 1 = p.coalition === 0 ? 1 : 0;
@@ -150,19 +190,19 @@ async function doSwitchSide(p: Player) {
 }
 
 function openRename(p: Player) {
-  openMenuId.value = null;
   renameTarget.value = p;
   renameVal.value = p.name;
 }
 
-async function submitRename() {
+async function submitRename(customName?: string) {
   const r = currentRoom.value;
   const p = renameTarget.value;
-  if (!r || !p || !renameVal.value.trim()) return;
+  const targetName = (customName ?? renameVal.value).trim();
+  if (!r || !p || !targetName) return;
   busyKey.value = `rename-${p.id}`;
   try {
-    await api.rename(r.container, p.id, renameVal.value.trim());
-    toast(`已将 #${p.id} 改名为 ${renameVal.value.trim()}`, "success");
+    await api.rename(r.container, p.id, targetName);
+    toast(`已将 #${p.id} 改名为 ${targetName}`, "success");
     renameTarget.value = null;
   } catch (e: any) {
     toast(e?.message || "改名失败", "error");
@@ -171,11 +211,26 @@ async function submitRename() {
   }
 }
 
-function openBan(p: Player) {
-  openMenuId.value = null;
-  banTarget.value = p;
+function openBan(targets: Player | Player[]) {
+  const list = Array.isArray(targets) ? targets : [targets];
+  if (!list.length) return;
+  banTargets.value = list;
   banHours.value = 24;
+  banReason.value = "";
+  banScope.value = "room";
+  banMergeAll.value = false;
   banRooms.value = currentRoom.value ? [currentRoom.value.container] : [];
+}
+
+function setBanScope(scope: "room" | "global") {
+  banScope.value = scope;
+  const cur = currentRoom.value?.container;
+  if (scope === "room") {
+    banRooms.value = cur ? [cur] : [];
+    banMergeAll.value = false;
+  } else {
+    banRooms.value = rooms.value.filter((rm) => can("ban", rm.container)).map((rm) => rm.container);
+  }
 }
 
 function toggleBanRoom(c: string) {
@@ -184,20 +239,171 @@ function toggleBanRoom(c: string) {
   } else {
     banRooms.value = [...banRooms.value, c];
   }
+  banScope.value = banRooms.value.length > 1 ? "global" : "room";
 }
 
 async function submitBan() {
   const r = currentRoom.value;
-  const p = banTarget.value;
-  if (!r || !p) return;
+  const targets = banTargets.value;
+  if (!r || !targets.length) return;
   const targetRooms = banRooms.value.length ? banRooms.value : [r.container];
-  busyKey.value = `ban-${p.id}`;
+  const ids = targets.map((t) => t.id);
+  busyKey.value = `ban-${ids[0]}`;
   try {
-    await api.ban(r.container, p.id, Number(banHours.value) || 24, targetRooms);
-    toast(`已封禁 ${p.name}（${banHours.value} 小时，同步 ${targetRooms.length} 个房间）`, "success");
-    banTarget.value = null;
+    await api.ban(r.container, ids.length === 1 ? ids[0] : ids, Number(banHours.value) || 24, targetRooms, {
+      reason: banReason.value.trim(),
+      merge_all: banScope.value === "global" && banMergeAll.value,
+      scope: banScope.value,
+    });
+    const label = targets.length === 1 ? targets[0].name : `${targets.length} 名玩家`;
+    toast(`已封禁 ${label}（${banHours.value >= 876000 ? "永久" : `${banHours.value}小时`}，覆盖 ${targetRooms.length} 个房间）`, "success");
+    banTargets.value = [];
+    selectedIds.value = [];
   } catch (e: any) {
     toast(e?.message || "封禁失败", "error");
+  } finally {
+    busyKey.value = "";
+  }
+}
+
+// 批量操作（列表模式）
+async function batchSwitchSide(alliance: 0 | 1) {
+  const r = currentRoom.value;
+  const list = selectedPlayers.value;
+  if (!r || !list.length) return;
+  busyKey.value = "batch-side";
+  let okCount = 0;
+  try {
+    for (const p of list) {
+      await api.switchSide(r.container, p.id, alliance);
+      okCount += 1;
+    }
+    toast(`已将 ${okCount} 名玩家切换至${alliance === 0 ? "北约" : "华约"}`, "success");
+    selectedIds.value = [];
+  } catch (e: any) {
+    toast(e?.message || "批量跳边部分失败", "error");
+  } finally {
+    busyKey.value = "";
+  }
+}
+
+async function batchKick() {
+  const r = currentRoom.value;
+  const list = selectedPlayers.value;
+  if (!r || !list.length) return;
+  if (!confirm(`确定要将选中的 ${list.length} 名玩家全部踢出房间 ${r.container} 吗？`)) return;
+  busyKey.value = "batch-kick";
+  let okCount = 0;
+  try {
+    for (const p of list) {
+      await api.kick(r.container, p.id);
+      okCount += 1;
+    }
+    toast(`已批量踢出 ${okCount} 名玩家`, "success");
+    selectedIds.value = [];
+  } catch (e: any) {
+    toast(e?.message || "批量踢出部分失败", "error");
+  } finally {
+    busyKey.value = "";
+  }
+}
+
+// 离线操作（按欧根 ID）
+function parseOfflineIds(): string[] {
+  const raw = offlineIdsText.value
+    .split(/[\s,;，；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const bad = raw.filter((s) => !/^\d{1,20}$/.test(s));
+  if (bad.length) {
+    toast(`存在非法欧根 ID：${bad[0]}（必须是纯数字）`, "error");
+    return [];
+  }
+  return Array.from(new Set(raw));
+}
+
+function getOfflineRooms(): string[] {
+  const r = currentRoom.value;
+  if (!r) return [];
+  if (offlineScope.value === "global") {
+    const all = rooms.value.filter((rm) => can("ban", rm.container)).map((rm) => rm.container);
+    return all.length ? all : [r.container];
+  }
+  return [r.container];
+}
+
+async function doOfflineBan() {
+  const r = currentRoom.value;
+  const ids = parseOfflineIds();
+  if (!r || !ids.length) return;
+  const targetRooms = getOfflineRooms();
+  busyKey.value = "offline-ban";
+  try {
+    await api.ban(r.container, ids, Number(offlineHours.value) || 24, targetRooms, {
+      reason: offlineReason.value.trim(),
+      merge_all: offlineScope.value === "global",
+      scope: offlineScope.value,
+    });
+    toast(`已离线封禁 ${ids.length} 个 ID（覆盖 ${targetRooms.length} 个房间）`, "success");
+  } catch (e: any) {
+    toast(e?.message || "离线封禁失败", "error");
+  } finally {
+    busyKey.value = "";
+  }
+}
+
+async function doOfflineUnban() {
+  const r = currentRoom.value;
+  const ids = parseOfflineIds();
+  if (!r || !ids.length) return;
+  const targetRooms = getOfflineRooms();
+  busyKey.value = "offline-unban";
+  try {
+    await api.unban(r.container, ids, targetRooms, {
+      merge_all: offlineScope.value === "global",
+    });
+    toast(`已离线解封 ${ids.length} 个 ID（覆盖 ${targetRooms.length} 个房间）`, "success");
+  } catch (e: any) {
+    toast(e?.message || "离线解封失败", "error");
+  } finally {
+    busyKey.value = "";
+  }
+}
+
+async function doOfflineKick() {
+  const r = currentRoom.value;
+  const ids = parseOfflineIds();
+  if (!r || !ids.length) return;
+  busyKey.value = "offline-kick";
+  try {
+    for (const pid of ids) {
+      await api.kick(r.container, pid);
+    }
+    toast(`已对 ${ids.length} 个 ID 发送踢出指令`, "success");
+  } catch (e: any) {
+    toast(e?.message || "离线踢出失败", "error");
+  } finally {
+    busyKey.value = "";
+  }
+}
+
+async function doOfflineRename() {
+  const r = currentRoom.value;
+  const ids = parseOfflineIds();
+  const nm = offlineRename.value.trim();
+  if (!r || !ids.length) return;
+  if (!nm) {
+    toast("请输入目标昵称", "error");
+    return;
+  }
+  busyKey.value = "offline-rename";
+  try {
+    for (const pid of ids) {
+      await api.rename(r.container, pid, nm);
+    }
+    toast(`已对 ${ids.length} 个 ID 发送改名指令`, "success");
+  } catch (e: any) {
+    toast(e?.message || "离线改名失败", "error");
   } finally {
     busyKey.value = "";
   }
@@ -208,12 +414,7 @@ function slotNo(idx: number) {
 }
 
 async function copyRoomPassword(pw: string) {
-  try {
-    await navigator.clipboard.writeText(pw);
-    toast(`已复制房间密码：${pw}`, "success");
-  } catch {
-    toast(`当前房间密码：${pw}`, "info");
-  }
+  await copyText(pw, "房间密码");
 }
 </script>
 
@@ -327,6 +528,21 @@ async function copyRoomPassword(pw: string) {
             <EyeOff class="w-3.5 h-3.5" />
             {{ hideEmpty ? "已隐藏空槽" : "隐藏空槽" }}
           </button>
+
+          <button
+            v-if="can('moderate', currentRoom.container) || can('ban', currentRoom.container)"
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition cursor-pointer"
+            :class="
+              showOfflineOps
+                ? 'bg-[var(--cta-bg)] text-[var(--cta-fg)]'
+                : 'surface-control text-[var(--ink-2)] hover:text-[var(--ink)]'
+            "
+            @click="showOfflineOps = !showOfflineOps"
+          >
+            <UserCog class="w-3.5 h-3.5" />
+            离线操作
+          </button>
         </div>
 
         <div class="relative">
@@ -334,9 +550,113 @@ async function copyRoomPassword(pw: string) {
           <input
             v-model="search"
             type="text"
-            placeholder="搜玩家 / ID / 师名..."
-            class="surface-control w-52 rounded-lg pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+            placeholder="搜玩家 / 原名 / ID / SteamID..."
+            class="surface-control w-56 rounded-lg pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
           />
+        </div>
+      </div>
+
+      <!-- 可折叠：按欧根 ID 离线操作面板 -->
+      <div v-if="showOfflineOps" class="surface-card rounded-2xl p-4 space-y-3 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-semibold text-[var(--ink)]">按欧根 ID 离线批量操作</span>
+          <div class="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5">
+            <button
+              type="button"
+              class="px-2.5 py-1 rounded-md cursor-pointer transition"
+              :class="offlineScope === 'room' ? 'bg-[var(--bg-surface)] text-[var(--ink)] font-semibold' : 'text-[var(--ink-2)]'"
+              @click="offlineScope = 'room'"
+            >
+              仅当前房
+            </button>
+            <button
+              type="button"
+              class="px-2.5 py-1 rounded-md cursor-pointer transition"
+              :class="offlineScope === 'global' ? 'bg-[var(--pact-soft)] text-[var(--pact)] font-semibold' : 'text-[var(--ink-2)]'"
+              @click="offlineScope = 'global'"
+            >
+              全服全部房
+            </button>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+          <input
+            v-model="offlineIdsText"
+            type="text"
+            placeholder="输入一个或多个欧根 ID（空格/逗号分隔）"
+            class="surface-control md:col-span-2 rounded-lg px-3 py-1.5 font-mono text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+          />
+          <div class="flex items-center gap-1.5">
+            <input
+              v-model.number="offlineHours"
+              type="number"
+              min="1"
+              max="876000"
+              class="surface-control w-20 rounded-lg px-2.5 py-1.5 font-mono text-[var(--ink)] focus:outline-none"
+            />
+            <span class="text-[var(--ink-3)] shrink-0">小时</span>
+            <button
+              type="button"
+              class="surface-control rounded-lg px-2 py-1.5 text-[11px] text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer shrink-0"
+              @click="offlineHours = 876000"
+            >
+              永久
+            </button>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          <input
+            v-model="offlineReason"
+            type="text"
+            maxlength="200"
+            placeholder="封禁理由（选填，仅记网页账本）"
+            class="surface-control rounded-lg px-3 py-1.5 text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+          />
+          <input
+            v-model="offlineRename"
+            type="text"
+            maxlength="40"
+            placeholder="离线改名目标昵称（仅改名用）"
+            class="surface-control rounded-lg px-3 py-1.5 text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+          />
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            v-if="can('ban', currentRoom.container)"
+            type="button"
+            :disabled="busyKey === 'offline-ban'"
+            class="rounded-lg bg-[var(--pact)] hover:opacity-90 px-3 py-1.5 font-semibold text-white cursor-pointer disabled:opacity-40"
+            @click="doOfflineBan"
+          >
+            离线批量封禁
+          </button>
+          <button
+            v-if="can('ban', currentRoom.container)"
+            type="button"
+            :disabled="busyKey === 'offline-unban'"
+            class="rounded-lg bg-[var(--ok-soft)] px-3 py-1.5 font-medium text-[var(--ok)] cursor-pointer disabled:opacity-40"
+            @click="doOfflineUnban"
+          >
+            离线批量解封
+          </button>
+          <button
+            v-if="can('moderate', currentRoom.container)"
+            type="button"
+            :disabled="busyKey === 'offline-rename'"
+            class="surface-control rounded-lg px-3 py-1.5 text-[var(--ink)] cursor-pointer disabled:opacity-40"
+            @click="doOfflineRename"
+          >
+            离线改名
+          </button>
+          <button
+            v-if="can('moderate', currentRoom.container)"
+            type="button"
+            :disabled="busyKey === 'offline-kick'"
+            class="rounded-lg bg-[var(--warn-soft)] px-3 py-1.5 text-[var(--warn)] cursor-pointer disabled:opacity-40"
+            @click="doOfflineKick"
+          >
+            离线踢出
+          </button>
         </div>
       </div>
 
@@ -372,12 +692,19 @@ async function copyRoomPassword(pw: string) {
                       @error="($event.target as HTMLImageElement).style.display = 'none'"
                     />
                     <div class="min-w-0 flex-1">
-                      <div class="flex items-center gap-2 min-w-0">
+                      <div class="flex items-center gap-1.5 min-w-0">
                         <span
                           class="w-2 h-2 rounded-full shrink-0"
                           :class="p.ready ? 'bg-[var(--ok)]' : 'bg-[var(--border-strong)]'"
                         />
                         <span class="text-sm font-medium text-[var(--ink)] truncate">{{ p.name }}</span>
+                        <span
+                          v-if="p.original_name && p.original_name !== p.name"
+                          class="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] text-[var(--ink-3)] truncate max-w-[96px] shrink-0"
+                          :title="`原始名称：${p.original_name}`"
+                        >
+                          原: {{ p.original_name }}
+                        </span>
                         <span
                           v-if="(p.hits || 0) > 0"
                           class="px-1.5 py-0.5 rounded bg-[var(--pact)] text-[11px] font-semibold text-white shrink-0"
@@ -385,13 +712,30 @@ async function copyRoomPassword(pw: string) {
                           禁卡×{{ p.hits }}
                         </span>
                       </div>
-                      <div class="text-xs text-[var(--ink-2)] truncate mt-0.5">
-                        {{ p.division ? divNameMap[p.division] || `师 #${p.division}` : "未选师" }}
+                      <div class="flex items-center gap-2 text-xs text-[var(--ink-2)] truncate mt-0.5">
+                        <span class="truncate">{{ p.division ? divNameMap[p.division] || `师 #${p.division}` : "未选师" }}</span>
+                        <button
+                          type="button"
+                          class="font-mono text-[10px] text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer shrink-0 inline-flex items-center gap-0.5"
+                          title="点击复制欧根 ID"
+                          @click.stop="copyText(p.id, '欧根 ID')"
+                        >
+                          <Copy class="w-2.5 h-2.5" />{{ p.id }}
+                        </button>
+                        <button
+                          v-if="p.steam_id"
+                          type="button"
+                          class="hidden sm:inline-flex font-mono text-[10px] text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer shrink-0 items-center gap-0.5"
+                          :title="`点击复制 SteamID: ${p.steam_id}`"
+                          @click.stop="copyText(p.steam_id, 'SteamID')"
+                        >
+                          S:{{ p.steam_id.slice(-6) }}
+                        </button>
                       </div>
                     </div>
                   </div>
 
-                  <div class="flex items-center gap-1.5 shrink-0">
+                  <div class="flex items-center gap-1 shrink-0">
                     <div class="text-right tabular-nums leading-tight mr-1">
                       <div class="font-mono text-xs font-semibold text-[var(--ink)]">{{ p.elo ?? "—" }}</div>
                       <div class="font-mono text-[11px] text-[var(--ink-3)]">Lv.{{ p.level ?? "—" }}</div>
@@ -410,7 +754,7 @@ async function copyRoomPassword(pw: string) {
                       v-if="can('moderate', currentRoom.container)"
                       type="button"
                       :disabled="busyKey === `side-${p.id}`"
-                      class="surface-control rounded-lg hover:bg-[var(--nato-soft)] hover:text-[var(--nato)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
+                      class="surface-control rounded-lg hover:bg-[var(--pact-soft)] hover:text-[var(--pact)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
                       title="一键跳边到华约"
                       @click="doSwitchSide(p)"
                     >
@@ -418,49 +762,39 @@ async function copyRoomPassword(pw: string) {
                     </button>
 
                     <button
-                      v-if="can('ban', currentRoom.container)"
+                      v-if="can('moderate', currentRoom.container)"
                       type="button"
-                      class="surface-control rounded-lg hover:bg-[var(--pact-soft)] hover:text-[var(--pact)] p-1.5 text-[var(--ink-2)] transition cursor-pointer"
-                      title="一键封禁玩家"
-                      @click="openBan(p)"
+                      class="surface-control rounded-lg hover:bg-[var(--bg-hover)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] transition cursor-pointer"
+                      title="修改昵称 / 一键还原原名"
+                      @click="openRename(p)"
                     >
-                      <Ban class="w-3.5 h-3.5" />
+                      <Edit3 class="w-3.5 h-3.5" />
                     </button>
 
                     <div
-                      v-if="can('moderate', currentRoom.container)"
-                      class="relative"
+                      v-if="can('moderate', currentRoom.container) || can('ban', currentRoom.container)"
+                      class="flex items-center gap-1 ml-1 pl-1.5 border-l border-[var(--border)]"
                     >
                       <button
+                        v-if="can('moderate', currentRoom.container)"
                         type="button"
-                        class="surface-control rounded-lg hover:bg-[var(--bg-hover)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] transition cursor-pointer"
-                        title="更多操作（改名 / 踢出）"
-                        @click.stop="toggleMenu(p.id)"
+                        :disabled="busyKey === `kick-${p.id}`"
+                        class="surface-control rounded-lg hover:bg-[var(--warn-soft)] hover:text-[var(--warn)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
+                        title="踢出房间"
+                        @click="doKick(p)"
                       >
-                        <MoreHorizontal class="w-4 h-4" />
+                        <UserMinus class="w-3.5 h-3.5" />
                       </button>
 
-                      <div
-                        v-if="openMenuId === p.id"
-                        class="surface-card absolute right-0 top-full mt-1.5 w-36 rounded-xl py-1 z-30"
-                        @click.stop
+                      <button
+                        v-if="can('ban', currentRoom.container)"
+                        type="button"
+                        class="surface-control rounded-lg hover:bg-[var(--pact-soft)] hover:text-[var(--pact)] p-1.5 text-[var(--ink-2)] transition cursor-pointer"
+                        title="封禁玩家"
+                        @click="openBan(p)"
                       >
-                        <button
-                          type="button"
-                          class="w-full px-3 py-2 text-left text-xs text-[var(--ink)] hover:bg-[var(--bg-hover)] flex items-center gap-2 cursor-pointer"
-                          @click="openRename(p)"
-                        >
-                          <Edit3 class="w-3.5 h-3.5 text-[var(--ink-2)]" />修改昵称
-                        </button>
-                        <button
-                          type="button"
-                          :disabled="busyKey === `kick-${p.id}`"
-                          class="w-full px-3 py-2 text-left text-xs text-[var(--warn)] hover:bg-[var(--bg-hover)] flex items-center gap-2 cursor-pointer"
-                          @click="doKick(p)"
-                        >
-                          <UserMinus class="w-3.5 h-3.5" />踢出房间
-                        </button>
-                      </div>
+                        <Ban class="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -506,12 +840,19 @@ async function copyRoomPassword(pw: string) {
                       @error="($event.target as HTMLImageElement).style.display = 'none'"
                     />
                     <div class="min-w-0 flex-1">
-                      <div class="flex items-center gap-2 min-w-0">
+                      <div class="flex items-center gap-1.5 min-w-0">
                         <span
                           class="w-2 h-2 rounded-full shrink-0"
                           :class="p.ready ? 'bg-[var(--ok)]' : 'bg-[var(--border-strong)]'"
                         />
                         <span class="text-sm font-medium text-[var(--ink)] truncate">{{ p.name }}</span>
+                        <span
+                          v-if="p.original_name && p.original_name !== p.name"
+                          class="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] text-[var(--ink-3)] truncate max-w-[96px] shrink-0"
+                          :title="`原始名称：${p.original_name}`"
+                        >
+                          原: {{ p.original_name }}
+                        </span>
                         <span
                           v-if="(p.hits || 0) > 0"
                           class="px-1.5 py-0.5 rounded bg-[var(--pact)] text-[11px] font-semibold text-white shrink-0"
@@ -519,13 +860,30 @@ async function copyRoomPassword(pw: string) {
                           禁卡×{{ p.hits }}
                         </span>
                       </div>
-                      <div class="text-xs text-[var(--ink-2)] truncate mt-0.5">
-                        {{ p.division ? divNameMap[p.division] || `师 #${p.division}` : "未选师" }}
+                      <div class="flex items-center gap-2 text-xs text-[var(--ink-2)] truncate mt-0.5">
+                        <span class="truncate">{{ p.division ? divNameMap[p.division] || `师 #${p.division}` : "未选师" }}</span>
+                        <button
+                          type="button"
+                          class="font-mono text-[10px] text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer shrink-0 inline-flex items-center gap-0.5"
+                          title="点击复制欧根 ID"
+                          @click.stop="copyText(p.id, '欧根 ID')"
+                        >
+                          <Copy class="w-2.5 h-2.5" />{{ p.id }}
+                        </button>
+                        <button
+                          v-if="p.steam_id"
+                          type="button"
+                          class="hidden sm:inline-flex font-mono text-[10px] text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer shrink-0 items-center gap-0.5"
+                          :title="`点击复制 SteamID: ${p.steam_id}`"
+                          @click.stop="copyText(p.steam_id, 'SteamID')"
+                        >
+                          S:{{ p.steam_id.slice(-6) }}
+                        </button>
                       </div>
                     </div>
                   </div>
 
-                  <div class="flex items-center gap-1.5 shrink-0">
+                  <div class="flex items-center gap-1 shrink-0">
                     <div class="text-right tabular-nums leading-tight mr-1">
                       <div class="font-mono text-xs font-semibold text-[var(--ink)]">{{ p.elo ?? "—" }}</div>
                       <div class="font-mono text-[11px] text-[var(--ink-3)]">Lv.{{ p.level ?? "—" }}</div>
@@ -545,56 +903,46 @@ async function copyRoomPassword(pw: string) {
                       type="button"
                       :disabled="busyKey === `side-${p.id}`"
                       class="surface-control rounded-lg hover:bg-[var(--nato-soft)] hover:text-[var(--nato)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
-                      title="一键跳边到华约"
+                      title="一键跳边到北约"
                       @click="doSwitchSide(p)"
                     >
                       <ArrowLeftRight class="w-3.5 h-3.5" />
                     </button>
 
                     <button
-                      v-if="can('ban', currentRoom.container)"
+                      v-if="can('moderate', currentRoom.container)"
                       type="button"
-                      class="surface-control rounded-lg hover:bg-[var(--pact-soft)] hover:text-[var(--pact)] p-1.5 text-[var(--ink-2)] transition cursor-pointer"
-                      title="一键封禁玩家"
-                      @click="openBan(p)"
+                      class="surface-control rounded-lg hover:bg-[var(--bg-hover)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] transition cursor-pointer"
+                      title="修改昵称 / 一键还原原名"
+                      @click="openRename(p)"
                     >
-                      <Ban class="w-3.5 h-3.5" />
+                      <Edit3 class="w-3.5 h-3.5" />
                     </button>
 
                     <div
-                      v-if="can('moderate', currentRoom.container)"
-                      class="relative"
+                      v-if="can('moderate', currentRoom.container) || can('ban', currentRoom.container)"
+                      class="flex items-center gap-1 ml-1 pl-1.5 border-l border-[var(--border)]"
                     >
                       <button
+                        v-if="can('moderate', currentRoom.container)"
                         type="button"
-                        class="surface-control rounded-lg hover:bg-[var(--bg-hover)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] transition cursor-pointer"
-                        title="更多操作（改名 / 踢出）"
-                        @click.stop="toggleMenu(p.id)"
+                        :disabled="busyKey === `kick-${p.id}`"
+                        class="surface-control rounded-lg hover:bg-[var(--warn-soft)] hover:text-[var(--warn)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
+                        title="踢出房间"
+                        @click="doKick(p)"
                       >
-                        <MoreHorizontal class="w-4 h-4" />
+                        <UserMinus class="w-3.5 h-3.5" />
                       </button>
 
-                      <div
-                        v-if="openMenuId === p.id"
-                        class="surface-card absolute right-0 top-full mt-1.5 w-36 rounded-xl py-1 z-30"
-                        @click.stop
+                      <button
+                        v-if="can('ban', currentRoom.container)"
+                        type="button"
+                        class="surface-control rounded-lg hover:bg-[var(--pact-soft)] hover:text-[var(--pact)] p-1.5 text-[var(--ink-2)] transition cursor-pointer"
+                        title="封禁玩家"
+                        @click="openBan(p)"
                       >
-                        <button
-                          type="button"
-                          class="w-full px-3 py-2 text-left text-xs text-[var(--ink)] hover:bg-[var(--bg-hover)] flex items-center gap-2 cursor-pointer"
-                          @click="openRename(p)"
-                        >
-                          <Edit3 class="w-3.5 h-3.5 text-[var(--ink-2)]" />修改昵称
-                        </button>
-                        <button
-                          type="button"
-                          :disabled="busyKey === `kick-${p.id}`"
-                          class="w-full px-3 py-2 text-left text-xs text-[var(--warn)] hover:bg-[var(--bg-hover)] flex items-center gap-2 cursor-pointer"
-                          @click="doKick(p)"
-                        >
-                          <UserMinus class="w-3.5 h-3.5" />踢出房间
-                        </button>
-                      </div>
+                        <Ban class="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -638,103 +986,199 @@ async function copyRoomPassword(pw: string) {
       </template>
 
       <!-- ========== 2. 全员列表模式 ========== -->
-      <div v-else class="surface-card rounded-2xl overflow-hidden">
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-xs">
-            <thead class="bg-[var(--bg-subtle)] text-[var(--ink-2)] border-b border-[var(--border)]">
-              <tr>
-                <th class="px-4 py-3 font-medium">玩家</th>
-                <th class="px-3 py-3 font-medium">阵营</th>
-                <th class="px-3 py-3 font-medium">等级 / ELO</th>
-                <th class="px-3 py-3 font-medium">师 / 状态</th>
-                <th class="px-4 py-3 font-medium text-right">操作</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-[var(--border)]">
-              <tr v-for="p in filteredPlayers" :key="p.id || p.name" class="hover:bg-[var(--bg-hover)] transition">
-                <td class="px-4 py-3">
-                  <div class="font-medium text-sm text-[var(--ink)]">{{ p.name }}</div>
-                  <div class="font-mono text-[11px] text-[var(--ink-3)]">#{{ p.id }}</div>
-                </td>
-                <td class="px-3 py-3">
-                  <span
-                    class="inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium"
-                    :class="
-                      p.coalition === 0
-                        ? 'bg-[var(--nato-soft)] text-[var(--nato)]'
-                        : p.coalition === 1
-                        ? 'bg-[var(--pact-soft)] text-[var(--pact)]'
-                        : 'bg-[var(--bg-subtle)] text-[var(--ink-2)]'
-                    "
-                  >
-                    {{ p.coalition === 0 ? "北约 NATO" : p.coalition === 1 ? "华约 PACT" : "未分边" }}
-                  </span>
-                </td>
-                <td class="px-3 py-3 font-mono tabular-nums">
-                  <span class="text-[var(--ink-2)]">Lv.{{ p.level ?? "—" }}</span>
-                  <span class="text-[var(--ink-3)] mx-1">/</span>
-                  <span class="text-[var(--ink)] font-semibold">{{ p.elo ?? "—" }}</span>
-                </td>
-                <td class="px-3 py-3">
-                  <div class="flex items-center gap-2">
-                    <span class="text-[var(--ink-2)] truncate max-w-[200px]">
-                      {{ p.division ? divNameMap[p.division] || `师 #${p.division}` : "未选师" }}
+      <div v-else class="space-y-3">
+        <!-- 多选批量操作栏 -->
+        <div
+          v-if="selectedIds.length && (can('moderate', currentRoom.container) || can('ban', currentRoom.container))"
+          class="surface-card rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+        >
+          <span class="font-semibold text-[var(--ink)]">已选 {{ selectedIds.length }} 名玩家</span>
+          <div class="flex items-center gap-2 flex-wrap">
+            <button
+              v-if="can('moderate', currentRoom.container)"
+              type="button"
+              :disabled="busyKey === 'batch-side'"
+              class="rounded-lg bg-[var(--nato-soft)] px-2.5 py-1 text-[var(--nato)] font-medium cursor-pointer"
+              @click="batchSwitchSide(0)"
+            >
+              批量转北约
+            </button>
+            <button
+              v-if="can('moderate', currentRoom.container)"
+              type="button"
+              :disabled="busyKey === 'batch-side'"
+              class="rounded-lg bg-[var(--pact-soft)] px-2.5 py-1 text-[var(--pact)] font-medium cursor-pointer"
+              @click="batchSwitchSide(1)"
+            >
+              批量转华约
+            </button>
+            <button
+              v-if="can('moderate', currentRoom.container)"
+              type="button"
+              :disabled="busyKey === 'batch-kick'"
+              class="rounded-lg bg-[var(--warn-soft)] px-2.5 py-1 text-[var(--warn)] font-medium cursor-pointer"
+              @click="batchKick"
+            >
+              批量踢出
+            </button>
+            <button
+              v-if="can('ban', currentRoom.container)"
+              type="button"
+              class="rounded-lg bg-[var(--pact)] px-2.5 py-1 text-white font-semibold cursor-pointer"
+              @click="openBan(selectedPlayers)"
+            >
+              批量封禁
+            </button>
+            <button
+              type="button"
+              class="surface-control rounded-lg px-2.5 py-1 text-[var(--ink-2)] cursor-pointer"
+              @click="selectedIds = []"
+            >
+              清空
+            </button>
+          </div>
+        </div>
+
+        <div class="surface-card rounded-2xl overflow-hidden">
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="bg-[var(--bg-subtle)] text-[var(--ink-2)] border-b border-[var(--border)]">
+                <tr>
+                  <th class="pl-4 pr-2 py-3 w-8">
+                    <input
+                      type="checkbox"
+                      :checked="allFilteredSelected"
+                      class="rounded cursor-pointer"
+                      @change="toggleSelectAll"
+                    />
+                  </th>
+                  <th class="px-3 py-3 font-medium">玩家 / ID / SteamID</th>
+                  <th class="px-3 py-3 font-medium">阵营</th>
+                  <th class="px-3 py-3 font-medium">等级 / ELO</th>
+                  <th class="px-3 py-3 font-medium">师 / 状态</th>
+                  <th class="px-4 py-3 font-medium text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-[var(--border)]">
+                <tr v-for="p in filteredPlayers" :key="p.id || p.name" class="hover:bg-[var(--bg-hover)] transition">
+                  <td class="pl-4 pr-2 py-3">
+                    <input
+                      type="checkbox"
+                      :checked="selectedIds.includes(p.id)"
+                      class="rounded cursor-pointer"
+                      @change="toggleSelectOne(p.id)"
+                    />
+                  </td>
+                  <td class="px-3 py-3">
+                    <div class="flex items-center gap-1.5 flex-wrap">
+                      <span class="font-medium text-sm text-[var(--ink)]">{{ p.name }}</span>
+                      <span
+                        v-if="p.original_name && p.original_name !== p.name"
+                        class="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] text-[var(--ink-3)]"
+                      >
+                        原: {{ p.original_name }}
+                      </span>
+                    </div>
+                    <div class="flex items-center gap-2 font-mono text-[11px] text-[var(--ink-3)] mt-0.5">
+                      <button
+                        type="button"
+                        class="hover:text-[var(--ink)] cursor-pointer inline-flex items-center gap-0.5"
+                        title="点击复制欧根 ID"
+                        @click="copyText(p.id, '欧根 ID')"
+                      >
+                        <Copy class="w-2.5 h-2.5" />{{ p.id }}
+                      </button>
+                      <button
+                        v-if="p.steam_id"
+                        type="button"
+                        class="hover:text-[var(--ink)] cursor-pointer inline-flex items-center gap-0.5"
+                        title="点击复制 SteamID"
+                        @click="copyText(p.steam_id, 'SteamID')"
+                      >
+                        Steam: {{ p.steam_id }}
+                      </button>
+                    </div>
+                  </td>
+                  <td class="px-3 py-3">
+                    <span
+                      class="inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium"
+                      :class="
+                        p.coalition === 0
+                          ? 'bg-[var(--nato-soft)] text-[var(--nato)]'
+                          : p.coalition === 1
+                          ? 'bg-[var(--pact-soft)] text-[var(--pact)]'
+                          : 'bg-[var(--bg-subtle)] text-[var(--ink-2)]'
+                      "
+                    >
+                      {{ p.coalition === 0 ? "北约 NATO" : p.coalition === 1 ? "华约 PACT" : "未分边" }}
                     </span>
-                    <span v-if="p.ready" class="text-[11px] font-medium text-[var(--ok)]">就绪</span>
-                    <span v-if="(p.hits || 0) > 0" class="px-1.5 py-0.5 rounded bg-[var(--pact)] text-[10px] font-medium text-white">
-                      禁卡 ×{{ p.hits }}
-                    </span>
-                  </div>
-                </td>
-                <td class="px-4 py-3">
-                  <div class="flex items-center justify-end gap-1.5 flex-wrap">
-                    <button
-                      type="button"
-                      class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] px-2.5 py-1 text-xs font-medium text-[var(--ink)] cursor-pointer transition"
-                      @click="emit('open-deck', { room: currentRoom.container, player: p })"
-                    >
-                      <Layers class="w-3.5 h-3.5" />卡组
-                    </button>
-                    <button
-                      v-if="can('moderate', currentRoom.container)"
-                      type="button"
-                      class="surface-control rounded-lg px-2 py-1 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
-                      @click="doSwitchSide(p)"
-                    >
-                      跳边
-                    </button>
-                    <button
-                      v-if="can('moderate', currentRoom.container)"
-                      type="button"
-                      class="surface-control rounded-lg px-2 py-1 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
-                      @click="openRename(p)"
-                    >
-                      改名
-                    </button>
-                    <button
-                      v-if="can('moderate', currentRoom.container)"
-                      type="button"
-                      class="rounded-lg bg-[var(--warn-soft)] px-2 py-1 text-xs text-[var(--warn)] cursor-pointer"
-                      @click="doKick(p)"
-                    >
-                      踢出
-                    </button>
-                    <button
-                      v-if="can('ban', currentRoom.container)"
-                      type="button"
-                      class="rounded-lg bg-[var(--pact-soft)] px-2 py-1 text-xs text-[var(--pact)] cursor-pointer"
-                      @click="openBan(p)"
-                    >
-                      封禁
-                    </button>
-                  </div>
-                </td>
-              </tr>
-              <tr v-if="!filteredPlayers.length">
-                <td colspan="5" class="px-4 py-12 text-center text-[var(--ink-3)]">当前房间暂无在线玩家</td>
-              </tr>
-            </tbody>
-          </table>
+                  </td>
+                  <td class="px-3 py-3 font-mono tabular-nums">
+                    <span class="text-[var(--ink-2)]">Lv.{{ p.level ?? "—" }}</span>
+                    <span class="text-[var(--ink-3)] mx-1">/</span>
+                    <span class="text-[var(--ink)] font-semibold">{{ p.elo ?? "—" }}</span>
+                  </td>
+                  <td class="px-3 py-3">
+                    <div class="flex items-center gap-2">
+                      <span class="text-[var(--ink-2)] truncate max-w-[180px]">
+                        {{ p.division ? divNameMap[p.division] || `师 #${p.division}` : "未选师" }}
+                      </span>
+                      <span v-if="p.ready" class="text-[11px] font-medium text-[var(--ok)]">就绪</span>
+                      <span v-if="(p.hits || 0) > 0" class="px-1.5 py-0.5 rounded bg-[var(--pact)] text-[10px] font-medium text-white">
+                        禁卡 ×{{ p.hits }}
+                      </span>
+                    </div>
+                  </td>
+                  <td class="px-4 py-3">
+                    <div class="flex items-center justify-end gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] px-2.5 py-1 text-xs font-medium text-[var(--ink)] cursor-pointer transition"
+                        @click="emit('open-deck', { room: currentRoom.container, player: p })"
+                      >
+                        <Layers class="w-3.5 h-3.5" />卡组
+                      </button>
+                      <button
+                        v-if="can('moderate', currentRoom.container)"
+                        type="button"
+                        class="surface-control rounded-lg px-2 py-1 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+                        @click="doSwitchSide(p)"
+                      >
+                        跳边
+                      </button>
+                      <button
+                        v-if="can('moderate', currentRoom.container)"
+                        type="button"
+                        class="surface-control rounded-lg px-2 py-1 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+                        @click="openRename(p)"
+                      >
+                        改名
+                      </button>
+                      <button
+                        v-if="can('moderate', currentRoom.container)"
+                        type="button"
+                        class="rounded-lg bg-[var(--warn-soft)] px-2 py-1 text-xs text-[var(--warn)] cursor-pointer"
+                        @click="doKick(p)"
+                      >
+                        踢出
+                      </button>
+                      <button
+                        v-if="can('ban', currentRoom.container)"
+                        type="button"
+                        class="rounded-lg bg-[var(--pact-soft)] px-2 py-1 text-xs text-[var(--pact)] cursor-pointer"
+                        @click="openBan(p)"
+                      >
+                        封禁
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+                <tr v-if="!filteredPlayers.length">
+                  <td colspan="6" class="px-4 py-12 text-center text-[var(--ink-3)]">当前房间暂无在线玩家</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
     </div>
@@ -742,21 +1186,34 @@ async function copyRoomPassword(pw: string) {
     <!-- 右侧常驻：游戏大厅控制面板 -->
     <LobbyControlPanel />
 
-    <!-- 改名弹窗 -->
+    <!-- 改名弹窗（含原始名字展示 & 一键还原原名） -->
     <div
       v-if="renameTarget"
       class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
       @click.self="renameTarget = null"
     >
       <div class="surface-card w-full max-w-sm rounded-2xl p-6 space-y-4">
-        <h3 class="text-sm font-semibold text-[var(--ink)]">修改玩家昵称（#{{ renameTarget.id }}）</h3>
+        <div class="space-y-1">
+          <h3 class="text-sm font-semibold text-[var(--ink)]">修改玩家昵称（#{{ renameTarget.id }}）</h3>
+          <div class="text-xs text-[var(--ink-2)] flex items-center justify-between gap-2">
+            <span class="truncate">原始名称：<strong class="text-[var(--ink)]">{{ renameTarget.original_name || renameTarget.name }}</strong></span>
+            <button
+              v-if="renameTarget.original_name && renameTarget.original_name !== renameTarget.name"
+              type="button"
+              class="inline-flex items-center gap-1 rounded-md bg-[var(--ok-soft)] px-2 py-1 text-[11px] font-medium text-[var(--ok)] cursor-pointer shrink-0"
+              @click="submitRename(renameTarget.original_name)"
+            >
+              <RotateCcw class="w-3 h-3" />一键还原原名
+            </button>
+          </div>
+        </div>
         <input
           v-model="renameVal"
           type="text"
           maxlength="40"
           placeholder="输入新昵称（1-40字符）"
           class="surface-control w-full rounded-lg px-3 py-2 text-sm text-[var(--ink)] focus:outline-none"
-          @keyup.enter="submitRename"
+          @keyup.enter="submitRename()"
         />
         <div class="flex justify-end gap-2">
           <button
@@ -769,7 +1226,7 @@ async function copyRoomPassword(pw: string) {
           <button
             type="button"
             class="rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer"
-            @click="submitRename"
+            @click="submitRename()"
           >
             确认改名
           </button>
@@ -777,40 +1234,87 @@ async function copyRoomPassword(pw: string) {
       </div>
     </div>
 
-    <!-- 封禁弹窗 -->
+    <!-- 封禁弹窗（支持单人 & 批量，严格区分仅当前房 vs 全服封禁） -->
     <div
-      v-if="banTarget"
+      v-if="banTargets.length"
       class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
-      @click.self="banTarget = null"
+      @click.self="banTargets = []"
     >
       <div class="surface-card w-full max-w-md rounded-2xl p-6 space-y-4">
         <h3 class="text-sm font-semibold text-[var(--pact)]">
-          封禁玩家：{{ banTarget.name }}（#{{ banTarget.id }}）
+          {{
+            banTargets.length === 1
+              ? `封禁玩家：${banTargets[0].name}（#${banTargets[0].id}）`
+              : `批量封禁 ${banTargets.length} 名玩家`
+          }}
         </h3>
+
+        <div class="space-y-1.5">
+          <label class="text-xs font-medium text-[var(--ink-2)]">封禁范围</label>
+          <div class="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              class="rounded-xl px-3 py-2 text-xs font-medium cursor-pointer transition"
+              :class="
+                banScope === 'room'
+                  ? 'bg-[var(--cta-bg)] text-[var(--cta-fg)] font-semibold'
+                  : 'surface-control text-[var(--ink-2)]'
+              "
+              @click="setBanScope('room')"
+            >
+              仅当前房（单独封禁）
+            </button>
+            <button
+              type="button"
+              class="rounded-xl px-3 py-2 text-xs font-medium cursor-pointer transition"
+              :class="
+                banScope === 'global'
+                  ? 'bg-[var(--pact-soft)] text-[var(--pact)] font-semibold'
+                  : 'surface-control text-[var(--ink-2)]'
+              "
+              @click="setBanScope('global')"
+            >
+              全服封禁（全部授权房）
+            </button>
+          </div>
+        </div>
+
         <div class="space-y-1.5">
           <label class="text-xs font-medium text-[var(--ink-2)]">封禁时长（小时）</label>
-          <div class="flex items-center gap-2 flex-wrap">
+          <div class="flex items-center gap-1.5 flex-wrap">
             <input
               v-model.number="banHours"
               type="number"
               min="1"
-              max="87600"
+              max="876000"
               class="surface-control w-24 rounded-lg px-3 py-1.5 text-sm text-[var(--ink)] font-mono"
             />
             <button
-              v-for="h in [1, 24, 168, 720, 8760]"
+              v-for="h in [1, 24, 168, 720, 8760, 876000]"
               :key="h"
               type="button"
-              class="surface-control rounded-lg hover:bg-[var(--bg-hover)] px-2.5 py-1.5 text-xs text-[var(--ink-2)] cursor-pointer"
+              class="surface-control rounded-lg hover:bg-[var(--bg-hover)] px-2 py-1.5 text-xs text-[var(--ink-2)] cursor-pointer"
               @click="banHours = h"
             >
-              {{ h === 1 ? "1时" : h === 24 ? "1天" : h === 168 ? "7天" : h === 720 ? "30天" : "1年" }}
+              {{ h === 1 ? "1时" : h === 24 ? "1天" : h === 168 ? "7天" : h === 720 ? "30天" : h === 8760 ? "1年" : "永久(2038)" }}
             </button>
           </div>
         </div>
+
         <div class="space-y-1.5">
-          <label class="text-xs font-medium text-[var(--ink-2)]">同步持久化封禁的房间</label>
-          <div class="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
+          <label class="text-xs font-medium text-[var(--ink-2)]">封禁理由（选填，仅记网页账本）</label>
+          <input
+            v-model="banReason"
+            type="text"
+            maxlength="200"
+            placeholder="例如：恶意挂机 / 辱骂队友 / 多次退房..."
+            class="surface-control w-full rounded-lg px-3 py-2 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+          />
+        </div>
+
+        <div class="space-y-1.5">
+          <label class="text-xs font-medium text-[var(--ink-2)]">作用房间（即时 RCON + 落盘）</label>
+          <div class="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
             <button
               v-for="r in rooms.filter((rm) => can('ban', rm.container))"
               :key="r.container"
@@ -826,12 +1330,20 @@ async function copyRoomPassword(pw: string) {
               {{ r.container }}
             </button>
           </div>
+          <label
+            v-if="banScope === 'global'"
+            class="flex items-center gap-2 pt-1 text-[11px] text-[var(--ink-2)] cursor-pointer"
+          >
+            <input v-model="banMergeAll" type="checkbox" class="rounded" />
+            <span>顺便把各房旧封禁名单合并清洗并全量重写对齐</span>
+          </label>
         </div>
+
         <div class="flex justify-end gap-2 pt-1">
           <button
             type="button"
             class="surface-control rounded-lg px-3.5 py-2 text-xs text-[var(--ink-2)] cursor-pointer"
-            @click="banTarget = null"
+            @click="banTargets = []"
           >
             取消
           </button>

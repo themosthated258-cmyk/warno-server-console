@@ -362,7 +362,7 @@ class State:
         pid = str(pid)
         p = self.players.get(pid)
         if p is None:
-            p = {"id": pid, "name": None, "level": None, "elo": None, "rank": None,
+            p = {"id": pid, "name": None, "original_name": None, "level": None, "elo": None, "rank": None,
                  "steam64": None, "deck_len": None,
                  "ready": False, "online": False, "ip": None,
                  "joined_at": None, "left_at": None, "last_seen": None,
@@ -450,8 +450,11 @@ class State:
                 out = []
                 for pid, nm in self.rcon_online:
                     p = self.player(pid)
-                    if nm and not p["name"]:
-                        p["name"] = nm          # 日志还没读到名字时先用 RCON 的
+                    if nm:
+                        if not p["original_name"]:
+                            p["original_name"] = nm
+                        if not p["name"]:
+                            p["name"] = nm          # 日志还没读到名字时先用 RCON 的
                     out.append(p)
                 return out, "rcon"
             return [p for p in self.players.values() if p["online"]], "log"
@@ -558,6 +561,8 @@ def parse_line(st, line, ts=None):
             pid, key, val = g["id"], g["key"], g["val"]
             p = st.player(pid)
             if key == "PlayerName":
+                if val and not p["original_name"]:
+                    p["original_name"] = val
                 p["name"] = val
             elif key == "PlayerLevel":
                 p["level"] = _int(val)
@@ -579,6 +584,8 @@ def parse_line(st, line, ts=None):
             p = st.player(pid)
             p["last_seen"] = time.time()
             if key == "PlayerName":
+                if val and not p["original_name"]:
+                    p["original_name"] = val
                 if p["name"] and p["name"] != val:
                     st.emit("rename", "玩家 %s 改名为 %s" % (p["name"], val), player_id=pid)
                 p["name"] = val
@@ -1956,12 +1963,44 @@ def check_ids(ids):
     return out, ""
 
 
+MAX_BAN_TS = 2147483647  # BUG-015：WARNO 到期时间戳为有符号 int32，最大 2038-01-19
+
+
+def clamp_ban_ts(ts):
+    """将封禁到期时间戳钳制在 WARNO int32 上限内，防止溢出被当成已过期。"""
+    val = int(ts)
+    return MAX_BAN_TS if val > MAX_BAN_TS else val
+
+
+def _clean_ban_entries(bans, now):
+    """清洗单份封禁字典：剥离无效项/已过期项，并钳制 int32 溢出时间戳。"""
+    cleaned = {}
+    expired_pruned = 0
+    clamped_overflow = 0
+    for k, v in (bans or {}).items():
+        pid = str(k).strip()
+        if not pid or not VALID_ID.match(pid):
+            continue
+        try:
+            ts = int(float(str(v).strip()))
+        except Exception:
+            continue
+        if ts <= now:
+            expired_pruned += 1
+            continue
+        if ts > MAX_BAN_TS:
+            ts = MAX_BAN_TS
+            clamped_overflow += 1
+        cleaned[pid] = str(ts)
+    return cleaned, expired_pruned, clamped_overflow
+
+
 def op_ban(rooms, ids, hours, states):
     """把封禁写进每个房间的 banned_clients.ini。
     注意：这一步只负责"落盘"（重启后依然生效）。要"立刻生效"得另外发 RCON
     ban 命令 —— 客户端会两个一起做。"""
     now = int(time.time())
-    end = now + int(round(float(hours) * 3600))
+    end = clamp_ban_ts(now + int(round(float(hours) * 3600)))
     results = {}
     for room in rooms:
         d = settings_dir(room)
@@ -1978,6 +2017,7 @@ def op_ban(rooms, ids, hours, states):
             results[room] = "读取失败: %s" % e
             continue
         bans, comments = parse_ban_file(text)
+        bans, _exp, _clp = _clean_ban_entries(bans, now)
         for i in ids:
             bans[i] = str(end)
         ok, err = write_text_atomic(path, render_ban_file(bans, comments))
@@ -1985,6 +2025,103 @@ def op_ban(rooms, ids, hours, states):
         if ok and room in states:
             states[room].dirty = True   # T5：写盘成功记脏，空房5分钟自动重启落盘
     return results, end
+
+
+def op_ban_sync(rooms, add_ids=None, hours=24, remove_ids=None, states=None, merge_all=True):
+    """多房封禁清洗与全量重写：
+    - merge_all=True：读取所有目标房间的 banned_clients.ini，合法条目取最大到期时间合并，
+      剥离注释/非法行/过期条目并钳制 int32 溢出，应用增删后将同一份完整名单原子写回每个房间。
+    - merge_all=False：每个房间各自独立读取清洗并应用增删，互不串房。
+    """
+    now = int(time.time())
+    end = clamp_ban_ts(now + int(round(float(hours) * 3600))) if add_ids else 0
+    add_list = [str(i) for i in (add_ids or [])]
+    rem_set = {str(i) for i in (remove_ids or [])}
+    states = states or {}
+
+    expired_pruned = 0
+    clamped_overflow = 0
+    comments_stripped = 0
+    per_room_bans = {}
+    read_errors = {}
+
+    for room in rooms:
+        d = settings_dir(room)
+        if not d:
+            read_errors[room] = "找不到 settings 目录"
+            continue
+        path = os.path.join(d, "banned_clients.ini")
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+                text = f.read()
+        except FileNotFoundError:
+            text = ""
+        except Exception as e:
+            read_errors[room] = "读取失败: %s" % e
+            continue
+        raw_bans, comments = parse_ban_file(text)
+        comments_stripped += len(comments)
+        cleaned, exp_n, clp_n = _clean_ban_entries(raw_bans, now)
+        expired_pruned += exp_n
+        clamped_overflow += clp_n
+        per_room_bans[room] = cleaned
+
+    results = dict(read_errors)
+    total_bans = 0
+
+    if merge_all:
+        merged = {}
+        for room in rooms:
+            if room not in per_room_bans:
+                continue
+            for pid, ts_s in per_room_bans[room].items():
+                ts = int(ts_s)
+                if pid not in merged or ts > int(merged[pid]):
+                    merged[pid] = str(ts)
+        for pid in add_list:
+            if pid not in merged or end > int(merged[pid]):
+                merged[pid] = str(end)
+        for pid in rem_set:
+            merged.pop(pid, None)
+        payload = render_ban_file(merged)
+        total_bans = len(merged)
+        for room in rooms:
+            if room in read_errors:
+                continue
+            path = os.path.join(settings_dir(room), "banned_clients.ini")
+            ok, err = write_text_atomic(path, payload)
+            results[room] = "ok" if ok else ("写入失败: " + err)
+            if ok and room in states:
+                states[room].dirty = True
+    else:
+        seen_pids = set()
+        for room in rooms:
+            if room in read_errors:
+                continue
+            cur = dict(per_room_bans.get(room) or {})
+            for pid in add_list:
+                if pid not in cur or end > int(cur[pid]):
+                    cur[pid] = str(end)
+            for pid in rem_set:
+                cur.pop(pid, None)
+            seen_pids.update(cur.keys())
+            path = os.path.join(settings_dir(room), "banned_clients.ini")
+            ok, err = write_text_atomic(path, render_ban_file(cur))
+            results[room] = "ok" if ok else ("写入失败: " + err)
+            if ok and room in states:
+                states[room].dirty = True
+        total_bans = len(seen_pids)
+
+    return {
+        "ok": all(v == "ok" for v in results.values()) if results else False,
+        "total_bans": total_bans,
+        "expired_pruned": expired_pruned,
+        "clamped_overflow": clamped_overflow,
+        "comments_stripped": comments_stripped,
+        "end_timestamp": end,
+        "merge_all": bool(merge_all),
+        "results": results,
+    }
 
 
 def op_unban(rooms, ids, states):
@@ -2572,6 +2709,39 @@ class Handler(BaseHTTPRequestHandler):
             results = op_unban(rooms, ids, states)
             audit("unban", {"from": who, "rooms": rooms, "ids": ids, "results": results})
             return self._send({"ok": True, "action": "unban", "results": results})
+
+        # ---- 多房封禁清洗与全量合并重写 ----
+        if path == "/ban-sync":
+            rooms, err = check_rooms(body.get("rooms"), states)
+            if err:
+                return self._send({"ok": False, "error": err}, 400)
+            raw_add = body.get("add_ids") or []
+            raw_rem = body.get("remove_ids") or []
+            add_ids = []
+            if raw_add:
+                add_ids, err = check_ids(raw_add)
+                if err:
+                    return self._send({"ok": False, "error": err}, 400)
+            remove_ids = []
+            if raw_rem:
+                remove_ids, err = check_ids(raw_rem)
+                if err:
+                    return self._send({"ok": False, "error": err}, 400)
+            try:
+                hours = float(body.get("hours", 24))
+            except Exception:
+                return self._send({"ok": False, "error": "hours 必须是数字"}, 400)
+            if not (0 < hours <= 1000000):
+                return self._send({"ok": False, "error": "hours 超出范围(0, 1000000]"}, 400)
+            merge_all = bool(body.get("merge_all", True))
+            res = op_ban_sync(
+                rooms, add_ids=add_ids, hours=hours,
+                remove_ids=remove_ids, states=states, merge_all=merge_all,
+            )
+            audit("ban_sync", {"from": who, "rooms": rooms, "add_ids": add_ids,
+                               "remove_ids": remove_ids, "hours": hours,
+                               "merge_all": merge_all, "res": res})
+            return self._send(dict(res, action="ban_sync"))
 
         # ---- 改管理员名单（整份替换）----
         if path == "/admins":

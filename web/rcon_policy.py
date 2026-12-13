@@ -8,7 +8,10 @@
 """
 
 import re
+import time
 import guardcore
+
+MAX_BAN_TS = 2147483647  # BUG-015：WARNO 到期时间戳为 int32 上限
 
 # 允许通过网页端 / RCON 控制台发出的指令头白名单（小写）
 ALLOWED_RCON_HEADS = frozenset({
@@ -71,8 +74,9 @@ def build_ban_cmd(player_id, hours):
     h = float(hours)
     if not (0 < h <= 1000000):
         raise ValueError("封禁时长超出范围 (0, 1000000]")
-    # WARNO RCON ban 单位为小时（整数）
-    h_int = max(1, int(round(h)))
+    # WARNO RCON ban 单位为小时（整数），且到期时间戳不能超过 int32 上限（BUG-015）
+    max_hours = max(1, (MAX_BAN_TS - int(time.time())) // 3600)
+    h_int = min(max_hours, max(1, int(round(h))))
     return "ban %s %d" % (pid, h_int)
 
 

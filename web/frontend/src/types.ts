@@ -34,12 +34,36 @@ export interface AuthMeResponse {
 export interface Player {
   id: string;
   name: string;
+  original_name?: string;
+  steam_id?: string;
   level: number | null;
   elo: number | null;
   division: number | null;
   coalition: number | null;
   ready: boolean;
   hits?: number | null;
+}
+
+export interface BanDetail {
+  expires_at: string;
+  original_name: string;
+  last_name: string;
+  steam_id: string;
+  reason: string;
+  banned_by: string;
+  banned_at: number;
+  scope?: "room" | "global";
+}
+
+export interface BanSyncPersist {
+  ok: boolean;
+  total_bans: number;
+  expired_pruned: number;
+  clamped_overflow: number;
+  comments_stripped: number;
+  end_timestamp: number;
+  merge_all: boolean;
+  results: Record<string, string>;
 }
 
 export interface Room {

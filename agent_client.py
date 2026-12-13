@@ -169,6 +169,15 @@ class AgentClient(object):
     def unban(self, rooms, ids):
         return self._post("/unban", {"rooms": list(rooms), "ids": list(ids)})
 
+    def ban_sync(self, rooms, add_ids=None, hours=24, remove_ids=None, merge_all=True):
+        return self._post("/ban-sync", {
+            "rooms": list(rooms),
+            "add_ids": list(add_ids or []),
+            "remove_ids": list(remove_ids or []),
+            "hours": float(hours),
+            "merge_all": bool(merge_all),
+        })
+
     def set_deckguard(self, room, enabled, banned):
         return self._post("/deckguard", {"container": room, "enabled": enabled,
                                         "banned": banned})

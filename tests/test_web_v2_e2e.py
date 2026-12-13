@@ -460,6 +460,138 @@ class TestWebV2EndToEnd(unittest.TestCase):
             h2.shutdown()
             h2.server_close()
 
+    def test_parity_steam_original_name_ban_sync_and_details(self):
+        owner = _Client(self.port)
+        owner.req("POST", "/api/auth/login",
+                  {"username": "2779304136", "password": "OwnerSecret#1"})
+
+        # 1. 注入带 steam_id 与 original_name 的在线玩家，验证 /api/hello 透传与原名锁定
+        self.store.apply({
+            "VPS1": [
+                _pub_room("warno-server1", [
+                    {"id": "5001", "name": "InitName", "steam_id": "76561198000050001",
+                     "level": 30, "elo": 1600, "division": 408, "coalition": 0, "ready": True, "hits": 0},
+                ]),
+                _pub_room("warno-server2", []),
+            ]
+        })
+        # 模拟改名后再次上报（采集器未带 original_name 时后端也必须保持原名）
+        self.store.apply({
+            "VPS1": [
+                _pub_room("warno-server1", [
+                    {"id": "5001", "name": "NewAlias", "steam_id": "",
+                     "level": 30, "elo": 1600, "division": 408, "coalition": 0, "ready": True, "hits": 0},
+                ]),
+                _pub_room("warno-server2", []),
+            ]
+        })
+        st, _, hello = owner.req("GET", "/api/hello")
+        self.assertEqual(st, 200)
+        p5001 = hello["snapshot"]["sites"]["VPS1"][0]["players"][0]
+        self.assertEqual(p5001["name"], "NewAlias")
+        self.assertEqual(p5001["original_name"], "InitName")
+        self.assertEqual(p5001["steam_id"], "76561198000050001")
+
+        # 2. 单独封禁仅发 1 房，不串到 2 房；全服封禁发全房 RCON 且写入 ban_records
+        st, _, b1 = owner.req("POST", "/api/rooms/warno-server1/ban", {
+            "player_id": "5001",
+            "hours": 48,
+            "rooms": ["warno-server1", "warno-server2"],
+            "reason": "测试多房封禁",
+            "scope": "global",
+            "merge_all": False,
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(len(b1["rcon_results"]), 2)
+
+        # 读取封禁名单带出原名、SteamID、理由、操作人
+        st, _, bans_res = owner.req("GET", "/api/rooms/warno-server1/bans")
+        self.assertEqual(st, 200)
+        self.assertIn("5001", bans_res["bans"])
+        det = bans_res["details"]["5001"]
+        self.assertEqual(det["original_name"], "InitName")
+        self.assertEqual(det["steam_id"], "76561198000050001")
+        self.assertEqual(det["reason"], "测试多房封禁")
+        self.assertEqual(det["banned_by"], "2779304136")
+
+        # 3. 构造各房脏封禁（含过期、int32 溢出与差异），验证 /ban-sync 清洗合并全量重写
+        self.ops.bans["warno-server1"]["8001"] = "1000000000"       # 已过期
+        self.ops.bans["warno-server2"]["8002"] = "9999999999"       # int32 溢出
+        st, _, sres = owner.req("POST", "/api/rooms/warno-server1/ban-sync", {
+            "rooms": ["warno-server1", "warno-server2"],
+            "merge_all": True,
+        })
+        self.assertEqual(st, 200)
+        p = sres["persist"]
+        self.assertEqual(p["expired_pruned"], 1)
+        self.assertEqual(p["clamped_overflow"], 1)
+        self.assertNotIn("8001", self.ops.bans["warno-server1"])
+        self.assertEqual(self.ops.bans["warno-server1"]["8002"], "2147483647")
+        self.assertEqual(self.ops.bans["warno-server2"]["5001"], self.ops.bans["warno-server1"]["5001"])
+
+        # 4. 房密写入 SQLite 后，新起 Store + serve() 重启仍可预热明文房密
+        st, _, _ = owner.req("POST", "/api/rooms/warno-server1/setting", {
+            "key": "Password", "value": "PersistPw88"
+        })
+        self.assertEqual(st, 200)
+        store3 = W.Store(rich_events=True)
+        port3 = _free_port()
+        h3, _ = W.serve(store3, port3, static_dir=self.static, auth_db=self.db, ops=self.ops)
+        try:
+            self.assertEqual(store3.get_room_passwords().get("warno-server1"), "PersistPw88")
+        finally:
+            h3.shutdown()
+            h3.server_close()
+
+    def test_agent_original_name_and_op_ban_sync_isolation(self):
+        import agent.warno_agent as ag
+        st = ag.State("warno-server1")
+        ag.parse_line(st, 'Client 101 variable PlayerName set to "FirstNick"')
+        ag.parse_line(st, 'Client 101 variable PlayerName set to "ChangedNick"')
+        p = st.player("101")
+        self.assertEqual(p["original_name"], "FirstNick")
+        self.assertEqual(p["name"], "ChangedNick")
+
+        # 测试 op_ban_sync 注释剥离 + 过期清理 + int32 钳制 + 单房隔离
+        base = os.path.join(self.tmp.name, "agent_ban_test")
+        for rm in ("warno-server1", "warno-server2"):
+            os.makedirs(os.path.join(base, rm, "settings"), exist_ok=True)
+        f1 = os.path.join(base, "warno-server1", "settings", "banned_clients.ini")
+        f2 = os.path.join(base, "warno-server2", "settings", "banned_clients.ini")
+        with open(f1, "w", encoding="utf-8-sig") as f:
+            f.write("[bans]\n# bad comment\n\t111 = 1000\n\t222 = 9999999999\n")
+        with open(f2, "w", encoding="utf-8-sig") as f:
+            f.write("[bans]\n\t333 = 2000000000\n")
+
+        old_dir = ag.settings_dir
+        ag.settings_dir = lambda rm: os.path.join(base, rm, "settings")
+        try:
+            # merge_all=False 时仅各自清洗，不串房
+            res_iso = ag.op_ban_sync(["warno-server1", "warno-server2"], merge_all=False)
+            self.assertTrue(res_iso["ok"])
+            self.assertEqual(res_iso["expired_pruned"], 1)
+            self.assertEqual(res_iso["clamped_overflow"], 1)
+            self.assertEqual(res_iso["comments_stripped"], 1)
+            with open(f1, "r", encoding="utf-8-sig") as f:
+                c1 = f.read()
+            self.assertNotIn("#", c1)
+            self.assertIn("222 = 2147483647", c1)
+            self.assertNotIn("333", c1)
+
+            # merge_all=True 时全服合并对齐
+            res_all = ag.op_ban_sync(["warno-server1", "warno-server2"], merge_all=True)
+            self.assertTrue(res_all["ok"])
+            self.assertEqual(res_all["total_bans"], 2)
+            with open(f1, "r", encoding="utf-8-sig") as f:
+                m1 = f.read()
+            with open(f2, "r", encoding="utf-8-sig") as f:
+                m2 = f.read()
+            self.assertEqual(m1, m2)
+            self.assertIn("222 = 2147483647", m1)
+            self.assertIn("333 = 2000000000", m1)
+        finally:
+            ag.settings_dir = old_dir
+
 
 if __name__ == "__main__":
     unittest.main()

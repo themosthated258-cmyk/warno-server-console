@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   Check,
+  ClipboardPaste,
   Copy,
   Plus,
   RotateCcw,
@@ -83,6 +84,11 @@ const validating = ref(false);
 const pushing = ref(false);
 const previewCode = ref("");
 const editErrors = ref<string[]>([]);
+
+const showPasteModal = ref(false);
+const pasteInput = ref("");
+const pasteBusy = ref(false);
+const pasteError = ref("");
 
 const dataVersion = computed(() => state.value.data_version || "v1");
 const canEdit = computed(() => can("deck_edit", props.room));
@@ -434,6 +440,79 @@ async function copyCode(text: string) {
   }
 }
 
+function openPasteModal() {
+  pasteInput.value = "";
+  pasteError.value = "";
+  showPasteModal.value = true;
+}
+
+async function importPastedCode() {
+  const code = pasteInput.value.trim();
+  if (!code) {
+    pasteError.value = "请先粘贴 WARNO 卡组代码";
+    return;
+  }
+  pasteBusy.value = true;
+  pasteError.value = "";
+  try {
+    const dec = await api.decodeDeck(code, Array.from(bannedSet.value));
+    if (!dec.ok) {
+      pasteError.value = dec.error || "卡组代码解析失败";
+      return;
+    }
+    if (!catalog.value || catalog.value.id !== dec.division) {
+      const catRes = await api.divisionCatalog(dec.division);
+      catalog.value = catRes.division;
+    }
+    decoded.value = dec;
+    draftDivision.value = dec.division;
+    draftCards.value = dec.cards.map((c) => ({
+      key: cardKeySeq++,
+      uid: c.uid,
+      tid: c.tid,
+      xp: Math.min(3, Math.max(0, c.xp)) as 0 | 1 | 2 | 3,
+    }));
+    dirty.value = true;
+    previewCode.value = code;
+    editErrors.value = [];
+    showPasteModal.value = false;
+    toast(`已导入 ${dec.cards.length} 张卡片到 8 排草稿`, "success");
+  } catch (e: any) {
+    pasteError.value = e?.message || "解析卡组代码失败";
+  } finally {
+    pasteBusy.value = false;
+  }
+}
+
+async function pushPastedCodeDirect() {
+  if (!props.player) return;
+  const code = pasteInput.value.trim();
+  if (!code) {
+    pasteError.value = "请先粘贴 WARNO 卡组代码";
+    return;
+  }
+  pasteBusy.value = true;
+  pasteError.value = "";
+  try {
+    const dec = await api.decodeDeck(code, Array.from(bannedSet.value));
+    if (!dec.ok) {
+      pasteError.value = dec.error || "卡组代码解析失败，拒绝推送";
+      return;
+    }
+    if (dec.hits > 0 && !confirm(`该卡组命中当前房卡组保安黑名单 ${dec.hits} 处，仍要直接推送给玩家吗？`)) {
+      return;
+    }
+    await api.pushDeck(props.room, props.player.id, code);
+    showPasteModal.value = false;
+    toast(`已校验并直接推送卡组给 ${props.player.name}`, "success");
+    await loadPlayerDeck();
+  } catch (e: any) {
+    pasteError.value = e?.message || "直接推送卡组失败";
+  } finally {
+    pasteBusy.value = false;
+  }
+}
+
 watch(
   () => [props.room, props.player?.id],
   () => {
@@ -538,6 +617,13 @@ watch(
         </button>
 
         <template v-if="canEdit">
+          <button
+            type="button"
+            class="surface-control inline-flex items-center gap-1.5 rounded-lg hover:bg-[var(--bg-hover)] px-3 py-2 text-xs font-medium text-[var(--ink)] cursor-pointer transition"
+            @click="openPasteModal"
+          >
+            <ClipboardPaste class="w-3.5 h-3.5 text-[var(--ink-2)]" />粘贴卡组码
+          </button>
           <button
             v-if="dirty && decoded"
             type="button"
@@ -962,6 +1048,67 @@ watch(
               已达上限 {{ unitUsedCount(u) }}/{{ u.max_cards }}
             </span>
             <Plus v-else class="w-4 h-4 text-[var(--ink-2)] shrink-0" />
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ========== 3. 粘贴卡组码弹窗 ========== -->
+    <div
+      v-if="showPasteModal && canEdit"
+      class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+      @click.self="showPasteModal = false"
+    >
+      <div class="surface-card w-full max-w-lg rounded-2xl p-6 space-y-4">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-[var(--ink)] flex items-center gap-2">
+            <ClipboardPaste class="w-4 h-4 text-[var(--ink-2)]" />
+            粘贴 WARNO 卡组代码
+          </h3>
+          <button
+            type="button"
+            class="rounded-lg p-1 text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+            @click="showPasteModal = false"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+
+        <textarea
+          v-model="pasteInput"
+          rows="4"
+          placeholder="在此粘贴 Base64 卡组代码（例如 FhF...）"
+          class="surface-control w-full rounded-xl p-3 font-mono text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+        />
+
+        <div v-if="pasteError" class="rounded-lg bg-[var(--pact-soft)] px-3 py-2 text-xs text-[var(--pact)]">
+          {{ pasteError }}
+        </div>
+
+        <div class="flex flex-wrap items-center justify-end gap-2">
+          <button
+            type="button"
+            class="surface-control rounded-lg px-3.5 py-2 text-xs text-[var(--ink-2)] cursor-pointer"
+            @click="showPasteModal = false"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            :disabled="pasteBusy || !pasteInput.trim()"
+            class="surface-control rounded-lg hover:bg-[var(--bg-hover)] disabled:opacity-40 px-3.5 py-2 text-xs font-medium text-[var(--ink)] cursor-pointer"
+            @click="importPastedCode"
+          >
+            导入到 8 排草稿
+          </button>
+          <button
+            type="button"
+            :disabled="pasteBusy || !pasteInput.trim()"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] disabled:opacity-40 px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer"
+            @click="pushPastedCodeDirect"
+          >
+            <Send class="w-3.5 h-3.5" />
+            直接校验并推送给玩家
           </button>
         </div>
       </div>

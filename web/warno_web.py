@@ -78,9 +78,14 @@ def public_room(raw, site, site_name=None):
     for p in source:
         if not isinstance(p, dict) or not p.get("online", True):
             continue
+        name = str(p.get("name") or "")
+        orig = str(p.get("original_name") or "")
+        steam = str(p.get("steam_id") or p.get("steam64") or "")
         players.append({
             "id": str(p.get("id") or ""),
-            "name": str(p.get("name") or ""),
+            "name": name,
+            "original_name": orig,
+            "steam_id": steam,
             "level": p.get("level"),
             "elo": p.get("elo"),
             "division": p.get("division"),
@@ -108,7 +113,7 @@ def public_room(raw, site, site_name=None):
 
 
 def public_player(p):
-    return {k: p.get(k) for k in ("id", "name", "level", "elo", "division", "coalition", "ready", "hits")}
+    return {k: p.get(k) for k in ("id", "name", "original_name", "steam_id", "level", "elo", "division", "coalition", "ready", "hits")}
 
 
 def _allow_room(room_name, allowed_rooms):
@@ -121,9 +126,10 @@ def _allow_room(room_name, allowed_rooms):
 class Store(object):
     """保存最新一份房间数据，以及带序号的变更记录。线程安全。"""
 
-    def __init__(self, ring_size=RING_SIZE, rich_events=False):
+    def __init__(self, ring_size=RING_SIZE, rich_events=False, auth_db=None):
         self.ring_size = ring_size
         self.rich_events = bool(rich_events)
+        self.auth_db = auth_db
         self.events = deque(maxlen=ring_size)
         self.seq = 0
         self.sites = {}        # 服务器名 -> {容器名: 房间}
@@ -131,6 +137,8 @@ class Store(object):
         self.updated_at = None
         self.data_version = "v1"
         self.room_passwords = {}  # 容器名 -> 明文房间密码（仅认证会话可见）
+        self.original_names = {}  # pid -> 首次见到的原始昵称
+        self.steam_ids = {}       # pid -> Steam64
         self.cond = threading.Condition()
 
     def set_room_password(self, room, password):
@@ -167,10 +175,42 @@ class Store(object):
             had_sites = bool(self.sites)
             old_status = dict(self.status)
             new = {}
+            observed = []
             for site, rooms in (sites or {}).items():
                 bucket = new.setdefault(site, {})
                 for room in rooms:
                     bucket[room["container"]] = room
+                    for p in room.get("players") or []:
+                        if isinstance(p, dict) and p.get("id"):
+                            observed.append(p)
+            if observed:
+                if self.auth_db is not None:
+                    try:
+                        self.auth_db.observe_players(observed)
+                        profs = self.auth_db.get_player_profiles([p["id"] for p in observed])
+                        for pid, prof in profs.items():
+                            if prof.get("original_name") and pid not in self.original_names:
+                                self.original_names[pid] = prof["original_name"]
+                            if prof.get("steam_id") and not self.steam_ids.get(pid):
+                                self.steam_ids[pid] = prof["steam_id"]
+                    except Exception:
+                        pass
+                for p in observed:
+                    pid = str(p.get("id") or "")
+                    if not pid:
+                        continue
+                    orig = str(p.get("original_name") or "").strip()
+                    nm = str(p.get("name") or "").strip()
+                    steam = str(p.get("steam_id") or p.get("steam64") or "").strip()
+                    if pid not in self.original_names:
+                        if orig:
+                            self.original_names[pid] = orig
+                        elif nm:
+                            self.original_names[pid] = nm
+                    if steam and not self.steam_ids.get(pid):
+                        self.steam_ids[pid] = steam
+                    p["original_name"] = self.original_names.get(pid) or orig or nm
+                    p["steam_id"] = steam or self.steam_ids.get(pid) or ""
             if status is not None:
                 self.status = dict(status)
             out = []
@@ -225,9 +265,12 @@ class Store(object):
                         elif self.rich_events:
                             bp, ap = before[key], after[key]
                             if (bp.get("name") != ap.get("name")
+                                    or bp.get("original_name") != ap.get("original_name")
+                                    or bp.get("steam_id") != ap.get("steam_id")
                                     or bp.get("ready") != ap.get("ready")
                                     or bp.get("division") != ap.get("division")
-                                    or bp.get("coalition") != ap.get("coalition")):
+                                    or bp.get("coalition") != ap.get("coalition")
+                                    or bp.get("hits") != ap.get("hits")):
                                 emit("player_update", site=site, room=container,
                                      player=public_player(ap))
 
@@ -598,7 +641,32 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if self.ops is None:
                     return self._json({"ok": False, "error": "操作后端未挂载"}, 503, user=user)
-                return self._json(self.ops.get_bans(room), user=user)
+                res = self.ops.get_bans(room)
+                bans_map = res.get("bans") if isinstance(res, dict) else None
+                if isinstance(res, dict) and isinstance(bans_map, dict):
+                    pids = [str(k) for k in bans_map.keys()]
+                    records = self.auth_db.get_ban_records(pids) if self.auth_db else {}
+                    profs = self.auth_db.get_player_profiles(pids) if self.auth_db else {}
+                    details = {}
+                    for pid, end_ts in bans_map.items():
+                        spid = str(pid)
+                        rec = records.get(spid) or {}
+                        prof = profs.get(spid) or {}
+                        orig = rec.get("original_name") or prof.get("original_name") or self.store.original_names.get(spid, "")
+                        last = rec.get("last_name") or prof.get("last_name") or orig
+                        steam = rec.get("steam_id") or prof.get("steam_id") or self.store.steam_ids.get(spid, "")
+                        details[spid] = {
+                            "expires_at": str(end_ts),
+                            "original_name": orig,
+                            "last_name": last,
+                            "steam_id": steam,
+                            "reason": rec.get("reason") or "",
+                            "banned_by": rec.get("banned_by") or "",
+                            "banned_at": rec.get("banned_at") or 0,
+                            "scope": rec.get("scope") or "room",
+                        }
+                    res = dict(res, details=details)
+                return self._json(res, user=user)
 
             if len(segs) == 2 and segs[1] == "guard":
                 room = segs[0]
@@ -734,6 +802,7 @@ class Handler(BaseHTTPRequestHandler):
             "rename": "moderate",
             "ban": "ban",
             "unban": "ban",
+            "ban-sync": "ban",
             "map": "room_ops",
             "rotation": "room_ops",
             "setting": "room_ops",
@@ -792,32 +861,99 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
             if action == "ban":
-                pid = str(body.get("player_id") or "")
+                raw_ids = body.get("player_ids")
+                if isinstance(raw_ids, list) and raw_ids:
+                    pids = [str(x).strip() for x in raw_ids if str(x).strip()]
+                else:
+                    pid = str(body.get("player_id") or "").strip()
+                    pids = [pid] if pid else []
                 hours = body.get("hours")
                 persist_rooms = body.get("rooms") or [room]
-                # 跨房封禁时校验每个目标房间的权限
+                merge_all = bool(body.get("merge_all", False))
+                reason = str(body.get("reason") or "").strip()[:200]
+                scope = "global" if (merge_all or len(persist_rooms) > 1 or body.get("scope") == "global") else "room"
                 if self.auth_db:
                     for rm in persist_rooms:
                         if not self.auth_db.can(user, "ban", room=rm):
                             return self._json({"ok": False, "error": "无权封禁房间: %s" % rm}, 403, user=user)
-                res = self.ops.ban(room, pid, hours, persist_rooms=persist_rooms)
-                _rcon_log(room, res["command"], res["reply"], res["ok"])
-                _audit("ban", target=pid, detail={"hours": hours, "rooms": persist_rooms},
+                res = self.ops.ban(room, pids, hours, persist_rooms=persist_rooms, merge_all=merge_all)
+                for rr in (res.get("rcon_results") or []):
+                    _rcon_log(rr["room"], rr["command"], rr["reply"], rr["ok"])
+                if self.auth_db and res.get("ok"):
+                    end_ts = (res.get("persist") or {}).get("end_timestamp") or 0
+                    snaps = {}
+                    for p_raw in self.ops.list_online_players_raw(room):
+                        spid = str(p_raw.get("id") or "")
+                        if spid in pids:
+                            snaps[spid] = p_raw
+                    self.auth_db.record_ban(
+                        pids, reason=reason, banned_by=uname,
+                        expires_at=end_ts, rooms=persist_rooms, scope=scope, snapshots=snaps,
+                    )
+                _audit("ban", target=",".join(pids),
+                       detail={"hours": hours, "rooms": persist_rooms, "reason": reason,
+                               "merge_all": merge_all, "count": len(pids)},
                        ok=res["ok"], result=res["reply"])
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
             if action == "unban":
-                pid = str(body.get("player_id") or "")
+                raw_ids = body.get("player_ids")
+                if isinstance(raw_ids, list) and raw_ids:
+                    pids = [str(x).strip() for x in raw_ids if str(x).strip()]
+                else:
+                    pid = str(body.get("player_id") or "").strip()
+                    pids = [pid] if pid else []
                 persist_rooms = body.get("rooms") or [room]
+                merge_all = bool(body.get("merge_all", False))
                 if self.auth_db:
                     for rm in persist_rooms:
                         if not self.auth_db.can(user, "ban", room=rm):
                             return self._json({"ok": False, "error": "无权解封房间: %s" % rm}, 403, user=user)
-                res = self.ops.unban(room, pid, persist_rooms=persist_rooms)
-                _rcon_log(room, res["command"], res["reply"], res["ok"])
-                _audit("unban", target=pid, detail={"rooms": persist_rooms},
+                res = self.ops.unban(room, pids, persist_rooms=persist_rooms, merge_all=merge_all)
+                for rr in (res.get("rcon_results") or []):
+                    _rcon_log(rr["room"], rr["command"], rr["reply"], rr["ok"])
+                if self.auth_db and res.get("ok"):
+                    self.auth_db.remove_ban_records(pids, rooms=None if merge_all else persist_rooms)
+                _audit("unban", target=",".join(pids),
+                       detail={"rooms": persist_rooms, "merge_all": merge_all, "count": len(pids)},
                        ok=res["ok"], result=res["reply"])
                 return self._json(res, 200 if res["ok"] else 502, user=user)
+
+            if action == "ban-sync":
+                target_rooms = body.get("rooms") or [room]
+                if not isinstance(target_rooms, list) or not target_rooms:
+                    return self._json({"ok": False, "error": "rooms 必须是非空数组"}, 400, user=user)
+                if self.auth_db:
+                    for rm in target_rooms:
+                        if not self.auth_db.can(user, "ban", room=rm):
+                            return self._json({"ok": False, "error": "无权操作房间封禁: %s" % rm}, 403, user=user)
+                add_ids = [str(x).strip() for x in (body.get("add_ids") or []) if str(x).strip()]
+                remove_ids = [str(x).strip() for x in (body.get("remove_ids") or []) if str(x).strip()]
+                hours = body.get("hours", 24)
+                merge_all = bool(body.get("merge_all", True))
+                reason = str(body.get("reason") or "").strip()[:200]
+                res = self.ops.sync_bans(
+                    room, rooms=target_rooms, add_ids=add_ids,
+                    hours=hours, remove_ids=remove_ids, merge_all=merge_all,
+                )
+                for rr in (res.get("rcon_results") or []):
+                    _rcon_log(rr["room"], rr["command"], rr["reply"], rr["ok"])
+                if self.auth_db and res.get("ok"):
+                    if add_ids:
+                        end_ts = (res.get("persist") or {}).get("end_timestamp") or 0
+                        self.auth_db.record_ban(
+                            add_ids, reason=reason, banned_by=uname,
+                            expires_at=end_ts, rooms=target_rooms,
+                            scope="global" if (merge_all or len(target_rooms) > 1) else "room",
+                        )
+                    if remove_ids:
+                        self.auth_db.remove_ban_records(remove_ids, rooms=None if merge_all else target_rooms)
+                _audit("ban_sync", target=",".join(target_rooms),
+                       detail={"rooms": target_rooms, "add_ids": add_ids,
+                               "remove_ids": remove_ids, "merge_all": merge_all,
+                               "persist": res.get("persist")},
+                       ok=bool(res.get("ok")))
+                return self._json(res, 200 if res.get("ok") else 502, user=user)
 
             if action == "map":
                 mcode = body.get("map")
@@ -845,6 +981,8 @@ class Handler(BaseHTTPRequestHandler):
                 if res["ok"] and str(key or "").strip().lower() == "password":
                     pw_clean = "" if val is None else str(val).strip()
                     self.store.set_room_password(room, pw_clean)
+                    if self.auth_db:
+                        self.auth_db.set_room_kv(room, "Password", pw_clean)
                     res["room_password"] = pw_clean
                     if self.store.rich_events:
                         self.store.emit_custom("room_password", room=room, password=pw_clean)
@@ -891,6 +1029,8 @@ class Handler(BaseHTTPRequestHandler):
                         if len(pw_raw) >= 2 and pw_raw.startswith("[") and pw_raw.endswith("]"):
                             pw_raw = pw_raw[1:-1]
                         self.store.set_room_password(room, pw_raw)
+                        if self.auth_db:
+                            self.auth_db.set_room_kv(room, "Password", pw_raw)
                         res["room_password"] = pw_raw
                         if self.store.rich_events:
                             self.store.emit_custom("room_password", room=room, password=pw_raw)
@@ -1190,6 +1330,14 @@ def serve(store, port, static_dir, maps=None, host="127.0.0.1",
           auth_db=None, ops=None, traffic=None, cookie_secure=False,
           deck_engine=None, images_dir=None, maps_list=None, data_root=None):
     """启动网页服务，返回 (服务对象, 后台线程)。"""
+    if auth_db is not None:
+        if getattr(store, "auth_db", None) is None:
+            store.auth_db = auth_db
+        try:
+            for rm, pw in auth_db.get_all_room_kv("Password").items():
+                store.set_room_password(rm, pw)
+        except Exception:
+            pass
     img_dir = images_dir if images_dir is not None else os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "images"
     )
@@ -1241,11 +1389,14 @@ def load_maps(path=None):
 class ConfigSource(object):
     """按 config.json 里的服务器配置，向每台采集器的读接口取房间数据。"""
 
-    def __init__(self, config_path):
+    def __init__(self, config_path, deck_engine=None):
         from agent_client import AgentClient
         with open(config_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
+        self.deck_engine = deck_engine
         self.clients = []
+        self._room_lock = threading.Lock()
+        self._room_clients = {}
         for group in cfg.get("groups", []):
             name = group.get("name") or group.get("id") or "服务器"
             for srv in group.get("servers", []):
@@ -1253,14 +1404,36 @@ class ConfigSource(object):
                     srv.get("agent_url") or "", srv.get("agent_token") or "",
                     timeout=6.0, fingerprint=srv.get("agent_fingerprint") or "")))
 
+    def client_for_room(self, room):
+        lock = getattr(self, "_room_lock", None)
+        clients_map = getattr(self, "_room_clients", None)
+        if lock is not None and clients_map is not None:
+            with lock:
+                c = clients_map.get(room)
+            if c is not None:
+                return c
+        return self.clients[0][1] if len(self.clients) == 1 else None
+
     def fetch(self):
         sites, status = {}, {}
+        eng = getattr(self, "deck_engine", None)
+        lock = getattr(self, "_room_lock", None)
+        clients_map = getattr(self, "_room_clients", None)
 
         def work(name, client):
             try:
-                rooms, status[name] = self.fetch_site(name, client)
+                if eng is not None:
+                    rooms, status[name] = self.fetch_site(name, client, deck_engine=eng)
+                else:
+                    rooms, status[name] = self.fetch_site(name, client)
                 if rooms is not None:
                     sites[name] = rooms
+                    if lock is not None and clients_map is not None:
+                        with lock:
+                            for rm in rooms:
+                                c_name = rm.get("container")
+                                if c_name:
+                                    clients_map[c_name] = client
             except Exception:
                 sites.pop(name, None)
                 status[name] = {"ok": False, "error": "连不上这台服务器的采集器",
@@ -1275,15 +1448,34 @@ class ConfigSource(object):
         return sites, status
 
     @staticmethod
-    def fetch_site(name, client):
+    def fetch_site(name, client, deck_engine=None):
         t0 = time.monotonic()
         try:
             containers = client._get("/servers").get("containers") or []
+            guard_cfg = {}
+            if deck_engine is not None:
+                try:
+                    guard_cfg = (client.deckguard() or {}).get("config") or {}
+                except Exception:
+                    guard_cfg = {}
             rooms = []
             for container in sorted(containers):
                 detail = client.room(container)
                 if detail.get("ok") is False:
                     continue
+                if deck_engine is not None:
+                    g = guard_cfg.get(container) or {}
+                    banned_ids = {
+                        int(b["id"]) for b in (g.get("banned") or [])
+                        if isinstance(b, dict) and isinstance(b.get("id"), int)
+                    } if g.get("enabled") else set()
+                    if banned_ids:
+                        for p in (detail.get("online_players") or []):
+                            code = (p.get("deck") or "").strip() if isinstance(p, dict) else ""
+                            if code:
+                                dec = deck_engine.decode_deck(code, banned_ids=banned_ids)
+                                if dec.get("ok"):
+                                    p["hits"] = int(dec.get("hits") or 0)
                 rooms.append(public_room(detail, name, name))
             return rooms, {"ok": True, "error": "", "rooms": len(rooms),
                            "latency_ms": int((time.monotonic() - t0) * 1000),
@@ -1348,21 +1540,26 @@ class DemoSource(object):
     def fetch(self):
         self.n += 1
         roster = [
-            ("10001", "Vanguard_Alpha", 32, 1685, True),
-            ("10002", "Kestrel_CN", 24, 1510, True),
-            ("10003", "IronWolf_88", 19, 1390, False),
-            ("10004", "RedBanner_SU", 41, 1740, True),
-            ("10005", "VolgaStorm", 28, 1545, False),
-            ("10006", "Bastion_DDR", 16, 1425, True),
+            ("10001", "Vanguard_Alpha", "76561198000010001", 32, 1685, True),
+            ("10002", "Kestrel_CN", "76561198000010002", 24, 1510, True),
+            ("10003", "IronWolf_88", "76561198000010003", 19, 1390, False),
+            ("10004", "RedBanner_SU", "76561198000010004", 41, 1740, True),
+            ("10005", "VolgaStorm", "76561198000010005", 28, 1545, False),
+            ("10006", "Bastion_DDR", "76561198000010006", 16, 1425, True),
         ]
         # 周期轻微变化 1 名玩家状态以便演示实时 SSE，但默认保持 3v3 双列对比饱满
         active = roster if (self.n // 12) % 2 == 0 else roster[:5]
         guard_cfg = self.ops.get_guard("warno-server1") if self.ops is not None else {}
         banned_ids = {b["id"] for b in (guard_cfg.get("banned") or []) if isinstance(b, dict)}
+        removed_r1 = set(getattr(self.ops, "removed_players", {}).get("warno-server1") or set()) if self.ops else set()
+        renamed = dict(getattr(self.ops, "renamed_players", {}) or {}) if self.ops else {}
+        side_ov = dict(getattr(self.ops, "side_overrides", {}) or {}) if self.ops else {}
 
         players = []
         raw_players = []
-        for i, (pid, pname, lv, elo, rdy) in enumerate(active):
+        for i, (pid, pname, steam_id, lv, elo, rdy) in enumerate(active):
+            if pid in removed_r1:
+                continue
             if self.demo_decks:
                 # 偶数位北约，奇数位华约
                 want_coal = i % 2
@@ -1370,6 +1567,8 @@ class DemoSource(object):
                 did, coal, code = pool[(i // 2) % len(pool)]
             else:
                 did, coal, code = (408, i % 2, "")
+            if pid in side_ov:
+                coal = side_ov[pid]
             if self.ops is not None:
                 for ex in self.ops.list_online_players_raw("warno-server1"):
                     if str(ex.get("id")) == pid and ex.get("deck"):
@@ -1381,9 +1580,11 @@ class DemoSource(object):
                 if dec.get("ok"):
                     hits = int(dec.get("hits") or 0)
                     did = dec.get("division", did)
+            cur_name = renamed.get(pid, pname)
             p = {
-                "id": pid, "name": pname, "level": lv, "elo": elo,
-                "division": did, "coalition": coal, "ready": rdy, "hits": hits,
+                "id": pid, "name": cur_name, "original_name": pname, "steam_id": steam_id,
+                "level": lv, "elo": elo, "division": did, "coalition": coal,
+                "ready": rdy, "hits": hits,
             }
             players.append(p)
             raw_players.append(dict(p, deck=code))
@@ -1392,16 +1593,19 @@ class DemoSource(object):
         maps = ["_4x2_DarkStream_10vs10_CONQ", "_2x2_Hesse_2vs2_CONQ", "_2x3_Death_Row_2vs2_CONQ"]
         rooms = []
         for c in range(1, 4):
+            rm_name = "warno-server%d" % c
+            removed_rm = set(getattr(self.ops, "removed_players", {}).get(rm_name) or set()) if self.ops else set()
+            r_players = players if c == 1 else ([x for x in players[:4] if x["id"] not in removed_rm] if c == 2 else [])
             rooms.append({
-                "id": "demo/warno-server%d" % c, "site": "演示", "container": "warno-server%d" % c,
+                "id": "demo/" + rm_name, "site": "演示", "container": rm_name,
                 "name": "WARNO 战术房 #%d" % c, "map": maps[(self.n // 20 + c) % len(maps)],
                 "phase": "等待玩家" if c != 2 else "对局进行中",
                 "phase_key": "lobby" if c != 2 else "playing",
                 "running": True, "log_ok": True, "players_max": 20,
-                "players_online": len(players) if c == 1 else (4 if c == 2 else 0),
+                "players_online": len(r_players),
                 "source": "log",
                 "checked_at": time.time(), "updated_at": time.time(),
-                "players": players if c == 1 else (players[:4] if c == 2 else []),
+                "players": r_players,
             })
         if self.ops is not None:
             self.ops.set_room_players("warno-server2", raw_players[:4])
@@ -1439,20 +1643,23 @@ def main(argv=None):
     ap.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
     a = ap.parse_args(argv)
 
-    store = Store(rich_events=True)
     auth_db = _auth.AuthDB(a.db) if a.db else None
+    store = Store(rich_events=True, auth_db=auth_db)
     deck_engine = DeckEngine()
-    ops = None
     if a.demo:
         from web.ops_bridge import DemoOpsBackend
         ops = DemoOpsBackend()
+        source = DemoSource(ops=ops, deck_engine=deck_engine)
+    else:
+        from web.ops_bridge import AgentClientOpsBackend
+        source = ConfigSource(a.config, deck_engine=deck_engine)
+        ops = AgentClientOpsBackend(source.client_for_room)
     static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
     httpd, _ = serve(
         store, a.port, static_dir, maps=load_maps(), host=a.bind,
         auth_db=auth_db, ops=ops, cookie_secure=a.secure_cookie,
         deck_engine=deck_engine,
     )
-    source = DemoSource(ops=ops, deck_engine=deck_engine) if a.demo else ConfigSource(a.config)
     threading.Thread(target=run_poller, args=(store, source, a.interval), daemon=True).start()
     url = "http://%s:%d/" % (a.bind, httpd.server_address[1])
     print("网页版服务端 v%s 已启动：%s   按 Ctrl+C 停止" % (VERSION, url))

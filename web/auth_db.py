@@ -329,6 +329,36 @@ class AuthDB(object):
             CREATE INDEX IF NOT EXISTS idx_rcon_at ON rcon_history(at DESC);
             CREATE INDEX IF NOT EXISTS idx_rcon_user ON rcon_history(username);
             CREATE INDEX IF NOT EXISTS idx_rcon_room ON rcon_history(room);
+
+            CREATE TABLE IF NOT EXISTS player_profiles (
+                player_id TEXT PRIMARY KEY,
+                original_name TEXT NOT NULL DEFAULT '',
+                last_name TEXT NOT NULL DEFAULT '',
+                steam_id TEXT NOT NULL DEFAULT '',
+                first_seen REAL NOT NULL,
+                last_seen REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ban_records (
+                player_id TEXT PRIMARY KEY,
+                original_name TEXT NOT NULL DEFAULT '',
+                last_name TEXT NOT NULL DEFAULT '',
+                steam_id TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                banned_by TEXT NOT NULL DEFAULT '',
+                banned_at REAL NOT NULL,
+                expires_at INTEGER NOT NULL DEFAULT 0,
+                scope TEXT NOT NULL DEFAULT 'room',
+                rooms_json TEXT NOT NULL DEFAULT '[]'
+            );
+
+            CREATE TABLE IF NOT EXISTS room_kv (
+                room TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (room, key)
+            );
         """)
         self._conn.commit()
 
@@ -711,3 +741,226 @@ class AuthDB(object):
                 "reply": r["reply"],
                 "ok": bool(r["ok"]),
             } for r in rows]
+
+    # ---------------- 玩家档案 / 封禁备注 / 房间键值持久化 ----------------
+    def observe_players(self, players):
+        """批量记录在线玩家的原始名字与 SteamID（original_name 首次锁定，绝不覆盖）。"""
+        if not players:
+            return
+        now = time.time()
+        with self._lock:
+            changed = False
+            for p in players:
+                if not isinstance(p, dict):
+                    continue
+                pid = str(p.get("id") or "").strip()
+                if not pid:
+                    continue
+                name = str(p.get("name") or "").strip()
+                orig = str(p.get("original_name") or name).strip()
+                steam = str(p.get("steam_id") or p.get("steam64") or "").strip()
+                if not name and not orig and not steam:
+                    continue
+                row = self._conn.execute(
+                    "SELECT original_name, last_name, steam_id FROM player_profiles WHERE player_id=?",
+                    (pid,),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute(
+                        """INSERT INTO player_profiles
+                           (player_id, original_name, last_name, steam_id, first_seen, last_seen)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (pid, orig[:80], (name or orig)[:80], steam[:32], now, now),
+                    )
+                    changed = True
+                else:
+                    new_orig = row["original_name"] or orig
+                    new_last = name or row["last_name"]
+                    new_steam = steam or row["steam_id"]
+                    if (new_orig != row["original_name"]
+                            or new_last != row["last_name"]
+                            or new_steam != row["steam_id"]):
+                        self._conn.execute(
+                            """UPDATE player_profiles
+                               SET original_name=?, last_name=?, steam_id=?, last_seen=?
+                               WHERE player_id=?""",
+                            (new_orig[:80], new_last[:80], new_steam[:32], now, pid),
+                        )
+                        changed = True
+            if changed:
+                self._conn.commit()
+
+    def get_player_profiles(self, player_ids=None):
+        with self._lock:
+            if player_ids is not None:
+                ids = [str(i).strip() for i in player_ids if str(i).strip()]
+                if not ids:
+                    return {}
+                placeholders = ",".join("?" for _ in ids)
+                rows = self._conn.execute(
+                    "SELECT * FROM player_profiles WHERE player_id IN (%s)" % placeholders,
+                    ids,
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM player_profiles").fetchall()
+            return {
+                r["player_id"]: {
+                    "original_name": r["original_name"],
+                    "last_name": r["last_name"],
+                    "steam_id": r["steam_id"],
+                    "first_seen": r["first_seen"],
+                    "last_seen": r["last_seen"],
+                }
+                for r in rows
+            }
+
+    def record_ban(self, player_ids, reason="", banned_by="", expires_at=0,
+                   rooms=None, scope="room", snapshots=None):
+        """把封禁理由/操作人/原名/SteamID 记在网页账本里（绝不写游戏 ini）。"""
+        ids = [str(i).strip() for i in (player_ids or []) if str(i).strip()]
+        if not ids:
+            return
+        now = time.time()
+        clean_reason = str(reason or "").strip()[:200]
+        clean_by = str(banned_by or "").strip()[:64]
+        clean_scope = "global" if scope == "global" else "room"
+        rooms_list = [str(r) for r in (rooms or []) if str(r)]
+        snaps = snapshots or {}
+        with self._lock:
+            profiles = self.get_player_profiles(ids)
+            for pid in ids:
+                prof = profiles.get(pid) or {}
+                snap = snaps.get(pid) or {}
+                orig = str(prof.get("original_name") or snap.get("original_name") or snap.get("name") or "")[:80]
+                last = str(prof.get("last_name") or snap.get("name") or orig)[:80]
+                steam = str(prof.get("steam_id") or snap.get("steam_id") or "")[:32]
+                existing = self._conn.execute(
+                    "SELECT rooms_json, reason FROM ban_records WHERE player_id=?",
+                    (pid,),
+                ).fetchone()
+                merged_rooms = list(rooms_list)
+                eff_reason = clean_reason
+                if existing is not None:
+                    try:
+                        prev_rooms = json.loads(existing["rooms_json"] or "[]")
+                    except Exception:
+                        prev_rooms = []
+                    for r in prev_rooms:
+                        if r not in merged_rooms:
+                            merged_rooms.append(r)
+                    if not eff_reason:
+                        eff_reason = existing["reason"] or ""
+                self._conn.execute(
+                    """INSERT INTO ban_records
+                       (player_id, original_name, last_name, steam_id, reason,
+                        banned_by, banned_at, expires_at, scope, rooms_json)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(player_id) DO UPDATE SET
+                         original_name=CASE WHEN excluded.original_name!='' THEN excluded.original_name ELSE ban_records.original_name END,
+                         last_name=CASE WHEN excluded.last_name!='' THEN excluded.last_name ELSE ban_records.last_name END,
+                         steam_id=CASE WHEN excluded.steam_id!='' THEN excluded.steam_id ELSE ban_records.steam_id END,
+                         reason=excluded.reason,
+                         banned_by=excluded.banned_by,
+                         banned_at=excluded.banned_at,
+                         expires_at=excluded.expires_at,
+                         scope=excluded.scope,
+                         rooms_json=excluded.rooms_json""",
+                    (pid, orig, last, steam, eff_reason, clean_by, now,
+                     int(expires_at or 0), clean_scope, json.dumps(merged_rooms, ensure_ascii=False)),
+                )
+            self._conn.commit()
+
+    def remove_ban_records(self, player_ids, rooms=None):
+        ids = [str(i).strip() for i in (player_ids or []) if str(i).strip()]
+        if not ids:
+            return
+        rem_rooms = set(str(r) for r in (rooms or []) if str(r))
+        with self._lock:
+            for pid in ids:
+                if not rem_rooms:
+                    self._conn.execute("DELETE FROM ban_records WHERE player_id=?", (pid,))
+                    continue
+                row = self._conn.execute(
+                    "SELECT rooms_json FROM ban_records WHERE player_id=?",
+                    (pid,),
+                ).fetchone()
+                if row is None:
+                    continue
+                try:
+                    cur_rooms = json.loads(row["rooms_json"] or "[]")
+                except Exception:
+                    cur_rooms = []
+                left = [r for r in cur_rooms if r not in rem_rooms]
+                if not left:
+                    self._conn.execute("DELETE FROM ban_records WHERE player_id=?", (pid,))
+                else:
+                    self._conn.execute(
+                        "UPDATE ban_records SET rooms_json=? WHERE player_id=?",
+                        (json.dumps(left, ensure_ascii=False), pid),
+                    )
+            self._conn.commit()
+
+    def get_ban_records(self, player_ids=None):
+        with self._lock:
+            if player_ids is not None:
+                ids = [str(i).strip() for i in player_ids if str(i).strip()]
+                if not ids:
+                    return {}
+                placeholders = ",".join("?" for _ in ids)
+                rows = self._conn.execute(
+                    "SELECT * FROM ban_records WHERE player_id IN (%s)" % placeholders,
+                    ids,
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM ban_records").fetchall()
+            out = {}
+            for r in rows:
+                try:
+                    rms = json.loads(r["rooms_json"] or "[]")
+                except Exception:
+                    rms = []
+                out[r["player_id"]] = {
+                    "original_name": r["original_name"],
+                    "last_name": r["last_name"],
+                    "steam_id": r["steam_id"],
+                    "reason": r["reason"],
+                    "banned_by": r["banned_by"],
+                    "banned_at": r["banned_at"],
+                    "expires_at": r["expires_at"],
+                    "scope": r["scope"],
+                    "rooms": rms,
+                }
+            return out
+
+    def set_room_kv(self, room, key, value):
+        rm = str(room or "").strip()
+        k = str(key or "").strip()
+        if not rm or not k:
+            return
+        v = "" if value is None else str(value).strip()
+        with self._lock:
+            if v:
+                self._conn.execute(
+                    """INSERT INTO room_kv (room, key, value, updated_at)
+                       VALUES (?, ?, ?, ?)
+                       ON CONFLICT(room, key) DO UPDATE SET
+                         value=excluded.value, updated_at=excluded.updated_at""",
+                    (rm, k, v, time.time()),
+                )
+            else:
+                self._conn.execute(
+                    "DELETE FROM room_kv WHERE room=? AND key=?",
+                    (rm, k),
+                )
+            self._conn.commit()
+
+    def get_all_room_kv(self, key):
+        k = str(key or "").strip()
+        if not k:
+            return {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT room, value FROM room_kv WHERE key=?",
+                (k,),
+            ).fetchall()
+            return {r["room"]: r["value"] for r in rows if r["value"]}

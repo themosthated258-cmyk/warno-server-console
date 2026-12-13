@@ -80,6 +80,9 @@ class BaseOpsBackend(object):
     def unban_persist(self, rooms, player_ids):
         raise NotImplementedError
 
+    def ban_sync_persist(self, rooms, add_ids=None, hours=24, remove_ids=None, merge_all=True):
+        raise NotImplementedError
+
     def get_bans(self, room):
         raise NotImplementedError
 
@@ -111,21 +114,82 @@ class BaseOpsBackend(object):
         ok, reply = self.send_rcon(room, cmd)
         return {"ok": ok, "command": cmd, "reply": reply}
 
-    def ban(self, room, player_id, hours, persist_rooms=None):
-        cmd = R.build_ban_cmd(player_id, hours)
-        ok, reply = self.send_rcon(room, cmd)
-        rooms = list(persist_rooms) if persist_rooms else [room]
-        persist = self.ban_persist(rooms, [str(player_id)], float(hours))
-        return {"ok": ok and bool(persist.get("ok", True)), "command": cmd,
-                "reply": reply, "persist": persist}
+    def ban(self, room, player_id, hours, persist_rooms=None, merge_all=False):
+        ids = [str(x).strip() for x in (player_id if isinstance(player_id, (list, tuple)) else [player_id]) if str(x).strip()]
+        if not ids:
+            raise ValueError("至少需要一个玩家 ID")
+        rooms = list(dict.fromkeys(persist_rooms)) if persist_rooms else [room]
+        rcon_results = []
+        all_ok = True
+        for pid in ids:
+            cmd = R.build_ban_cmd(pid, hours)
+            for rm in rooms:
+                ok, reply = self.send_rcon(rm, cmd)
+                rcon_results.append({"room": rm, "player_id": pid, "command": cmd, "reply": reply, "ok": ok})
+                if not ok:
+                    all_ok = False
+        persist = self.ban_sync_persist(
+            rooms, add_ids=ids, hours=float(hours), remove_ids=None, merge_all=bool(merge_all)
+        )
+        first = rcon_results[0]
+        return {
+            "ok": all_ok and bool(persist.get("ok", True)),
+            "command": first["command"],
+            "reply": first["reply"],
+            "rcon_results": rcon_results,
+            "persist": persist,
+        }
 
-    def unban(self, room, player_id, persist_rooms=None):
-        cmd = R.build_unban_cmd(player_id)
-        ok, reply = self.send_rcon(room, cmd)
-        rooms = list(persist_rooms) if persist_rooms else [room]
-        persist = self.unban_persist(rooms, [str(player_id)])
-        return {"ok": ok and bool(persist.get("ok", True)), "command": cmd,
-                "reply": reply, "persist": persist}
+    def unban(self, room, player_id, persist_rooms=None, merge_all=False):
+        ids = [str(x).strip() for x in (player_id if isinstance(player_id, (list, tuple)) else [player_id]) if str(x).strip()]
+        if not ids:
+            raise ValueError("至少需要一个玩家 ID")
+        rooms = list(dict.fromkeys(persist_rooms)) if persist_rooms else [room]
+        rcon_results = []
+        all_ok = True
+        for pid in ids:
+            cmd = R.build_unban_cmd(pid)
+            for rm in rooms:
+                ok, reply = self.send_rcon(rm, cmd)
+                rcon_results.append({"room": rm, "player_id": pid, "command": cmd, "reply": reply, "ok": ok})
+                if not ok:
+                    all_ok = False
+        persist = self.ban_sync_persist(
+            rooms, add_ids=None, hours=24, remove_ids=ids, merge_all=bool(merge_all)
+        )
+        first = rcon_results[0]
+        return {
+            "ok": all_ok and bool(persist.get("ok", True)),
+            "command": first["command"],
+            "reply": first["reply"],
+            "rcon_results": rcon_results,
+            "persist": persist,
+        }
+
+    def sync_bans(self, room, rooms=None, add_ids=None, hours=24, remove_ids=None, merge_all=True):
+        target_rooms = list(dict.fromkeys(rooms)) if rooms else [room]
+        add_list = [str(x).strip() for x in (add_ids or []) if str(x).strip()]
+        rem_list = [str(x).strip() for x in (remove_ids or []) if str(x).strip()]
+        rcon_results = []
+        for pid in add_list:
+            cmd = R.build_ban_cmd(pid, hours)
+            for rm in target_rooms:
+                ok, reply = self.send_rcon(rm, cmd)
+                rcon_results.append({"room": rm, "player_id": pid, "command": cmd, "reply": reply, "ok": ok})
+        for pid in rem_list:
+            cmd = R.build_unban_cmd(pid)
+            for rm in target_rooms:
+                ok, reply = self.send_rcon(rm, cmd)
+                rcon_results.append({"room": rm, "player_id": pid, "command": cmd, "reply": reply, "ok": ok})
+        persist = self.ban_sync_persist(
+            target_rooms, add_ids=add_list, hours=float(hours),
+            remove_ids=rem_list, merge_all=bool(merge_all),
+        )
+        return {
+            "ok": bool(persist.get("ok", True)),
+            "rcon_results": rcon_results,
+            "persist": persist,
+        }
 
     def change_map(self, room, map_code):
         cmd = R.build_change_map_cmd(map_code)
@@ -204,22 +268,58 @@ class DemoOpsBackend(BaseOpsBackend):
         self.rotations = {}     # room -> [map_codes]
         self.guards = {}        # room -> {"enabled": bool, "banned": [...]}
         self.restarts = []
+        self.removed_players = {}  # room -> set(pid)
+        self.renamed_players = {}  # pid -> name
+        self.side_overrides = {}   # pid -> coalition
         self.players_by_room = copy.deepcopy(initial_players or {})
 
     def set_room_players(self, room, players):
         with self._lock:
-            self.players_by_room[room] = copy.deepcopy(players)
+            removed = self.removed_players.get(room) or set()
+            out = []
+            for p in copy.deepcopy(players):
+                pid = str(p.get("id") or "")
+                if pid in removed:
+                    continue
+                if pid in self.renamed_players:
+                    p["name"] = self.renamed_players[pid]
+                if pid in self.side_overrides:
+                    p["coalition"] = self.side_overrides[pid]
+                out.append(p)
+            self.players_by_room[room] = out
 
     def send_rcon(self, room, command):
         with self._lock:
             self.rcon_sent.append((room, command))
-            # 如果是对演示玩家推卡组，同步更新内存里的 deck 字段
             parts = command.split(" ", 3)
-            if len(parts) == 4 and parts[0].lower() == "setpvar" and parts[2] == "PlayerDeckContent":
-                pid, new_code = parts[1], parts[3]
-                for p in self.players_by_room.get(room, []):
-                    if str(p.get("id")) == pid:
-                        p["deck"] = new_code
+            head = parts[0].lower() if parts else ""
+            if head == "setpvar" and len(parts) == 4:
+                pid, var, val = parts[1], parts[2], parts[3]
+                if var == "PlayerDeckContent":
+                    for p in self.players_by_room.get(room, []):
+                        if str(p.get("id")) == pid:
+                            p["deck"] = val
+                elif var == "PlayerName":
+                    clean = val[1:-1] if (len(val) >= 2 and val.startswith("[") and val.endswith("]")) else val
+                    self.renamed_players[pid] = clean
+                    for p in self.players_by_room.get(room, []):
+                        if str(p.get("id")) == pid:
+                            p["name"] = clean
+                elif var == "PlayerAlliance":
+                    try:
+                        coal = int(val)
+                        self.side_overrides[pid] = coal
+                        for p in self.players_by_room.get(room, []):
+                            if str(p.get("id")) == pid:
+                                p["coalition"] = coal
+                    except ValueError:
+                        pass
+            elif head in ("kick", "ban") and len(parts) >= 2:
+                pid = parts[1]
+                self.removed_players.setdefault(room, set()).add(pid)
+                self.players_by_room[room] = [
+                    p for p in self.players_by_room.get(room, []) if str(p.get("id")) != pid
+                ]
         return True, "Ok."
 
     def list_online_players_raw(self, room):
@@ -227,7 +327,7 @@ class DemoOpsBackend(BaseOpsBackend):
             return copy.deepcopy(self.players_by_room.get(room, []))
 
     def ban_persist(self, rooms, player_ids, hours):
-        end = int(time.time()) + int(round(hours * 3600))
+        end = min(R.MAX_BAN_TS, int(time.time()) + int(round(hours * 3600)))
         with self._lock:
             for r in rooms:
                 b = self.bans.setdefault(r, {})
@@ -242,6 +342,68 @@ class DemoOpsBackend(BaseOpsBackend):
                 for pid in player_ids:
                     b.pop(str(pid), None)
         return {"ok": True, "rooms": list(rooms)}
+
+    def ban_sync_persist(self, rooms, add_ids=None, hours=24, remove_ids=None, merge_all=True):
+        now = int(time.time())
+        add_list = [str(i) for i in (add_ids or [])]
+        rem_set = {str(i) for i in (remove_ids or [])}
+        end = min(R.MAX_BAN_TS, now + int(round(float(hours) * 3600))) if add_list else 0
+        expired_pruned = 0
+        clamped_overflow = 0
+        with self._lock:
+            cleaned_by_room = {}
+            for r in rooms:
+                raw = self.bans.get(r, {})
+                cur = {}
+                for pid, ts_s in raw.items():
+                    try:
+                        ts = int(float(str(ts_s)))
+                    except Exception:
+                        continue
+                    if ts <= now:
+                        expired_pruned += 1
+                        continue
+                    if ts > R.MAX_BAN_TS:
+                        ts = R.MAX_BAN_TS
+                        clamped_overflow += 1
+                    cur[str(pid)] = str(ts)
+                cleaned_by_room[r] = cur
+            if merge_all:
+                merged = {}
+                for cur in cleaned_by_room.values():
+                    for pid, ts_s in cur.items():
+                        if pid not in merged or int(ts_s) > int(merged[pid]):
+                            merged[pid] = ts_s
+                for pid in add_list:
+                    if pid not in merged or end > int(merged[pid]):
+                        merged[pid] = str(end)
+                for pid in rem_set:
+                    merged.pop(pid, None)
+                for r in rooms:
+                    self.bans[r] = dict(merged)
+                total_bans = len(merged)
+            else:
+                seen = set()
+                for r in rooms:
+                    cur = dict(cleaned_by_room.get(r) or {})
+                    for pid in add_list:
+                        if pid not in cur or end > int(cur[pid]):
+                            cur[pid] = str(end)
+                    for pid in rem_set:
+                        cur.pop(pid, None)
+                    self.bans[r] = cur
+                    seen.update(cur.keys())
+                total_bans = len(seen)
+        return {
+            "ok": True,
+            "total_bans": total_bans,
+            "expired_pruned": expired_pruned,
+            "clamped_overflow": clamped_overflow,
+            "comments_stripped": 0,
+            "end_timestamp": end,
+            "merge_all": bool(merge_all),
+            "results": {r: "ok" for r in rooms},
+        }
 
     def get_bans(self, room):
         with self._lock:
@@ -302,6 +464,41 @@ class AgentClientOpsBackend(BaseOpsBackend):
     def unban_persist(self, rooms, player_ids):
         return self._c(rooms[0]).unban(rooms, player_ids)
 
+    def ban_sync_persist(self, rooms, add_ids=None, hours=24, remove_ids=None, merge_all=True):
+        grouped = {}
+        for rm in rooms:
+            c = self._c(rm)
+            grouped.setdefault(id(c), (c, []))[1].append(rm)
+        if len(grouped) == 1:
+            c, rms = next(iter(grouped.values()))
+            return c.ban_sync(rms, add_ids=add_ids, hours=hours, remove_ids=remove_ids, merge_all=merge_all)
+        all_res = {}
+        total_bans = 0
+        expired = 0
+        clamped = 0
+        stripped = 0
+        end_ts = 0
+        ok_all = True
+        for c, rms in grouped.values():
+            r = c.ban_sync(rms, add_ids=add_ids, hours=hours, remove_ids=remove_ids, merge_all=merge_all)
+            ok_all = ok_all and bool(r.get("ok"))
+            total_bans = max(total_bans, int(r.get("total_bans") or 0))
+            expired += int(r.get("expired_pruned") or 0)
+            clamped += int(r.get("clamped_overflow") or 0)
+            stripped += int(r.get("comments_stripped") or 0)
+            end_ts = max(end_ts, int(r.get("end_timestamp") or 0))
+            all_res.update(r.get("results") or {})
+        return {
+            "ok": ok_all,
+            "total_bans": total_bans,
+            "expired_pruned": expired,
+            "clamped_overflow": clamped,
+            "comments_stripped": stripped,
+            "end_timestamp": end_ts,
+            "merge_all": bool(merge_all),
+            "results": all_res,
+        }
+
     def get_bans(self, room):
         return self._c(room).bans(room)
 
@@ -312,7 +509,7 @@ class AgentClientOpsBackend(BaseOpsBackend):
         return self._c(rooms[0]).restart(rooms)
 
     def get_guard(self, room):
-        cfg = self._c(room).get_deckguard().get("config") or {}
+        cfg = self._c(room).deckguard().get("config") or {}
         g = cfg.get(room) or {"enabled": False, "banned": []}
         return {"ok": True, "room": room, "enabled": bool(g.get("enabled")),
                 "banned": list(g.get("banned") or [])}

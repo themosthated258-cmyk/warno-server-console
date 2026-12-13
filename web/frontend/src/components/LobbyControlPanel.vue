@@ -20,7 +20,7 @@ import {
 import { api } from "../api";
 import { useAppState, type LobbySideTab } from "../composables/useAppState";
 import { GAME_FIELDS, type GameFieldSpec } from "../gamefields";
-import type { GuardConfig, GuardUnit } from "../types";
+import type { BanDetail, GuardConfig, GuardUnit } from "../types";
 
 interface RconLine {
   id: number;
@@ -31,7 +31,7 @@ interface RconLine {
   ok: boolean;
 }
 
-const { currentRoom, lobbySideTab, mapsList, maps, can, toast, allUnits, ensureAllUnits, roomPasswords, setLocalRoomPassword } = useAppState();
+const { rooms, currentRoom, lobbySideTab, mapsList, maps, can, toast, allUnits, ensureAllUnits, roomPasswords, setLocalRoomPassword } = useAppState();
 
 const tabs = computed<Array<{ key: LobbySideTab; label: string; show: boolean }>>(() => {
   const c = currentRoom.value?.container;
@@ -291,7 +291,42 @@ async function sendCmd() {
 
 // ---- 持久化封禁 ----
 const bansMap = ref<Record<string, string>>({});
+const banDetails = ref<Record<string, BanDetail>>({});
 const bansLoading = ref(false);
+const banSearch = ref("");
+const banSyncBusy = ref(false);
+
+const filteredBanEntries = computed(() => {
+  const q = banSearch.value.trim().toLowerCase();
+  return Object.entries(bansMap.value)
+    .map(([pid, endTs]) => ({
+      pid,
+      endTs,
+      detail: banDetails.value[pid] || null,
+    }))
+    .filter((item) => {
+      if (!q) return true;
+      const d = item.detail;
+      return (
+        item.pid.toLowerCase().includes(q) ||
+        (d?.original_name || "").toLowerCase().includes(q) ||
+        (d?.last_name || "").toLowerCase().includes(q) ||
+        (d?.steam_id || "").toLowerCase().includes(q) ||
+        (d?.reason || "").toLowerCase().includes(q) ||
+        (d?.banned_by || "").toLowerCase().includes(q)
+      );
+    });
+});
+
+async function copyBanId(val: string, label: string) {
+  if (!val) return;
+  try {
+    await navigator.clipboard.writeText(val);
+    toast(`已复制${label}：${val}`, "success");
+  } catch {
+    toast(`${label}：${val}`, "info");
+  }
+}
 
 async function loadBans() {
   const r = currentRoom.value;
@@ -300,6 +335,7 @@ async function loadBans() {
   try {
     const res = await api.getBans(r.container);
     bansMap.value = res.bans || {};
+    banDetails.value = res.details || {};
   } catch (e: any) {
     toast(e?.message || "读取封禁名单失败", "error");
   } finally {
@@ -307,15 +343,40 @@ async function loadBans() {
   }
 }
 
-async function doUnban(pid: string) {
+async function doUnban(pid: string, globalAll = false) {
   const r = currentRoom.value;
   if (!r) return;
+  const targetRooms = globalAll
+    ? rooms.value.filter((rm) => can("ban", rm.container)).map((rm) => rm.container)
+    : [r.container];
   try {
-    await api.unban(r.container, pid, [r.container]);
-    toast(`已解封 #${pid}`, "success");
+    await api.unban(r.container, pid, targetRooms, { merge_all: globalAll });
+    toast(globalAll ? `已全服解封 #${pid}（${targetRooms.length} 房）` : `已从当前房解封 #${pid}`, "success");
     await loadBans();
   } catch (e: any) {
     toast(e?.message || "解封失败", "error");
+  }
+}
+
+async function doBanSyncAll() {
+  const r = currentRoom.value;
+  if (!r) return;
+  const targetRooms = rooms.value.filter((rm) => can("ban", rm.container)).map((rm) => rm.container);
+  if (!targetRooms.length) return;
+  if (!confirm(`确定读取这 ${targetRooms.length} 个房间的封禁名单、清理过期/溢出/注释并全量重写对齐吗？`)) return;
+  banSyncBusy.value = true;
+  try {
+    const res = await api.banSync(r.container, { rooms: targetRooms, merge_all: true });
+    const p = res.persist;
+    toast(
+      `全服合并重写完成：共 ${p.total_bans} 条，清理过期 ${p.expired_pruned} 条，修正溢出 ${p.clamped_overflow} 条`,
+      "success"
+    );
+    await loadBans();
+  } catch (e: any) {
+    toast(e?.message || "全服合并重写失败", "error");
+  } finally {
+    banSyncBusy.value = false;
   }
 }
 
@@ -712,32 +773,95 @@ onMounted(async () => {
 
       <!-- 5. 封禁名单 -->
       <template v-else>
-        <div class="flex items-center justify-between">
+        <div class="flex items-center justify-between gap-2">
           <span class="font-semibold text-[var(--pact)] flex items-center gap-1.5">
-            <ShieldAlert class="w-4 h-4" />持久化封禁名单
+            <ShieldAlert class="w-4 h-4" />持久化封禁名单（{{ Object.keys(bansMap).length }}）
           </span>
-          <button type="button" class="text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer" @click="loadBans">
-            <RefreshCw class="w-3.5 h-3.5" :class="bansLoading ? 'animate-spin' : ''" />
-          </button>
-        </div>
-        <div v-if="!Object.keys(bansMap).length" class="py-10 text-center text-[var(--ink-3)]">当前封禁名单为空</div>
-        <div v-else class="space-y-2 max-h-[380px] overflow-y-auto">
-          <div
-            v-for="(endTs, pid) in bansMap"
-            :key="pid"
-            class="flex items-center justify-between rounded-xl bg-[var(--bg-subtle)] px-3 py-2"
-          >
-            <div>
-              <div class="font-mono font-medium text-[var(--ink)]">#{{ pid }}</div>
-              <div class="text-[11px] text-[var(--ink-3)]">到期：{{ formatEndTs(endTs) }}</div>
-            </div>
+          <div class="flex items-center gap-2">
             <button
               type="button"
-              class="rounded-lg bg-[var(--ok-soft)] px-2.5 py-1 text-xs font-medium text-[var(--ok)] cursor-pointer"
-              @click="doUnban(pid)"
+              :disabled="banSyncBusy"
+              class="rounded-lg bg-[var(--pact-soft)] hover:opacity-85 px-2.5 py-1 text-[11px] font-semibold text-[var(--pact)] cursor-pointer disabled:opacity-40"
+              title="读取全部授权房间 banned_clients.ini，清理过期/注释/溢出并全量重写对齐"
+              @click="doBanSyncAll"
             >
-              解封
+              {{ banSyncBusy ? "同步中..." : "全服合并重写" }}
             </button>
+            <button type="button" class="text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer" @click="loadBans">
+              <RefreshCw class="w-3.5 h-3.5" :class="bansLoading ? 'animate-spin' : ''" />
+            </button>
+          </div>
+        </div>
+
+        <div class="relative">
+          <Search class="w-3.5 h-3.5 text-[var(--ink-3)] absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            v-model="banSearch"
+            type="text"
+            placeholder="搜原名 / 欧根ID / SteamID / 理由..."
+            class="surface-control w-full rounded-lg pl-9 pr-3 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+          />
+        </div>
+
+        <div v-if="!filteredBanEntries.length" class="py-10 text-center text-[var(--ink-3)]">
+          {{ Object.keys(bansMap).length ? "没有匹配的封禁记录" : "当前封禁名单为空" }}
+        </div>
+        <div v-else class="space-y-2 max-h-[360px] overflow-y-auto">
+          <div
+            v-for="item in filteredBanEntries"
+            :key="item.pid"
+            class="rounded-xl bg-[var(--bg-subtle)] px-3 py-2.5 space-y-1"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span v-if="item.detail?.original_name" class="font-semibold text-[var(--ink)] truncate max-w-[130px]">
+                    {{ item.detail.original_name }}
+                  </span>
+                  <button
+                    type="button"
+                    class="font-mono text-[11px] text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+                    title="点击复制欧根 ID"
+                    @click="copyBanId(item.pid, '欧根 ID')"
+                  >
+                    #{{ item.pid }}
+                  </button>
+                </div>
+                <div v-if="item.detail?.steam_id" class="font-mono text-[10px] text-[var(--ink-3)]">
+                  <button
+                    type="button"
+                    class="hover:text-[var(--ink)] cursor-pointer"
+                    title="点击复制 SteamID"
+                    @click="copyBanId(item.detail.steam_id, 'SteamID')"
+                  >
+                    Steam: {{ item.detail.steam_id }}
+                  </button>
+                </div>
+              </div>
+              <div class="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  class="rounded-lg bg-[var(--ok-soft)] px-2 py-1 text-[11px] font-medium text-[var(--ok)] cursor-pointer"
+                  @click="doUnban(item.pid, false)"
+                >
+                  解封
+                </button>
+                <button
+                  v-if="rooms.filter((rm) => can('ban', rm.container)).length > 1"
+                  type="button"
+                  class="surface-control rounded-lg px-2 py-1 text-[11px] text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+                  title="从所有授权房间同时解封"
+                  @click="doUnban(item.pid, true)"
+                >
+                  全服
+                </button>
+              </div>
+            </div>
+            <div class="text-[11px] text-[var(--ink-3)] flex flex-wrap items-center gap-x-2">
+              <span>到期：{{ formatEndTs(item.endTs) }}</span>
+              <span v-if="item.detail?.reason" class="text-[var(--ink-2)]">· {{ item.detail.reason }}</span>
+              <span v-if="item.detail?.banned_by">· 操作人：{{ item.detail.banned_by }}</span>
+            </div>
           </div>
         </div>
       </template>

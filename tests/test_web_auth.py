@@ -201,5 +201,61 @@ class TestTrafficMeter(unittest.TestCase):
         self.assertEqual(snap["by_user"]["273200529"]["bytes"], 2048)
 
 
+class TestAuthDbProfilesAndBanRecords(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "profiles.db")
+        self.db = A.AuthDB(self.db_path)
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_profiles_ban_records_and_room_kv_persist_across_reopen(self):
+        self.db.observe_players([
+            {"id": "1001", "name": "OriginalNick", "steam_id": "76561198000010001"},
+        ])
+        # 改名后 original_name 绝不能被覆盖
+        self.db.observe_players([
+            {"id": "1001", "name": "RenamedNick", "steam_id": ""},
+        ])
+        self.db.record_ban(
+            ["1001"], reason="恶意挂机", banned_by="2779304136",
+            expires_at=1900000000, rooms=["warno-server1", "warno-server2"], scope="global",
+        )
+        self.db.set_room_kv("warno-server1", "Password", "KeepAlive123")
+        self.db.close()
+
+        reopened = A.AuthDB(self.db_path)
+        try:
+            profs = reopened.get_player_profiles(["1001"])
+            self.assertEqual(profs["1001"]["original_name"], "OriginalNick")
+            self.assertEqual(profs["1001"]["last_name"], "RenamedNick")
+            self.assertEqual(profs["1001"]["steam_id"], "76561198000010001")
+
+            bans = reopened.get_ban_records(["1001"])
+            self.assertEqual(bans["1001"]["reason"], "恶意挂机")
+            self.assertEqual(bans["1001"]["banned_by"], "2779304136")
+            self.assertEqual(bans["1001"]["original_name"], "OriginalNick")
+
+            reopened.remove_ban_records(["1001"], rooms=["warno-server1"])
+            self.assertIn("1001", reopened.get_ban_records(["1001"]))
+            reopened.remove_ban_records(["1001"], rooms=["warno-server2"])
+            self.assertEqual(reopened.get_ban_records(["1001"]), {})
+
+            pws = reopened.get_all_room_kv("Password")
+            self.assertEqual(pws.get("warno-server1"), "KeepAlive123")
+        finally:
+            reopened.close()
+
+    def test_build_ban_cmd_clamps_int32(self):
+        cmd = R.build_ban_cmd("1001", 999999)
+        parts = cmd.split()
+        self.assertEqual(parts[0], "ban")
+        self.assertEqual(parts[1], "1001")
+        import time
+        self.assertLessEqual(int(time.time()) + int(parts[2]) * 3600, R.MAX_BAN_TS + 3600)
+
+
 if __name__ == "__main__":
     unittest.main()

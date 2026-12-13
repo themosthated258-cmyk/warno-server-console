@@ -1,6 +1,8 @@
 import type {
   AuditLogItem,
   AuthMeResponse,
+  BanDetail,
+  BanSyncPersist,
   DecodedDeck,
   DivisionCatalog,
   DivisionSummary,
@@ -159,20 +161,64 @@ export const api = {
       { method: "POST", body: JSON.stringify({ player_id, name }) }
     ),
 
-  ban: (room: string, player_id: string, hours: number, rooms: string[]) =>
-    req<{ ok: boolean; command: string; reply: string }>(
+  ban: (
+    room: string,
+    player_id: string | string[],
+    hours: number,
+    rooms: string[],
+    opts?: { reason?: string; merge_all?: boolean; scope?: "room" | "global" }
+  ) => {
+    const payload: Record<string, unknown> = {
+      hours,
+      rooms,
+      reason: opts?.reason || "",
+      merge_all: Boolean(opts?.merge_all),
+      scope: opts?.scope || (rooms.length > 1 ? "global" : "room"),
+    };
+    if (Array.isArray(player_id)) payload.player_ids = player_id;
+    else payload.player_id = player_id;
+    return req<{ ok: boolean; command: string; reply: string; persist?: BanSyncPersist }>(
       `/api/rooms/${encodeURIComponent(room)}/ban`,
-      { method: "POST", body: JSON.stringify({ player_id, hours, rooms }) }
-    ),
+      { method: "POST", body: JSON.stringify(payload) }
+    );
+  },
 
-  unban: (room: string, player_id: string, rooms: string[]) =>
-    req<{ ok: boolean; command: string; reply: string }>(
+  unban: (
+    room: string,
+    player_id: string | string[],
+    rooms: string[],
+    opts?: { merge_all?: boolean }
+  ) => {
+    const payload: Record<string, unknown> = {
+      rooms,
+      merge_all: Boolean(opts?.merge_all),
+    };
+    if (Array.isArray(player_id)) payload.player_ids = player_id;
+    else payload.player_id = player_id;
+    return req<{ ok: boolean; command: string; reply: string; persist?: BanSyncPersist }>(
       `/api/rooms/${encodeURIComponent(room)}/unban`,
-      { method: "POST", body: JSON.stringify({ player_id, rooms }) }
+      { method: "POST", body: JSON.stringify(payload) }
+    );
+  },
+
+  banSync: (
+    room: string,
+    payload: {
+      rooms: string[];
+      add_ids?: string[];
+      remove_ids?: string[];
+      hours?: number;
+      merge_all?: boolean;
+      reason?: string;
+    }
+  ) =>
+    req<{ ok: boolean; persist: BanSyncPersist }>(
+      `/api/rooms/${encodeURIComponent(room)}/ban-sync`,
+      { method: "POST", body: JSON.stringify(payload) }
     ),
 
   getBans: (room: string) =>
-    req<{ ok: boolean; room: string; bans: Record<string, string> }>(
+    req<{ ok: boolean; room: string; bans: Record<string, string>; details?: Record<string, BanDetail> }>(
       `/api/rooms/${encodeURIComponent(room)}/bans`
     ),
 
