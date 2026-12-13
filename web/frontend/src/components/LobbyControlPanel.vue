@@ -31,7 +31,7 @@ interface RconLine {
   ok: boolean;
 }
 
-const { currentRoom, lobbySideTab, mapsList, maps, can, toast, allUnits, ensureAllUnits } = useAppState();
+const { currentRoom, lobbySideTab, mapsList, maps, can, toast, allUnits, ensureAllUnits, roomPasswords, setLocalRoomPassword } = useAppState();
 
 const tabs = computed<Array<{ key: LobbySideTab; label: string; show: boolean }>>(() => {
   const c = currentRoom.value?.container;
@@ -137,7 +137,13 @@ async function applyField(f: GameFieldSpec) {
   busyVar.value = f.var;
   try {
     await api.applySetting(r.container, f.var, val);
-    toast(`已下发 setsvar ${f.var}`, "success");
+    if (f.var === "Password") {
+      const cleanPw = String(val ?? "").trim();
+      setLocalRoomPassword(r.container, cleanPw);
+      toast(cleanPw ? `已设置房间密码：${cleanPw}` : "已清除房间密码", "success");
+    } else {
+      toast(`已下发 setsvar ${f.var}`, "success");
+    }
   } catch (e: any) {
     toast(e?.message || `设置 ${f.label} 失败`, "error");
   } finally {
@@ -145,6 +151,22 @@ async function applyField(f: GameFieldSpec) {
   }
 }
 
+async function clearRoomPassword() {
+  const r = currentRoom.value;
+  if (!r) return;
+  values.Password = "";
+  const spec = GAME_FIELDS.find((x) => x.var === "Password");
+  if (spec) await applyField(spec);
+}
+
+async function copyCurrentPw(pw: string) {
+  try {
+    await navigator.clipboard.writeText(pw);
+    toast(`已复制房密：${pw}`, "success");
+  } catch {
+    toast(`当前房密：${pw}`, "info");
+  }
+}
 async function doRestart() {
   const r = currentRoom.value;
   if (!r) return;
@@ -236,6 +258,13 @@ async function sendCmd() {
   rconBusy.value = true;
   try {
     const res = await api.rcon(r.container, cmd);
+    const pwMatch = res.command.match(/^setsvar\s+password(?:\s+(.*))?$/i);
+    if (res.ok && pwMatch) {
+      let pw = (pwMatch[1] || "").trim();
+      if (pw.length >= 2 && pw.startsWith("[") && pw.endsWith("]")) pw = pw.slice(1, -1);
+      setLocalRoomPassword(r.container, pw);
+      values.Password = pw;
+    }
     history.value.unshift({
       id: lineId++,
       at: new Date().toLocaleTimeString("zh-CN"),
@@ -298,7 +327,8 @@ function formatEndTs(tsStr: string) {
 
 watch(
   () => currentRoom.value?.container,
-  () => {
+  (c) => {
+    values.Password = c ? roomPasswords.value[c] || "" : "";
     loadGuard();
     if (activeSubTab.value === "bans") loadBans();
   }
@@ -491,9 +521,10 @@ onMounted(async () => {
               <input
                 v-else
                 v-model="values[f.var]"
-                :type="f.secret ? 'password' : 'text'"
-                :placeholder="f.secret ? '留空取消密码' : '输入文本'"
+                type="text"
+                :placeholder="f.var === 'Password' ? '明文输入房密，留空清除' : '输入文本'"
                 class="flex-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink)] focus:outline-none"
+                :class="f.var === 'Password' ? 'font-mono' : ''"
               />
               <button
                 v-if="can('room_ops', currentRoom.container)"
@@ -504,6 +535,29 @@ onMounted(async () => {
               >
                 应用
               </button>
+            </div>
+            <div v-if="f.var === 'Password'" class="flex items-center justify-between gap-2 text-[11px] pt-0.5">
+              <span v-if="roomPasswords[currentRoom.container]" class="font-mono text-[var(--warn)] truncate">
+                当前房密：{{ roomPasswords[currentRoom.container] }}
+              </span>
+              <span v-else class="text-[var(--ink-3)]">当前未设置房密</span>
+              <div v-if="roomPasswords[currentRoom.container]" class="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  class="text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+                  @click="copyCurrentPw(roomPasswords[currentRoom.container])"
+                >
+                  复制
+                </button>
+                <button
+                  v-if="can('room_ops', currentRoom.container)"
+                  type="button"
+                  class="text-[var(--pact)] hover:opacity-80 cursor-pointer"
+                  @click="clearRoomPassword"
+                >
+                  清空
+                </button>
+              </div>
             </div>
           </div>
         </div>

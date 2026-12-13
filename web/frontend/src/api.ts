@@ -82,6 +82,7 @@ export const api = {
       seq: number;
       snapshot: Snapshot;
       maps: Record<string, string>;
+      room_passwords?: Record<string, string>;
       user: UserInfo | null;
     }>("/api/hello"),
 

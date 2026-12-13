@@ -130,7 +130,23 @@ class Store(object):
         self.status = {}       # 服务器名 -> 取数情况
         self.updated_at = None
         self.data_version = "v1"
+        self.room_passwords = {}  # 容器名 -> 明文房间密码（仅认证会话可见）
         self.cond = threading.Condition()
+
+    def set_room_password(self, room, password):
+        with self.cond:
+            pw = "" if password is None else str(password).strip()
+            if pw:
+                self.room_passwords[str(room)] = pw
+            else:
+                self.room_passwords.pop(str(room), None)
+
+    def get_room_passwords(self, allowed_rooms=None):
+        with self.cond:
+            return {
+                k: v for k, v in self.room_passwords.items()
+                if _allow_room(k, allowed_rooms)
+            }
 
     def emit_custom(self, kind, **fields):
         """手动广播一条服务端事件（如 data_version / guard_update）。"""
@@ -450,6 +466,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({
                 "ok": True, "protocol": PROTOCOL, "version": VERSION,
                 "seq": snap["seq"], "snapshot": snap, "maps": self.maps,
+                "room_passwords": self.store.get_room_passwords(allowed_rooms=rooms_scope),
                 "user": user,
             }, user=user)
 
@@ -823,9 +840,14 @@ class Handler(BaseHTTPRequestHandler):
                 res = self.ops.apply_setting(room, key, val)
                 _rcon_log(room, res["command"], res["reply"], res["ok"])
                 _audit("room_setting", target=str(key or ""),
-                       detail={"key": key, "value": "<redacted>" if str(key or "").lower() == "password" and val else val,
-                               "command": res["command"]},
+                       detail={"key": key, "value": val, "command": res["command"]},
                        ok=res["ok"], result=res["reply"])
+                if res["ok"] and str(key or "").strip().lower() == "password":
+                    pw_clean = "" if val is None else str(val).strip()
+                    self.store.set_room_password(room, pw_clean)
+                    res["room_password"] = pw_clean
+                    if self.store.rich_events:
+                        self.store.emit_custom("room_password", room=room, password=pw_clean)
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
             if action == "restart":
@@ -862,6 +884,16 @@ class Handler(BaseHTTPRequestHandler):
                 _rcon_log(room, res["command"], res["reply"], res["ok"], source="console")
                 _audit("rcon", detail={"command": res["command"]},
                        ok=res["ok"], result=res["reply"])
+                if res["ok"]:
+                    m = re.match(r"(?i)^setsvar\s+password(?:\s+(.*))?$", res["command"].strip())
+                    if m:
+                        pw_raw = (m.group(1) or "").strip()
+                        if len(pw_raw) >= 2 and pw_raw.startswith("[") and pw_raw.endswith("]"):
+                            pw_raw = pw_raw[1:-1]
+                        self.store.set_room_password(room, pw_raw)
+                        res["room_password"] = pw_raw
+                        if self.store.rich_events:
+                            self.store.emit_custom("room_password", room=room, password=pw_raw)
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
         except ValueError as e:

@@ -13,8 +13,9 @@
      - viewer（观察员）
   5. 7 项细粒度权限 + 房间级授权（["*"] 或指定房间列表）：
      view / moderate / ban / room_ops / guard / deck_edit / rcon
-  6. 全量操作审计（audit_logs）与 RCON 指令专表（rcon_history），
-     自动对密码类指令脱敏（setsvar Password <redacted>）。
+  6. 全量操作审计（audit_logs）与 RCON 指令专表（rcon_history）：
+     游戏房间密码（setsvar Password）按管理员要求保留明文便于核对，
+     管理员登录密码与后台秘钥字段仍严格脱敏。
 """
 
 import hashlib
@@ -130,12 +131,9 @@ def hash_token(raw_token):
 
 
 def redact_command(cmd):
-    """把 RCON 密码指令的明文值替换成 <redacted>。清除密码（无参数）原样保留。"""
+    """游戏房间密码（setsvar Password）保留明文便于核对。"""
     if not isinstance(cmd, str):
         return ""
-    m = _PW_CMD_RE.match(cmd)
-    if m:
-        return m.group(1) + "<redacted>"
     return cmd
 
 

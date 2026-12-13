@@ -333,12 +333,16 @@ function replaceSelectedUnit(u: DivisionUnit) {
   showReplaceList.value = false;
 }
 
-function deleteSelectedCard() {
-  if (selectedCardKey.value == null) return;
-  draftCards.value = draftCards.value.filter((c) => c.key !== selectedCardKey.value);
-  selectedCardKey.value = null;
+function deleteCardByKey(key: number) {
+  draftCards.value = draftCards.value.filter((c) => c.key !== key);
+  if (selectedCardKey.value === key) selectedCardKey.value = null;
   dirty.value = true;
   previewCode.value = "";
+}
+
+function deleteSelectedCard() {
+  if (selectedCardKey.value == null) return;
+  deleteCardByKey(selectedCardKey.value);
 }
 
 function addUnitIntoSlot(u: DivisionUnit) {
@@ -638,6 +642,15 @@ watch(
                   :text-only="textOnly"
                   fill
                 />
+                <button
+                  v-if="canEdit"
+                  type="button"
+                  class="absolute top-1.5 left-1.5 z-10 w-6 h-6 rounded-md bg-black/75 hover:bg-[var(--pact)] text-white/90 hover:text-white flex items-center justify-center transition cursor-pointer"
+                  title="快捷删卡"
+                  @click.stop="deleteCardByKey(card.key)"
+                >
+                  <X class="w-3.5 h-3.5" />
+                </button>
                 <span class="absolute top-1.5 right-1.5 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white tabular-nums">
                   {{ card.unit?.price ?? "-" }}
                 </span>
@@ -655,7 +668,8 @@ watch(
                 </span>
                 <span
                   v-if="bannedSet.has(card.uid) || (card.tid && bannedSet.has(card.tid))"
-                  class="absolute left-1.5 top-1.5 rounded bg-[var(--pact)] px-1.5 py-0.5 text-[10px] font-semibold text-white"
+                  class="absolute top-1.5 rounded bg-[var(--pact)] px-1.5 py-0.5 text-[10px] font-semibold text-white"
+                  :class="canEdit ? 'left-9' : 'left-1.5'"
                 >
                   禁卡
                 </span>

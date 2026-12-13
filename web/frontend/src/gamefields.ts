@@ -13,7 +13,7 @@ export interface GameFieldSpec {
 
 export const GAME_FIELDS: GameFieldSpec[] = [
   { var: "ServerName", label: "服务器名称", kind: "text", hint: "游戏大厅显示的房间名称", defaultVal: "" },
-  { var: "Password", label: "服务器密码", kind: "text", secret: true, hint: "留空代表取消密码（审计日志自动脱敏）", defaultVal: "" },
+  { var: "Password", label: "服务器密码", kind: "text", hint: "明文显示，留空代表取消房密（仅 RCON setsvar 生效）", defaultVal: "" },
   { var: "NbMaxPlayer", label: "最大玩家数", kind: "int", lo: 1, hi: 20, hint: "1 ~ 20 人", defaultVal: 20 },
   { var: "NbMinPlayer", label: "开局最小人数", kind: "int", lo: 1, hi: 20, hint: "不能高于最大玩家数", defaultVal: 2 },
   { var: "MaxTeamSize", label: "单队最大人数", kind: "int", lo: 1, hi: 20, hint: "实测高风险项，修改可能中断房间，请谨慎", risky: true, defaultVal: 10 },

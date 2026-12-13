@@ -98,6 +98,7 @@ const maps = ref<Record<string, string>>({});
 const mapsList = ref<MapItem[]>([]);
 const allUnits = ref<UnitBrief[]>([]);
 const divisions = ref<DivisionSummary[]>([]);
+const roomPasswords = ref<Record<string, string>>({});
 
 const toasts = reactive<ToastItem[]>([]);
 let toastSeq = 1;
@@ -199,6 +200,7 @@ async function fetchSnapshot() {
   const res = await api.hello();
   serverVersion.value = res.version || "0.2.0";
   maps.value = res.maps || {};
+  roomPasswords.value = res.room_passwords || {};
   state.value = { ...fromSnapshot(res.snapshot), log: state.value.log };
   if (!selectedRoomContainer.value) {
     const first = allRooms(state.value)[0];
@@ -211,11 +213,22 @@ async function fetchSnapshot() {
   lastHeartbeatAt.value = Date.now();
 }
 
+function setLocalRoomPassword(room: string, pw: string) {
+  const next = { ...roomPasswords.value };
+  const clean = (pw || "").trim();
+  if (clean) next[room] = clean;
+  else delete next[room];
+  roomPasswords.value = next;
+}
+
 function handleIncomingEvent(raw: string) {
   try {
     const ev = JSON.parse(raw) as Ev;
     lastHeartbeatAt.value = Date.now();
     if (ev.kind === "ping") return;
+    if (ev.kind === "room_password" && ev.room) {
+      setLocalRoomPassword(ev.room, ev.password || "");
+    }
     state.value = applyEvent(state.value, ev);
     if (ev.kind === "data_version") {
       toast(`游戏数据已热更新（${ev.data_version}），缓存已刷新`, "info");
@@ -288,6 +301,7 @@ function connectSSE() {
     "site_status",
     "guard_update",
     "data_version",
+    "room_password",
     "ping",
   ];
   for (const name of eventNames) {
@@ -417,6 +431,8 @@ export function useAppState() {
     mapsList,
     allUnits,
     divisions,
+    roomPasswords,
+    setLocalRoomPassword,
     toasts,
     isSuperAdmin,
     can,

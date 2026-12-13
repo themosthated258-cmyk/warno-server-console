@@ -8,6 +8,7 @@ import {
   EyeOff,
   Layers,
   List,
+  Lock,
   MoreHorizontal,
   Search,
   UserMinus,
@@ -21,7 +22,7 @@ const emit = defineEmits<{
   (e: "open-deck", payload: { room: string; player: Player }): void;
 }>();
 
-const { state, rooms, currentRoom, can, toast, maps, divisions, textOnly } = useAppState();
+const { state, rooms, currentRoom, can, toast, maps, divisions, textOnly, roomPasswords } = useAppState();
 const viewMode = ref<"coalition" | "table">("coalition");
 const hideEmpty = ref(false);
 const search = ref("");
@@ -205,6 +206,15 @@ async function submitBan() {
 function slotNo(idx: number) {
   return String(idx + 1).padStart(2, "0");
 }
+
+async function copyRoomPassword(pw: string) {
+  try {
+    await navigator.clipboard.writeText(pw);
+    toast(`已复制房间密码：${pw}`, "success");
+  } catch {
+    toast(`当前房间密码：${pw}`, "info");
+  }
+}
 </script>
 
 <template>
@@ -221,6 +231,16 @@ function slotNo(idx: number) {
             <span class="px-2 py-0.5 rounded-md bg-[var(--ok-soft)] text-[var(--ok)] text-xs font-medium">
               {{ currentRoom.phase || "大厅" }}
             </span>
+            <button
+              v-if="roomPasswords[currentRoom.container]"
+              type="button"
+              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--warn-soft)] text-[var(--warn)] text-xs font-mono font-medium cursor-pointer hover:opacity-85 transition"
+              title="点击复制当前房间密码"
+              @click="copyRoomPassword(roomPasswords[currentRoom.container])"
+            >
+              <Lock class="w-3 h-3" />
+              房密：{{ roomPasswords[currentRoom.container] }}
+            </button>
           </div>
           <div class="text-xs text-[var(--ink-2)]">
             当前地图：<span class="font-medium text-[var(--ink)]">{{ maps[currentRoom.map] || currentRoom.map }}</span>
@@ -371,8 +391,8 @@ function slotNo(idx: number) {
                     </div>
                   </div>
 
-                  <div class="flex items-center gap-2.5 shrink-0">
-                    <div class="text-right tabular-nums leading-tight">
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <div class="text-right tabular-nums leading-tight mr-1">
                       <div class="font-mono text-xs font-semibold text-[var(--ink)]">{{ p.elo ?? "—" }}</div>
                       <div class="font-mono text-[11px] text-[var(--ink-3)]">Lv.{{ p.level ?? "—" }}</div>
                     </div>
@@ -380,18 +400,41 @@ function slotNo(idx: number) {
                     <button
                       type="button"
                       class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] transition cursor-pointer"
+                      title="查看 / 修改卡组"
                       @click="emit('open-deck', { room: currentRoom.container, player: p })"
                     >
                       <Layers class="w-3.5 h-3.5" />卡组
                     </button>
 
+                    <button
+                      v-if="can('moderate', currentRoom.container)"
+                      type="button"
+                      :disabled="busyKey === `side-${p.id}`"
+                      class="surface-control rounded-lg hover:bg-[var(--nato-soft)] hover:text-[var(--nato)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
+                      title="一键跳边到华约"
+                      @click="doSwitchSide(p)"
+                    >
+                      <ArrowLeftRight class="w-3.5 h-3.5" />
+                    </button>
+
+                    <button
+                      v-if="can('ban', currentRoom.container)"
+                      type="button"
+                      class="surface-control rounded-lg hover:bg-[var(--pact-soft)] hover:text-[var(--pact)] p-1.5 text-[var(--ink-2)] transition cursor-pointer"
+                      title="一键封禁玩家"
+                      @click="openBan(p)"
+                    >
+                      <Ban class="w-3.5 h-3.5" />
+                    </button>
+
                     <div
-                      v-if="can('moderate', currentRoom.container) || can('ban', currentRoom.container)"
+                      v-if="can('moderate', currentRoom.container)"
                       class="relative"
                     >
                       <button
                         type="button"
                         class="surface-control rounded-lg hover:bg-[var(--bg-hover)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] transition cursor-pointer"
+                        title="更多操作（改名 / 踢出）"
                         @click.stop="toggleMenu(p.id)"
                       >
                         <MoreHorizontal class="w-4 h-4" />
@@ -403,16 +446,6 @@ function slotNo(idx: number) {
                         @click.stop
                       >
                         <button
-                          v-if="can('moderate', currentRoom.container)"
-                          type="button"
-                          :disabled="busyKey === `side-${p.id}`"
-                          class="w-full px-3 py-2 text-left text-xs text-[var(--ink)] hover:bg-[var(--bg-hover)] flex items-center gap-2 cursor-pointer"
-                          @click="doSwitchSide(p)"
-                        >
-                          <ArrowLeftRight class="w-3.5 h-3.5 text-[var(--ink-2)]" />切换阵营
-                        </button>
-                        <button
-                          v-if="can('moderate', currentRoom.container)"
                           type="button"
                           class="w-full px-3 py-2 text-left text-xs text-[var(--ink)] hover:bg-[var(--bg-hover)] flex items-center gap-2 cursor-pointer"
                           @click="openRename(p)"
@@ -420,21 +453,12 @@ function slotNo(idx: number) {
                           <Edit3 class="w-3.5 h-3.5 text-[var(--ink-2)]" />修改昵称
                         </button>
                         <button
-                          v-if="can('moderate', currentRoom.container)"
                           type="button"
                           :disabled="busyKey === `kick-${p.id}`"
                           class="w-full px-3 py-2 text-left text-xs text-[var(--warn)] hover:bg-[var(--bg-hover)] flex items-center gap-2 cursor-pointer"
                           @click="doKick(p)"
                         >
                           <UserMinus class="w-3.5 h-3.5" />踢出房间
-                        </button>
-                        <button
-                          v-if="can('ban', currentRoom.container)"
-                          type="button"
-                          class="w-full px-3 py-2 text-left text-xs text-[var(--pact)] hover:bg-[var(--bg-hover)] flex items-center gap-2 cursor-pointer"
-                          @click="openBan(p)"
-                        >
-                          <Ban class="w-3.5 h-3.5" />封禁玩家
                         </button>
                       </div>
                     </div>
@@ -501,8 +525,8 @@ function slotNo(idx: number) {
                     </div>
                   </div>
 
-                  <div class="flex items-center gap-2.5 shrink-0">
-                    <div class="text-right tabular-nums leading-tight">
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <div class="text-right tabular-nums leading-tight mr-1">
                       <div class="font-mono text-xs font-semibold text-[var(--ink)]">{{ p.elo ?? "—" }}</div>
                       <div class="font-mono text-[11px] text-[var(--ink-3)]">Lv.{{ p.level ?? "—" }}</div>
                     </div>
@@ -510,18 +534,41 @@ function slotNo(idx: number) {
                     <button
                       type="button"
                       class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] transition cursor-pointer"
+                      title="查看 / 修改卡组"
                       @click="emit('open-deck', { room: currentRoom.container, player: p })"
                     >
                       <Layers class="w-3.5 h-3.5" />卡组
                     </button>
 
+                    <button
+                      v-if="can('moderate', currentRoom.container)"
+                      type="button"
+                      :disabled="busyKey === `side-${p.id}`"
+                      class="surface-control rounded-lg hover:bg-[var(--nato-soft)] hover:text-[var(--nato)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
+                      title="一键跳边到华约"
+                      @click="doSwitchSide(p)"
+                    >
+                      <ArrowLeftRight class="w-3.5 h-3.5" />
+                    </button>
+
+                    <button
+                      v-if="can('ban', currentRoom.container)"
+                      type="button"
+                      class="surface-control rounded-lg hover:bg-[var(--pact-soft)] hover:text-[var(--pact)] p-1.5 text-[var(--ink-2)] transition cursor-pointer"
+                      title="一键封禁玩家"
+                      @click="openBan(p)"
+                    >
+                      <Ban class="w-3.5 h-3.5" />
+                    </button>
+
                     <div
-                      v-if="can('moderate', currentRoom.container) || can('ban', currentRoom.container)"
+                      v-if="can('moderate', currentRoom.container)"
                       class="relative"
                     >
                       <button
                         type="button"
                         class="surface-control rounded-lg hover:bg-[var(--bg-hover)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] transition cursor-pointer"
+                        title="更多操作（改名 / 踢出）"
                         @click.stop="toggleMenu(p.id)"
                       >
                         <MoreHorizontal class="w-4 h-4" />
@@ -533,16 +580,6 @@ function slotNo(idx: number) {
                         @click.stop
                       >
                         <button
-                          v-if="can('moderate', currentRoom.container)"
-                          type="button"
-                          :disabled="busyKey === `side-${p.id}`"
-                          class="w-full px-3 py-2 text-left text-xs text-[var(--ink)] hover:bg-[var(--bg-hover)] flex items-center gap-2 cursor-pointer"
-                          @click="doSwitchSide(p)"
-                        >
-                          <ArrowLeftRight class="w-3.5 h-3.5 text-[var(--ink-2)]" />切换阵营
-                        </button>
-                        <button
-                          v-if="can('moderate', currentRoom.container)"
                           type="button"
                           class="w-full px-3 py-2 text-left text-xs text-[var(--ink)] hover:bg-[var(--bg-hover)] flex items-center gap-2 cursor-pointer"
                           @click="openRename(p)"
@@ -550,21 +587,12 @@ function slotNo(idx: number) {
                           <Edit3 class="w-3.5 h-3.5 text-[var(--ink-2)]" />修改昵称
                         </button>
                         <button
-                          v-if="can('moderate', currentRoom.container)"
                           type="button"
                           :disabled="busyKey === `kick-${p.id}`"
                           class="w-full px-3 py-2 text-left text-xs text-[var(--warn)] hover:bg-[var(--bg-hover)] flex items-center gap-2 cursor-pointer"
                           @click="doKick(p)"
                         >
                           <UserMinus class="w-3.5 h-3.5" />踢出房间
-                        </button>
-                        <button
-                          v-if="can('ban', currentRoom.container)"
-                          type="button"
-                          class="w-full px-3 py-2 text-left text-xs text-[var(--pact)] hover:bg-[var(--bg-hover)] flex items-center gap-2 cursor-pointer"
-                          @click="openBan(p)"
-                        >
-                          <Ban class="w-3.5 h-3.5" />封禁玩家
                         </button>
                       </div>
                     </div>

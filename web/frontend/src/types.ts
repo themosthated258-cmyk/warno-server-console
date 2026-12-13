@@ -94,6 +94,7 @@ export interface Ev {
   enabled?: boolean;
   banned?: GuardUnit[];
   data_version?: string;
+  password?: string;
 }
 
 export interface MapItem {

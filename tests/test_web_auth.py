@@ -113,7 +113,7 @@ class TestAuthDB(unittest.TestCase):
 
         rcon_rows = self.db.query_rcon_history()
         self.assertEqual(len(rcon_rows), 2)
-        self.assertEqual(rcon_rows[1]["command"], "setsvar Password <redacted>")
+        self.assertEqual(rcon_rows[1]["command"], "setsvar Password mySecret123")
         self.assertEqual(rcon_rows[0]["command"], "setsvar Password")
 
         # 按操作账号过滤 RCON 历史
@@ -124,7 +124,7 @@ class TestAuthDB(unittest.TestCase):
         audit_rows = self.db.query_audit(action="room_setting")
         self.assertEqual(len(audit_rows), 1)
         self.assertEqual(audit_rows[0]["detail"]["password"], "<redacted>")
-        self.assertEqual(audit_rows[0]["detail"]["command"], "setsvar Password <redacted>")
+        self.assertEqual(audit_rows[0]["detail"]["command"], "setsvar Password abc")
 
 
 class TestRconPolicyAndGuardRescan(unittest.TestCase):

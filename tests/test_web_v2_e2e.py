@@ -241,14 +241,16 @@ class TestWebV2EndToEnd(unittest.TestCase):
         self.assertEqual(got["deck_code"], edited)
         self.assertEqual(got["parsed"]["cards"][0]["xp"], 3)
 
-        # 5. 检查 RCON 历史：归属账号=2779304136、密码已脱敏、包含 guard 与 deck_edit 来源
+        # 5. 检查 RCON 历史：归属账号=2779304136、房密明文可见、包含 guard 与 deck_edit 来源
         st, _, hist = owner.req("GET", "/api/admin/rcon-history?username=2779304136")
         self.assertEqual(st, 200)
         cmds = [it["command"] for it in hist["items"]]
         sources = {it["source"] for it in hist["items"]}
-        self.assertIn("setsvar Password <redacted>", cmds)
-        self.assertNotIn("RoomPass999", json.dumps(hist))
+        self.assertIn("setsvar Password RoomPass999", cmds)
         self.assertTrue({"action", "guard", "deck_edit"}.issubset(sources))
+        st, _, hello_res = owner.req("GET", "/api/hello")
+        self.assertEqual(st, 200)
+        self.assertEqual(hello_res["room_passwords"].get("warno-server1"), "RoomPass999")
 
         # 6. 检查流量计量已真实累计
         st, _, traf = owner.req("GET", "/api/admin/traffic")
