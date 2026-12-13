@@ -256,6 +256,28 @@ class TestAuthDbProfilesAndBanRecords(unittest.TestCase):
         import time
         self.assertLessEqual(int(time.time()) + int(parts[2]) * 3600, R.MAX_BAN_TS + 3600)
 
+    def test_change_own_password_keeps_current_and_revokes_other_sessions(self):
+        self.db.create_user("mod1", "OldPass#123", role="moderator")
+        s1 = self.db.authenticate("mod1", "OldPass#123", ip="1.1.1.1")
+        s2 = self.db.authenticate("mod1", "OldPass#123", ip="2.2.2.2")
+        self.assertTrue(s1["ok"] and s2["ok"])
+
+        with self.assertRaises(PermissionError):
+            self.db.change_own_password("mod1", "WrongPass", "NewPass#456", keep_token=s1["token"])
+        with self.assertRaises(ValueError):
+            self.db.change_own_password("mod1", "OldPass#123", "OldPass#123", keep_token=s1["token"])
+        with self.assertRaises(ValueError):
+            self.db.change_own_password("mod1", "OldPass#123", "short", keep_token=s1["token"])
+
+        revoked = self.db.change_own_password("mod1", "OldPass#123", "NewPass#456", keep_token=s1["token"])
+        self.assertEqual(revoked, 1)
+        # 当前会话保留，其他设备会话已吊销
+        self.assertIsNotNone(self.db.verify_session(s1["token"]))
+        self.assertIsNone(self.db.verify_session(s2["token"]))
+        # 旧密码失效，新密码生效
+        self.assertFalse(self.db.authenticate("mod1", "OldPass#123", ip="3.3.3.3")["ok"])
+        self.assertTrue(self.db.authenticate("mod1", "NewPass#456", ip="3.3.3.3")["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

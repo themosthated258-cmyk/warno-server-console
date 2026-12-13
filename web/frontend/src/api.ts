@@ -76,6 +76,11 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
   logout: () => req<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
+  changePassword: (old_password: string, new_password: string) =>
+    req<{ ok: boolean; revoked_other_sessions: number }>("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ old_password, new_password }),
+    }),
 
   hello: () =>
     req<{

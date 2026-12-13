@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import {
   Check,
   ChevronDown,
+  KeyRound,
   LayoutGrid,
   Loader2,
   LogOut,
@@ -14,6 +15,8 @@ import {
   Type,
   X,
 } from "lucide-vue-next";
+import ChangePasswordModal from "./components/ChangePasswordModal.vue";
+import ConfirmModal from "./components/ConfirmModal.vue";
 import DeckDrawerModal from "./components/DeckDrawerModal.vue";
 import LoginView from "./components/LoginView.vue";
 import ToastStack from "./components/ToastStack.vue";
@@ -49,6 +52,7 @@ const {
 } = useAppState();
 
 const deckModal = ref<{ room: string; player: Player } | null>(null);
+const pwModalOpen = ref(false);
 const refreshing = ref(false);
 const roomMenuOpen = ref(false);
 const roomFilter = ref("");
@@ -345,15 +349,25 @@ onUnmounted(() => {
             <RefreshCw class="w-4 h-4" :class="refreshing ? 'animate-spin' : ''" />
           </button>
 
-          <div v-if="user" class="hidden sm:flex items-center gap-2 pl-2 border-l border-[var(--border)]">
-            <div class="text-right leading-tight">
+          <div v-if="user" class="flex items-center gap-1 sm:gap-2 pl-2 border-l border-[var(--border)]">
+            <div class="hidden sm:block text-right leading-tight">
               <div class="text-xs font-medium text-[var(--ink)] max-w-[96px] truncate">{{ user.display_name || user.username }}</div>
               <div class="text-[11px] text-[var(--ink-3)]">{{ roleLabels[user.role] || user.role }}</div>
             </div>
             <button
               type="button"
+              class="rounded-lg p-1.5 text-[var(--ink-3)] hover:text-[var(--ink)] hover:bg-[var(--bg-subtle)] cursor-pointer transition"
+              title="修改登录密码"
+              aria-label="修改登录密码"
+              @click="pwModalOpen = true"
+            >
+              <KeyRound class="w-4 h-4" />
+            </button>
+            <button
+              type="button"
               class="rounded-lg p-1.5 text-[var(--ink-3)] hover:text-[var(--pact)] hover:bg-[var(--bg-subtle)] cursor-pointer transition"
               title="退出登录"
+              aria-label="退出登录"
               @click="logout"
             >
               <LogOut class="w-4 h-4" />
@@ -379,6 +393,8 @@ onUnmounted(() => {
       </main>
     </div>
 
+    <ChangePasswordModal :open="pwModalOpen" @close="pwModalOpen = false" />
+    <ConfirmModal />
     <ToastStack />
   </div>
 </template>

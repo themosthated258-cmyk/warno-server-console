@@ -19,8 +19,17 @@ export interface ToastItem {
   type: "success" | "error" | "info";
 }
 
+export interface ConfirmOptions {
+  title?: string;
+  message: string;
+  confirmText?: string;
+  cancelText?: string;
+  danger?: boolean;
+}
+
 export type NavTab = "rooms" | "players" | "maps" | "settings" | "guard" | "rcon" | "admin";
 export type LobbySideTab = "maps" | "settings" | "guard" | "rcon" | "bans";
+export type MobileLobbyPane = "lobby" | "panel";
 export type ThemeMode = "light" | "dark";
 
 const ROLE_LABELS_DEFAULT: Record<RoleKey, string> = {
@@ -75,6 +84,7 @@ const roleDefaults = ref<Record<RoleKey, PermKey[]>>(ROLE_DEFAULTS_FALLBACK);
 
 const activeTab = ref<NavTab>("rooms");
 const lobbySideTab = ref<LobbySideTab>("maps");
+const mobileLobbyPane = ref<MobileLobbyPane>("lobby");
 const selectedRoomContainer = ref<string>("");
 const pendingPlayerFocus = ref<string>("");
 const textOnly = ref<boolean>(
@@ -104,6 +114,26 @@ const rconLogsByRoom = ref<Record<string, RoomRconItem[]>>({});
 
 const toasts = reactive<ToastItem[]>([]);
 let toastSeq = 1;
+
+const confirmDialog = ref<(ConfirmOptions & { resolve: (ok: boolean) => void }) | null>(null);
+
+function askConfirm(opts: string | ConfirmOptions): Promise<boolean> {
+  if (confirmDialog.value) {
+    confirmDialog.value.resolve(false);
+    confirmDialog.value = null;
+  }
+  const normalized: ConfirmOptions = typeof opts === "string" ? { message: opts } : opts;
+  return new Promise<boolean>((resolve) => {
+    confirmDialog.value = { ...normalized, resolve };
+  });
+}
+
+function resolveConfirm(ok: boolean) {
+  const cur = confirmDialog.value;
+  if (!cur) return;
+  confirmDialog.value = null;
+  cur.resolve(ok);
+}
 
 let es: EventSource | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -184,10 +214,13 @@ function selectRoom(container: string, tab?: NavTab, focusPlayer?: string) {
   }
   if (tab === "maps" || tab === "settings" || tab === "guard" || tab === "rcon") {
     lobbySideTab.value = tab;
+    mobileLobbyPane.value = "panel";
     activeTab.value = "players";
   } else if (tab) {
+    mobileLobbyPane.value = "lobby";
     activeTab.value = tab;
   } else {
+    mobileLobbyPane.value = "lobby";
     activeTab.value = "players";
   }
 }
@@ -484,6 +517,7 @@ export function useAppState() {
     roleDefaults,
     activeTab,
     lobbySideTab,
+    mobileLobbyPane,
     selectedRoomContainer,
     pendingPlayerFocus,
     currentRoom,
@@ -505,6 +539,9 @@ export function useAppState() {
     loadRoomRconHistory,
     appendRoomRconLog,
     toasts,
+    confirmDialog,
+    askConfirm,
+    resolveConfirm,
     isSuperAdmin,
     can,
     toast,

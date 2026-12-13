@@ -5,7 +5,7 @@ import { api } from "../api";
 import { GAME_FIELDS, type GameFieldSpec } from "../gamefields";
 import { useAppState } from "../composables/useAppState";
 
-const { currentRoom, can, toast } = useAppState();
+const { currentRoom, roomDisplayName, can, toast, askConfirm } = useAppState();
 
 const values = reactive<Record<string, string | number>>(
   Object.fromEntries(GAME_FIELDS.map((f) => [f.var, f.defaultVal]))
@@ -24,7 +24,15 @@ async function applyField(f: GameFieldSpec) {
       return;
     }
   }
-  if (f.risky && !confirm(`「${f.label}」属于实测高风险设置，改错可能导致房间中断，确定继续吗？`)) {
+  if (
+    f.risky &&
+    !(await askConfirm({
+      title: "高风险房间参数",
+      message: `「${f.label}」属于实测高风险设置，改错可能导致房间中断，确定继续下发吗？`,
+      confirmText: "继续下发",
+      danger: true,
+    }))
+  ) {
     return;
   }
   busyVar.value = f.var;
@@ -41,11 +49,20 @@ async function applyField(f: GameFieldSpec) {
 async function doRestart() {
   const r = currentRoom.value;
   if (!r) return;
-  if (!confirm(`确定要重启房间 ${r.container} 吗？当前房内玩家会断开连接。`)) return;
+  if (
+    !(await askConfirm({
+      title: "重启房间",
+      message: `确定要重启房间「${roomDisplayName(r.container)}」吗？当前房内玩家会断开连接。`,
+      confirmText: "确认重启",
+      danger: true,
+    }))
+  ) {
+    return;
+  }
   restarting.value = true;
   try {
     await api.restartRoom(r.container);
-    toast(`已向 ${r.container} 发送重启指令`, "success");
+    toast(`已向 ${roomDisplayName(r.container)} 发送重启指令`, "success");
   } catch (e: any) {
     toast(e?.message || "重启房间失败", "error");
   } finally {

@@ -37,7 +37,7 @@ const emit = defineEmits<{
   (e: "close"): void;
 }>();
 
-const { state, divisions, can, toast, textOnly, ensureAllUnits, allUnits } = useAppState();
+const { state, divisions, can, toast, askConfirm, textOnly, ensureAllUnits, allUnits } = useAppState();
 
 const CATEGORY_ORDER = ["Logistic", "Infantry", "Art", "Tanks", "Recons", "DCA", "Helis", "Planes"] as const;
 const CATEGORY_LABELS: Record<string, string> = {
@@ -272,7 +272,12 @@ async function onSwitchDivision(newDivId: number) {
   if (newDivId === draftDivision.value) return;
   if (
     draftCards.value.length > 0 &&
-    !confirm("切换师将清空当前卡槽，确定切换到新师并加载该师全部格子与单位池吗？")
+    !(await askConfirm({
+      title: "切换师将清空当前卡槽",
+      message: "确定切换到新师并加载该师全部格子与单位池吗？当前未推送的改动将被清空。",
+      confirmText: "确认切换",
+      danger: true,
+    }))
   ) {
     return;
   }
@@ -546,7 +551,15 @@ async function pushPastedCodeDirect() {
       pasteError.value = dec.error || "卡组代码解析失败，拒绝推送";
       return;
     }
-    if (dec.hits > 0 && !confirm(`该卡组命中当前房卡组保安黑名单 ${dec.hits} 处，仍要直接推送给玩家吗？`)) {
+    if (
+      dec.hits > 0 &&
+      !(await askConfirm({
+        title: "卡组命中保安黑名单",
+        message: `该卡组命中当前房卡组保安黑名单 ${dec.hits} 处，仍要直接推送给玩家吗？`,
+        confirmText: "仍要推送",
+        danger: true,
+      }))
+    ) {
       return;
     }
     await api.pushDeck(props.room, props.player.id, code);

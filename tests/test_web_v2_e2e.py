@@ -657,6 +657,45 @@ class TestWebV2EndToEnd(unittest.TestCase):
         finally:
             ag.settings_dir = old_dir
 
+    def test_self_service_change_password_e2e(self):
+        # 1. 创建普通观察员账号并用两台设备同时登录
+        self.db.create_user("viewer1", "InitPass#1", role="viewer")
+        dev1 = _Client(self.port)
+        dev2 = _Client(self.port)
+        st1, _, _ = dev1.req("POST", "/api/auth/login", {"username": "viewer1", "password": "InitPass#1"})
+        st2, _, _ = dev2.req("POST", "/api/auth/login", {"username": "viewer1", "password": "InitPass#1"})
+        self.assertEqual((st1, st2), (200, 200))
+
+        # 2. 旧密码错误返回 400（绝不返回 401 以免误踢当前登录态）
+        st_bad, _, body_bad = dev1.req("POST", "/api/auth/change-password", {
+            "old_password": "WrongPassword",
+            "new_password": "NewPass#999",
+        })
+        self.assertEqual(st_bad, 400)
+        self.assertFalse(body_bad["ok"])
+
+        # 3. 正确改密：当前设备继续有效，另一台设备会话被吊销
+        st_ok, _, body_ok = dev1.req("POST", "/api/auth/change-password", {
+            "old_password": "InitPass#1",
+            "new_password": "NewPass#999",
+        })
+        self.assertEqual(st_ok, 200)
+        self.assertTrue(body_ok["ok"])
+        self.assertEqual(body_ok["revoked_other_sessions"], 1)
+
+        st_d1, _, _ = dev1.req("GET", "/api/hello")
+        st_d2, _, _ = dev2.req("GET", "/api/hello")
+        self.assertEqual(st_d1, 200)
+        self.assertEqual(st_d2, 401)
+
+        # 4. 审计日志有记录且绝不泄露明文密码
+        logs = self.db.query_audit(username="viewer1", limit=10)
+        cp_logs = [x for x in logs if x["action"] == "change_password" and x["ok"]]
+        self.assertTrue(cp_logs)
+        raw_dump = json.dumps(logs, ensure_ascii=False)
+        self.assertNotIn("InitPass#1", raw_dump)
+        self.assertNotIn("NewPass#999", raw_dump)
+
 
 if __name__ == "__main__":
     unittest.main()

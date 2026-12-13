@@ -796,6 +796,37 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True}, 200,
                               extra={"Set-Cookie": self._set_cookie_header("", clear=True)})
 
+        if path == "/api/auth/change-password":
+            if self.auth_db is None:
+                return self._json({"ok": False, "error": "未启用认证模块"}, 400)
+            user, err = self._require_auth()
+            if err:
+                return
+            body, jerr = self._read_json()
+            if jerr:
+                return self._json({"ok": False, "error": jerr[0]}, jerr[1], user=user)
+            try:
+                revoked = self.auth_db.change_own_password(
+                    user["username"],
+                    body.get("old_password"),
+                    body.get("new_password"),
+                    keep_token=self._cookie_token(),
+                )
+            except (PermissionError, ValueError) as e:
+                self.auth_db.log_audit(
+                    user["username"], user["role"], self._client_ip(),
+                    "change_password", target=user["username"],
+                    ok=False, result=str(e),
+                )
+                return self._json({"ok": False, "error": str(e)}, 400, user=user)
+            self.auth_db.log_audit(
+                user["username"], user["role"], self._client_ip(),
+                "change_password", target=user["username"],
+                detail={"revoked_other_sessions": revoked},
+                ok=True, result="自助改密成功",
+            )
+            return self._json({"ok": True, "revoked_other_sessions": revoked}, 200, user=user)
+
         # ---- 超级管理员创建账号 ----
         if path == "/api/admin/users":
             user, err = self._require_auth("superadmin")

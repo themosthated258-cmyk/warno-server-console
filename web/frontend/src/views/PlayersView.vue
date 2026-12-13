@@ -12,8 +12,10 @@ import {
   Lock,
   RotateCcw,
   Search,
+  Sliders,
   UserCog,
   UserMinus,
+  Users,
   X,
 } from "lucide-vue-next";
 import { api } from "../api";
@@ -33,8 +35,11 @@ const {
   currentRoom,
   roomDisplayName,
   pendingPlayerFocus,
+  lobbySideTab,
+  mobileLobbyPane,
   can,
   toast,
+  askConfirm,
   maps,
   divisions,
   textOnly,
@@ -183,10 +188,27 @@ async function copyText(val: string, label: string) {
   }
 }
 
+const SIDE_TAB_LABELS: Record<string, string> = {
+  maps: "地图",
+  settings: "参数",
+  guard: "保安",
+  rcon: "RCON",
+  bans: "封禁",
+};
+
 async function doKick(p: Player) {
   const r = currentRoom.value;
   if (!r) return;
-  if (!confirm(`确定将玩家「${p.name}」(#${p.id}) 踢出房间「${roomDisplayName(r.container)}」吗？`)) return;
+  if (
+    !(await askConfirm({
+      title: "踢出玩家",
+      message: `确定将玩家「${p.name}」(#${p.id}) 踢出房间「${roomDisplayName(r.container)}」吗？`,
+      confirmText: "确认踢出",
+      danger: true,
+    }))
+  ) {
+    return;
+  }
   busyKey.value = `kick-${p.id}`;
   try {
     await api.kick(r.container, p.id);
@@ -320,7 +342,16 @@ async function batchKick() {
   const r = currentRoom.value;
   const list = selectedPlayers.value;
   if (!r || !list.length) return;
-  if (!confirm(`确定要将选中的 ${list.length} 名玩家全部踢出房间「${roomDisplayName(r.container)}」吗？`)) return;
+  if (
+    !(await askConfirm({
+      title: "批量踢出玩家",
+      message: `确定要将选中的 ${list.length} 名玩家全部踢出房间「${roomDisplayName(r.container)}」吗？`,
+      confirmText: `踢出 ${list.length} 人`,
+      danger: true,
+    }))
+  ) {
+    return;
+  }
   busyKey.value = "batch-kick";
   let okCount = 0;
   try {
@@ -466,9 +497,36 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="currentRoom" class="grid grid-cols-1 xl:grid-cols-[1fr_380px] gap-5 items-start">
-    <!-- 左侧主区：WARNO 10v10 战局大厅 -->
-    <div class="space-y-4 min-w-0">
+  <div v-if="currentRoom" class="space-y-4">
+    <!-- 窄屏/手机端专用：顶部一排分段切换「玩家大厅 / 房控面板」，桌面 xl+ 维持左右并排 -->
+    <div class="xl:hidden segmented-track grid grid-cols-2 gap-1">
+      <button
+        type="button"
+        class="segmented-item inline-flex items-center justify-center gap-1.5 py-2 text-xs font-medium cursor-pointer"
+        :class="mobileLobbyPane === 'lobby' ? 'segmented-item-active' : ''"
+        @click="mobileLobbyPane = 'lobby'"
+      >
+        <Users class="w-3.5 h-3.5" />
+        <span>玩家大厅</span>
+        <span class="font-mono text-[11px] opacity-75 tabular-nums">
+          {{ currentRoom.players_online }}/{{ currentRoom.players_max || 20 }}
+        </span>
+      </button>
+      <button
+        type="button"
+        class="segmented-item inline-flex items-center justify-center gap-1.5 py-2 text-xs font-medium cursor-pointer"
+        :class="mobileLobbyPane === 'panel' ? 'segmented-item-active' : ''"
+        @click="mobileLobbyPane = 'panel'"
+      >
+        <Sliders class="w-3.5 h-3.5" />
+        <span>房控面板</span>
+        <span class="text-[11px] opacity-75">· {{ SIDE_TAB_LABELS[lobbySideTab] || "控制" }}</span>
+      </button>
+    </div>
+
+    <div class="grid grid-cols-1 xl:grid-cols-[1fr_380px] gap-5 items-start">
+      <!-- 左侧主区：WARNO 10v10 战局大厅 -->
+      <div class="space-y-4 min-w-0" :class="mobileLobbyPane === 'lobby' ? 'block' : 'hidden xl:block'">
       <!-- 大厅战局横幅（房名 / 地图 / NATO vs PACT 均分天平） -->
       <div class="surface-card rounded-2xl p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4">
         <div class="space-y-1 min-w-0">
@@ -1245,7 +1303,10 @@ onUnmounted(() => {
     </div>
 
     <!-- 右侧常驻：游戏大厅控制面板 -->
-    <LobbyControlPanel />
+    <div :class="mobileLobbyPane === 'panel' ? 'block' : 'hidden xl:block'">
+      <LobbyControlPanel />
+    </div>
+    </div>
 
     <!-- 改名弹窗（含原始名字展示 & 一键还原原名） -->
     <div

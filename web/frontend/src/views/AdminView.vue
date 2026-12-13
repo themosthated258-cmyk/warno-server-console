@@ -6,7 +6,7 @@ import { useAppState } from "../composables/useAppState";
 import { formatBytes } from "../model";
 import type { AuditLogItem, PermKey, RconHistoryItem, RoleKey, TrafficSnapshot, UserInfo } from "../types";
 
-const { rooms, roomDisplayName, roleLabels, permLabels, roleDefaults, toast } = useAppState();
+const { rooms, roomDisplayName, roleLabels, permLabels, roleDefaults, toast, askConfirm } = useAppState();
 
 const subTab = ref<"users" | "audit" | "traffic">("users");
 
@@ -158,7 +158,16 @@ async function saveUser() {
 }
 
 async function removeUser(username: string) {
-  if (!confirm(`确定删除账号「${username}」吗？该账号会话将立即吊销。`)) return;
+  if (
+    !(await askConfirm({
+      title: "删除管理账号",
+      message: `确定删除账号「${username}」吗？该账号的所有在线会话将立即吊销。`,
+      confirmText: "删除账号",
+      danger: true,
+    }))
+  ) {
+    return;
+  }
   try {
     await api.deleteUser(username);
     toast(`已删除账号 ${username}`, "success");

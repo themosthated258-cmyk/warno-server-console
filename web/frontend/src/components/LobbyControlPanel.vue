@@ -35,6 +35,7 @@ const {
   maps,
   can,
   toast,
+  askConfirm,
   allUnits,
   ensureAllUnits,
   roomPasswords,
@@ -161,7 +162,17 @@ async function applyField(f: GameFieldSpec) {
       return;
     }
   }
-  if (f.risky && !confirm(`「${f.label}」属于实测高风险设置，改错可能导致房间中断，确定继续吗？`)) return;
+  if (
+    f.risky &&
+    !(await askConfirm({
+      title: "高风险房间参数",
+      message: `「${f.label}」属于实测高风险设置，改错可能导致房间中断，确定继续下发吗？`,
+      confirmText: "继续下发",
+      danger: true,
+    }))
+  ) {
+    return;
+  }
   busyVar.value = f.var;
   try {
     await api.applySetting(r.container, f.var, val);
@@ -198,7 +209,16 @@ async function copyCurrentPw(pw: string) {
 async function doRestart() {
   const r = currentRoom.value;
   if (!r) return;
-  if (!confirm(`确定要重启房间「${roomDisplayName(r.container)}」吗？当前房内玩家会断开连接。`)) return;
+  if (
+    !(await askConfirm({
+      title: "重启房间",
+      message: `确定要重启房间「${roomDisplayName(r.container)}」吗？当前房内玩家会断开连接。`,
+      confirmText: "确认重启",
+      danger: true,
+    }))
+  ) {
+    return;
+  }
   restarting.value = true;
   try {
     await api.restartRoom(r.container);
@@ -476,7 +496,15 @@ async function doBanSyncAll() {
   if (!r) return;
   const targetRooms = rooms.value.filter((rm) => can("ban", rm.container)).map((rm) => rm.container);
   if (!targetRooms.length) return;
-  if (!confirm(`确定读取这 ${targetRooms.length} 个房间的封禁名单、清理过期/溢出/注释并全量重写对齐吗？`)) return;
+  if (
+    !(await askConfirm({
+      title: "全服封禁名单合并重写",
+      message: `确定读取这 ${targetRooms.length} 个房间的封禁名单、清理过期/溢出/注释并全量重写对齐吗？`,
+      confirmText: "开始合并重写",
+    }))
+  ) {
+    return;
+  }
   banSyncBusy.value = true;
   try {
     const res = await api.banSync(r.container, { rooms: targetRooms, merge_all: true });

@@ -607,6 +607,45 @@ class AuthDB(object):
             )
             self._conn.commit()
 
+    def change_own_password(self, username, old_password, new_password, keep_token=None):
+        """已登录用户自助修改本人密码：核验旧密码，保留当前会话并吊销其他设备会话。
+
+        返回被吊销的其他设备会话数量。
+        """
+        if not isinstance(old_password, str) or not old_password:
+            raise PermissionError("请输入当前密码")
+        if not isinstance(new_password, str) or not new_password:
+            raise ValueError("请输入新密码")
+        if new_password == old_password:
+            raise ValueError("新密码不能与当前密码相同")
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT pw_hash, enabled FROM users WHERE username=?", (username,)
+            ).fetchone()
+            if row is None or not row["enabled"]:
+                raise PermissionError("账号不存在或已停用")
+            if not verify_password(old_password, row["pw_hash"]):
+                raise PermissionError("当前密码不正确")
+            new_hash = hash_password(new_password)
+            now = time.time()
+            self._conn.execute(
+                "UPDATE users SET pw_hash=?, updated_at=? WHERE username=?",
+                (new_hash, now, username),
+            )
+            if keep_token:
+                cur = self._conn.execute(
+                    "UPDATE sessions SET revoked=1 WHERE username=? AND revoked=0 AND token_hash<>?",
+                    (username, hash_token(keep_token)),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE sessions SET revoked=1 WHERE username=? AND revoked=0",
+                    (username,),
+                )
+            revoked = int(cur.rowcount or 0)
+            self._conn.commit()
+            return revoked
+
     # ---------------- 权限判定 ----------------
     @staticmethod
     def can(user, perm, room=None):
