@@ -570,14 +570,13 @@ con.py 等）已正式退役并作为历史资产冻结在本仓库内，不再�
   1. 新增受 Git 跟踪的 `meta/maps_pool.json`（151 张官方中英文地图），`load_maps_list()` 改为三级回退：`data/maps_pool.json` → `meta/maps_pool.json` → `meta/maps.json`。
   2. VPS1 线上已补齐 `meta/` 与 `data/` 两处地图池，实测 `/api/hello` 返回 `maps` 151 条。
 
-### BUG-036 有时打开玩家卡组提示「玩家没配置卡组」（2026-12-13 20:45 实测发现 · **P1 · 状态：fixed @ `bed6144`**）
-- **现象**：房间里在线玩家点开卡组界面时，偶发提示「玩家没配置卡组」。
-- **已查实根因**：
-  1. 实机日志（`warno-server3` / `warno-server5`）证实：玩家进房时会先发一行空的 `setpvar <id> PlayerDeckContent `，间隔数百毫秒才发带卡组码的第二行。
-  2. 管理员通过 RCON 推送 `setpvar <id> PlayerDeckContent <code...>` 后，若游戏服未即时回显 `Client <id> variable PlayerDeckContent set to "..."`，采集器不会同步更新内存里的 `p["deck"]`。
-- **修复与上线结果**：
+### BUG-036 有时打开玩家卡组提示 404 /「玩家没配置卡组」（2026-12-13 20:45 发现 · `bed6144` 部分修复 · **22:23 实测复现 404 · 状态：reopened / open**）
+- **最新实测现象（2026-12-13 22:23）**：上线 `v0.3.1` 后依然会出现「玩家卡组无法读取，**404**」，随后界面显示「该玩家没有配置卡组」。
+- **此前已做改动（`bed6144`）**：
   1. 采集器 `v0.2.2` 对 `client_req` / `rcon_cmd` 里的非空 `PlayerDeckContent` 立即同步解析，且刚写入有效卡组 10 秒内的空包不覆盖，真正离房才清空。
   2. `DeckDrawerModal.vue` 空态支持 1.2 秒静默自动重试 + 「重新读取」手动按钮。
+- **新线索（关键：出现 HTTP 404！）**：
+  - 重点排查 **`room_id = site/container` 经 Nginx 反代 / 前端 `encodeURIComponent` 后在 `/api/rooms/<room>/players/<pid>/deck` 路由拆分失败返回 404**，以及采集器 `GET /state` / 玩家离线瞬态导致找不到玩家返回 404 的分支（与 `BUG-041` 推送卡组高度疑似同源或相邻路由问题，待额度刷新后一并排查）。
 
 ### BUG-037 房间重启后参数栏不重置回 `variables.ini` 默认值（2026-12-13 20:45 实测发现 · **P1 · 状态：fixed @ `bed6144`**）
 - **现象**：通过 RCON 修改过 `Password=222`、`NbMaxPlayer=2`、`NbMinPlayer=1` 后重启房间，游戏服实际已按 `variables.ini` 重置，但网页端「参数」页签仍残留重启前旧值。
