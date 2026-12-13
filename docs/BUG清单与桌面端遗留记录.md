@@ -553,3 +553,65 @@ con.py 等）已正式退役并作为历史资产冻结在本仓库内，不再�
 
 
 
+
+
+---
+
+## 线上实测 BUG 登记（Web v2 `v0.3.0` + 采集器 `v0.2.1` · 2026-12-13）
+
+### BUG-035 所有房间地图页显示「无匹配地图」，无法换图（2026-12-13 20:45 实测发现 · **P0 阻塞 · 状态：open**）
+- **现象**：线上 https://warno.dingzhenzhengzhu.eu.cc 打开任意房间的「地图」页签，列表全部显示「无匹配地图」，无法执行换图或加入轮换池。
+- **已查实根因**：
+  - `web/warno_web.py:1841` 的 `load_maps_list()` 仅读取 `data/maps_pool.json`。
+  - 首次部署 VPS1 时 `data/` 属于运行时目录未打入部署包，导致 `/opt/warno-web/data/maps_pool.json` 缺失，且 `load_maps_list()` 未回退读取 `meta/maps.json`，使 `/api/meta/maps` 返回空数组 `[]`。
+- **修复方案**：
+  1. 补传 `data/maps_pool.json` 至 VPS1 `/opt/warno-web/data/maps_pool.json`；
+  2. 在受 Git 跟踪的 `meta/` 内保留默认地图池，并修改 `load_maps_list()` 在 `data/maps_pool.json` 缺失时自动回退读取 `meta/maps.json`，杜绝部署漏文件。
+
+### BUG-036 有时打开玩家卡组提示「玩家没配置卡组」（2026-12-13 20:45 实测发现 · **P1 · 状态：open**）
+- **现象**：房间里在线玩家点开卡组界面时，偶发提示「玩家没配置卡组」。
+- **已查实根因（待结合后续深度测试一并根治）**：
+  1. 实机日志（`warno-server3` / `warno-server5`）证实：玩家进房时会先发一行空的 `setpvar <id> PlayerDeckContent `，间隔数百毫秒才发带卡组码的第二行；`v0.2.1` 在 `player_leave` 清空了 `p["deck"]`，若管理员在玩家刚重连/刚进房或刚推送卡组的短窗口内点开卡组弹窗，拿到的 `deck_code` 为空，且 `DeckDrawerModal.vue` 打开后不会监听后续 SSE 自动刷新。
+  2. 管理员通过 RCON 推送 `setpvar <id> PlayerDeckContent <code...>` 后，若游戏服未即时回显 `Client <id> variable PlayerDeckContent set to "..."`，采集器不会同步更新内存里的 `p["deck"]`。
+- **修复方案**：
+  1. 采集器对合法 RCON / `client_req` 的非空 `PlayerDeckContent` 补充状态同步，且收到空 `PlayerDeckContent` 时避免覆盖刚收到的有效卡组或区分状态；
+  2. `DeckDrawerModal.vue` 打开若命中空卡组，自动在 1~2 秒内重拉一次或响应玩家状态更新，同时提供「重新读取」按钮。
+
+### BUG-037 房间重启后参数栏不重置回 `variables.ini` 默认值（2026-12-13 20:45 实测发现 · **P1 · 状态：open**）
+- **现象**：通过 RCON 修改过 `Password=222`、`NbMaxPlayer=2`、`NbMinPlayer=1` 后重启房间，游戏服实际已按 `variables.ini` 重置（日志见 `Initializing Server Properties : Variable NbMaxPlayer set to 20 / Variable Password set to `），但网页端「参数」页签仍残留 `当前房密: 222` 与 `2 / 1` 等重启前的旧值。
+- **已查实根因（4 层叠加）**：
+  1. `web/warno_web.py:1375` 执行 `POST /api/rooms/<room>/restart` 时，未清空 `store.room_passwords[room]` 与 `auth_db` 持久化房密，也未广播 `room_password` 清空事件。
+  2. `agent/warno_agent.py:762` 收到 `server_boot`（`Initializing Server Properties`）时只调了 `st.drop_online()`，未把 `st.server["settings"]` 重置回 `variables.ini`（导致未被日志逐条重打的 RCON 参数长期残留）。
+  3. `web/warno_web.py:89` `public_room()` 未把房间实时 `settings`（21 项参数，密码脱敏）输出给前端。
+  4. `LobbyControlPanel.vue` 参数栏本地草稿 `values` 不会从服务端实时参数回填，也不会在重启后清空重置。
+- **修复方案**：采集器 `server_boot` 重置 `settings` 到 `variables.ini` → `warno_web.py` 重启时清 `room_passwords` 并下发房间实时 `settings` → 前端参数栏展示实时值并在房间重启时自动重置回 `variables.ini` 默认值。
+
+### BUG-038 命令延迟高与界面显示卡顿（体感明显不如老桌面端）（2026-12-13 20:45 实测发现 · **P0 体验 · 状态：open**）
+- **现象**：点按钮发 RCON/跳边/改参数/切图延迟大，状态上屏明显比老桌面端慢。
+- **已查实双重大瓶颈（实机数据）**：
+  1. **服务端轮询过慢（代码层，占 2~3 秒！）**：
+     - `warno-web.service` 未传 `--interval`，默认 `2.0s`；每轮串行请求 VPS1 12 次接口 + 阻塞等待跨国 VPS3（80ms），实测采集器日志显示每轮刷新间隔高达 **3 秒**（老桌面端为 `0.5s`）。
+     - 执行完写操作（踢人/跳边/改图/改参数/推卡组/重启）后没有立即触发单房即时刷新，界面必须干等下一个 3 秒周期。
+  2. **Cloudflare 免费版 Tunnel 绕路 RTT 过高（网络层，占 ~0.95~1.15 秒！）**：
+     - 实测本机直连 `https://warno.dingzhenzhengzhu.eu.cc/api/health`（仅 28 字节）4 次耗时：**1165ms / 944ms / 1025ms / 914ms**（`cf-ray` 命中日本 `NRT`，而 VPS1 隧道连在德国 `fra23`，免费版 CF 跨洲绕路比直连 VPS1 的 ~170ms 多出约 **800ms/请求**）。
+- **修复方向**：
+  - **代码层（必做，立竿见影降 2~2.5 秒）**：采集器新增单次批量 `/states` 接口 + `warno-web` 轮询缩短至 `0.5s` + VPS1/VPS3 独立异步刷新（VPS1 不被 VPS3 拖慢）+ 每次写命令成功后立刻异步 poke 刷新该房并推 SSE + 前端按钮即时乐观反馈/loading。
+  - **网络层（需主人拍板）**：若追求与老桌面端同级的 `~170ms` 极致跟手度，可将动态域名或备用直连入口改为 **CF 灰云直连 VPS1（Nginx + 免费证书 + 限速/防火墙）**，而 3435 张静态 WebP 卡图继续走独立橙云 CDN 子域名（如 `cdn.dingzhenzhengzhu.eu.cc`）省流量，兼得「170ms 极速操作 + 零卡图流量消耗」。
+
+
+### BUG-039 多节点同名容器 `warno-server1~4` 撞车串房（2026-12-13 20:53 实测发现 · **P0 严重 · 状态：open**）
+- **现象**：
+  1. VPS3 的 4 个房间在网页上显示成 VPS1 的名字（`Hanover 4-1th Arm Cav - 10vs10 All Maps` 下方标着 `VPS3 hybrid`），而 VPS3 `variables.ini` 里真实名字是 `Kun1 - NBA Global Ambassador` ~ `Kun4 - Sing Dance Rap`。
+  2. 点击 VPS1 1~4 号房查看封禁显示「当前封禁名单为空 (0)」，实际 VPS1 1~4 号房 `banned_clients.ini` 有 13~21 条封禁，VPS3 才是 0 条。
+- **已查实根因**：
+  - VPS1 容器名为 `warno-server1` ~ `warno-server10`，VPS3 容器名重合为 `warno-server1` ~ `warno-server4`。
+  - 后端 `ConfigSource._room_clients`（`web/warno_web.py:1932`）与前端 `selectedRoomContainer` / `roomDisplayName` / `/api/rooms/<room>/*` 均以裸容器名作为主键，导致后返回的 VPS3（80ms）覆盖了先返回的 VPS1（22ms）的 `warno-server1~4` 路由，前端查找房名又命中了排在前面的 VPS1。
+- **修复方案**：全链路升级为 **`site/container`** 全局唯一房间键（如 `VPS1/warno-server1`、`VPS3/warno-server1`），兼容单节点裸名查询；URL 路径或 query 传完整 `room_id`，后端按 `(site, container)` 精确路由到对应节点并把裸容器名下发给该节点采集器。
+
+### BUG-040 历史封禁未全服同步且未显示剩余天数（2026-12-13 20:53 实测发现 · **P1 · 状态：open**）
+- **现象**：
+  1. VPS1 10 个房间的 `banned_clients.ini` 各自散落 13~21 条记录（并集共 **25 名**封禁玩家），VPS3 4 个房间为 0 条，未对齐。
+  2. 前端封禁页 `LobbyControlPanel.vue:1167` 只显示 `到期：日期`，未显示直观的**剩余天数**。
+- **主人已拍板方案**：
+  1. 前端封禁列表每条补显 `剩余 X 天` / `剩余 X 小时` / `永久`（并附到期日期）。
+  2. 修完 BUG-039 串房后，把现有 **25 名**封禁玩家并集（保留每人最大到期时间戳，钳制 ≤ `2147483647`，绝不写注释）合并写入 **VPS1 10 房 + VPS3 4 房共全部 14 个房间**的 `banned_clients.ini`，并**一次性直接重启全部 14 个房间**使其全部加载生效。
