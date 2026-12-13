@@ -1,79 +1,70 @@
-# WARNO 控制器 2.5（测试版 · 2026-11-25）
+# WARNO 服务器控制台 Web v2 (`v0.3.0`) & 采集器 (`v0.2.1`)
 
-纯本地的 WARNO 控制器：不联网、不上传、不需要注册。配置、缓存、审计日志全部在你自己这台机器和你自己的服务器上。
+面向多节点 / 多容器 WARNO 私服的实时网页控制台、卡组保安与 Linux 采集器，配合 Cloudflare Tunnel 实现**零源站 Web 端口暴露**、边缘 CDN 静态卡图加速与完整 RBAC 审计。
 
-## 这一版改了什么（相对 11 月 22 日的 2.0 临时版）
+> **架构状态（2026-12-13）**
+> - **现役主力**：网页控制台 Web v2（`web/`，Vue 3 + TypeScript + Tailwind + Python 标准库/SQLite）+ Linux 采集器（`agent/warno_agent.py` v0.2.1）。
+> - **历史冻结资产**：老 PySide6 桌面端源码（`desktop/`、`backend.py`、`rcon.py` 等）已停止开发并冻结归档于本仓库，已知问题与历史缺陷台账见 [docs/BUG清单与桌面端遗留记录.md](docs/BUG清单与桌面端遗留记录.md)。
 
-- 玩家换房间后不再被“拉回”上一个房间（6 号房换到 3 号房，3 号房马上显示 1 人）。
-- 仪表盘人数刷新从 2 秒加快到 0.5 秒；另一台服务器的房间人数 1 秒一拉。
-- 清密码、右键封禁、卡组图片、控制台显示程序发出的指令、游戏设置只发 RCON 不改服务器配置文件。
-- 采集器升到 0.1.9：拿不到人数名单时不再把房间当成空房去重启；电脑端断线后，服务器上对应的连接会自动断开，不再越积越多。**服务器上的采集器要手动升级才生效**（见下面「采集器」一节）。
-- 桌面程序会检查采集器版本，太旧会在仪表盘上直接提示。
-- 进出房间太快时界面报错的问题已修。
+---
 
-程序文件名和窗口标题仍然叫「WARNO控制器2.0」，封版时统一改名。
+## 目录结构
 
-## 网页版（只读看板，2026-12-11 第一版）
+| 目录 / 文件 | 用途 |
+|---|---|
+| `web/` | 网页控制台服务端（`warno_web.py`、`auth_db.py`、`ops_bridge.py`、`deck_engine.py`、`rcon_policy.py`、`traffic.py`）与内置前端构建产物 `web/static/` |
+| `web/frontend/` | Vue 3 + TypeScript + Tailwind CSS + Vite 前端源码 |
+| `agent/` | Linux 采集器 `warno_agent.py`（v0.2.1，默认 `hybrid` 实时日志 + 60s RCON 自愈）、`install_agent.sh`、元数据和完整采集器单测 `agent/tests/` |
+| `tools/` | 游戏大更新一键全量提取与热推送工具（`sync_game_data.py` + `warno_extract/`，根目录入口 `sync_game_data.cmd`） |
+| `deploy/` | 生产环境模板（`warno-web.service`、`cloudflared-config.example.yml`） |
+| `meta/` | 地图中英文库、师规则、单位名/价格/描述与内容哈希清单 `data_manifest.json` |
+| `tests/` | 后端、鉴权、SSE 端到端与历史模块回归测试 |
+| `docs/` | 使用手册、原理文档与历史桌面端 BUG 遗留记录 |
+| `desktop/` | **已冻结**的老版桌面端源码（保留供历史参考与回归测试） |
 
-源码版里多了一个用浏览器看的只读看板，还处在试验阶段，详细说明见 `web\README.md`。
+---
 
-- **怎么打开**：双击 `启动网页版.cmd`，会自动打开浏览器。窗口要一直开着，按 Ctrl+C 停止。
-- **能看到什么**：两台服务器的全部房间（地图、阶段、人数），点开一个房间能看在线玩家的名单，还有最近的进房、出房、换图记录。
-- **现在还不能做的**：只能看，不能踢人、封禁、换图。这些仍然要用桌面版。
-- **只能在本机打开**：它只监听这台电脑，别的电脑和手机访问不到。以后搬到服务器上并加上登录，才能在别的电脑或手机上打开。
-- **数据不会外泄**：发给浏览器的数据里没有玩家 IP、卡组代码和任何密码。
+## 核心特性
 
-## 三步跑起来
+- **实时零延迟看板与名单自愈**：采集器默认 `ROSTER_SOURCE=hybrid`（0.2s 实时日志 + 启动 RCON 种子 + 60s RCON 连续两轮防抖自愈）+ 阵营时间戳融合，彻底解决人数不同步与阵营错乱。
+- **全功能房控与可视化卡组编辑器**：跨房模糊搜人、一键换图/地图池、21 项 RCON 游戏设置、全自动卡组保安（含改黑名单全房重扫）、网页端实时增删改卡与强制载具选择、一键重启房间。
+- **权限、审计与安全运维**：SQLite `scrypt` 账号体系（超级管理员/管理员/协管员/观察员 + 7 项细分权限 + 房间范围）、操作审计与 RCON 命令历史、配置快照与一键回滚（支持保安/轮换/账号，绝不碰 `variables.ini`）、采集器版本握手与掉线降级告警。
+- **生产部署与安全边界**：`warno_web.py` 仅监听 `127.0.0.1:8765`，通过 Cloudflare Tunnel 出站接入，支持 `--trust-proxy cloudflare` 提取 `CF-Connecting-IP` 真实访客 IP，静态资源 `/images/*` 与 `/assets/*` 配合 `immutable` 缓存走 CF 边缘 CDN。
 
-1. 把**整个文件夹**解压到任意位置（`WARNO控制器2.0.exe` 与 `_internal\` 必须待在一起，单独把 exe 拖走打不开）。
-2. 双击 `WARNO控制器2.0.exe`。Win10/11 x64 直接跑，不需要装 Python，不需要联网。
-3. 「服务器管理」→「添加服务器」→ 填**主机**和 **RCON 密码** → 先点「测试连接」→ 保存 → 回仪表盘双击房间。
+---
 
-> 第一次启动看到「0 个站点」不是报错，是等你添加。RCON 密码就是开服时传给容器的 `-rcon_password`（服务器上 `docker inspect 房间名 --format '{{json .Config.Cmd}}'` 能看到）。
+## 快速开发与测试
 
-## 两种模式的能力差别
-
-| 能做什么 | 纯 RCON（不装采集器） | 装了采集器 |
-|---|---|---|
-| 看玩家 / 踢人 / 改名 / 改卡组 / 立刻换图 / 改游戏设置 | ✅ | ✅ |
-| 封禁 | 只对本次运行有效，重启房间就没了 | 落盘，重启仍然生效 |
-| 读 / 保存服务器轮换表 | ❌ | ✅ |
-| 单位封禁名单（P1 自动保安） | ❌ | ✅ |
-| 容器状态 / 服务器日志 / 重启房间 | ❌ | ✅ |
-
-纯 RCON 模式下**一个站点 = 一个房间**（RCON 一个端口对一个房间）；要一次管十个房间就装采集器。
-
-## 采集器（可选，装在 Linux 服务器上）
-
-本包 `agent\` 目录里带了 0.1.9 版采集器和安装脚本（0.1.7 及更早的版本在拿不到人数名单时可能误重启空房；0.1.8 及更早的版本会积攒断线的连接，建议升级）：
-
+### 1. 前端构建与单测
 ```bash
-scp agent/warno_agent.py agent/install_agent.sh agent/divisions_meta.json agent/unit_names.json root@你的服务器:/root/
-ssh root@你的服务器 'sudo bash /root/install_agent.sh 27960 --https --write'
-curl -k https://127.0.0.1:27960/health     # 看到 "agent": "0.1.9" 就是成功
+cd web/frontend
+npm install
+npm run typecheck
+npm run test
+npm run build
 ```
 
-- `--write` 才有写权限（封禁落盘、改地图轮换、重启房间）。只读模式先看看也安全。
-- 令牌在 `/etc/warno_agent.env` 的 `WARNO_AGENT_TOKEN`，填到桌面端「采集器 token」。
-- **升级采集器不要用旧的 install_agent.sh 重装**，那会把程序覆盖回旧版：只替换 `/opt/warno_agent/warno_agent.py` 再 `systemctl restart warno-agent`。
-- 两个 json 不能少：缺了「单位封禁」会被采集器自动关掉。
+### 2. 后端与采集器全量单测
+```bash
+# 主仓库后端 + E2E + 历史回归
+python -m unittest discover -s tests
 
-## 文档
+# 采集器专项单测
+python -m unittest discover -s agent/tests
+```
 
-| 文件 | 内容 |
-|---|---|
-| `docs/00-先读我.md` | 最短上手路径 |
-| `docs/01-说明书.md` | 每个页面能干什么、常见故障 |
-| `docs/02-原理.md` | RCON、卡组码、AP 与 ×N、保安在哪层拦 |
-| `docs/03-安装.md` | 第一次装 / 换机器 / 卸载 / 采集器 |
-| `docs/04-环境与体积.md` | 能不能跑、占多大、启动多快 |
+### 3. 本机演示模式启动
+```bash
+python -m web.warno_web --demo --bind 127.0.0.1 --port 8766
+```
 
-## 两条硬约束
+### 4. 游戏版本更新后热更数据
+双击仓库根目录 `sync_game_data.cmd`（或运行 `python tools/sync_game_data.py`），自动从 Steam WARNO 目录全量重提地图、师规则、单位数值与 WebP 卡图，并按内容哈希推送至线上控制台免重启热重载。
 
-- **服务器名不能带 `[` 或 `]`**（RCON 用方括号引用带空格的值），长度 ≤ 40 字符。
-- **`config.json` 里是明文密码**，别把它发给别人；要分享就发 `config.example.json`。
+---
 
-## 校验与版本
+## 铁律与红线
 
-- `校验.txt`：包内每个文件的 SHA-256。
-- exe 右键 → 属性 → 详细信息，能看到 2.0.0.0 版本信息。
+1. **绝不修改 `variables.ini`**（BUG-022）：房间 21 项游戏设置一律通过 RCON `setsvar` 下发；采集器 `POST /vars` 已显式返回 `410 Gone`。
+2. **绝不往 `banned_clients.ini` 写注释**；封禁过期时间戳钳制在 `2147483647`（BUG-015）。
+3. **绝不提交密钥与运行数据**：`config.json`、`*.db`、`audit.jsonl`、`web/images/`、Tunnel 凭证均已被 `.gitignore` 排除。
