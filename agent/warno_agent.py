@@ -35,7 +35,7 @@ from collections import OrderedDict, deque
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.2"   # 2026-12-13：BUG-036 卡组同步(空包保护+setpvar同步) + BUG-037 重启重置回 variables.ini + BUG-038 批量 /states
+VERSION = "0.2.3"   # 2026-12-13：BUG-041 卡组 Fh 头修复 + BUG-036 卡组同步 + BUG-037 重启重置 + BUG-038 批量 /states
 # 打包时刻：用来确认服务器上跑的到底是不是最新这一份
 BUILD = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime())
 
@@ -313,7 +313,8 @@ def sync_deck_state(p, val, at):
 
     client_var（服务器权威回显）、client_req（玩家上报）与 rcon_cmd（管理员推送）共用，
     这样即使游戏服没有回显 `variable ... set to`，网页也能立刻读到最新卡组。
-    只更新内存状态，不触发任何 RCON 下发（保安复扫仍只在权威 client_var 上做）。
+    只更新内存状态，不触发任何 RCON 下发；保安复扫由调用方在 client_var /
+    client_req 分支各自触发（rcon_cmd 是回推本体，绝不能再次触发）。
     """
     p["deck_len"] = len(val or "")
     p["deck"] = val or ""
@@ -669,6 +670,19 @@ def parse_line(st, line, ts=None):
                         p = st.player(d_pid)
                         p["last_seen"] = time.time()
                         sync_deck_state(p, d_code, at)
+                        # BUG-041：实机游戏服有时只打 client_req、不回显 client_var，
+                        # 保安必须在这里也判定一次，否则禁卡会漏拦。
+                        # rcon_cmd 绝不能调用 maybe_guard：它本身就是回推产生的
+                        # `RCon request command : setpvar ...`，再判定会形成回声循环。
+                        if kind == "client_req":
+                            act, nc = maybe_guard(st, d_pid, d_code, DIV_META, UNIT_NAMES)
+                            if act == 'push' and st.rcon_link is not None:
+                                guard_push_job = (st.rcon_link, d_pid, d_code, nc,
+                                                  list(st.guard['banned']))
+                            elif act in ('degrade_complex', 'degrade_emptied',
+                                         'skip_strat', 'skip_invalid'):
+                                audit('guard_' + act, {'room': st.container, 'player': d_pid,
+                                                       'division': p.get('division')})
                 if kind == "rcon_cmd":
                     st.rcon_log.append({"at": time.time(), "cmd": cmd})
                     st.emit("rcon", "RCON 指令：%s" % cmd, cmd=cmd)
@@ -1744,8 +1758,10 @@ def parse_deck(code):
 
 def serialize_deck(d):
     def field(v):
-        n = len(bin(v)) - 2 if v else 0
-        return format(n, '05b') + (format(v, '0{}b'.format(n)) if n else '')
+        # BUG-041：v=0 必须编成 1-bit 的 00001 0（与游戏原生 Fh 头一致）。
+        # 旧实现把 0 编成 0-bit 的 00000，导致 version=3/modded=0 的卡组头变成 Fg…。
+        n = max(1, v.bit_length())
+        return format(n, '05b') + format(v, '0{}b'.format(n))
 
     if 'headerRaw' in d:
         bits = d['headerRaw']

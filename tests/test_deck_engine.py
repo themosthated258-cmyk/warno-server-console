@@ -9,7 +9,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+import guardcore
 from web.deck_engine import DeckEngine
+
+
+# BUG-041 回归样本：游戏原生 Fh 头真实卡组码（version=3, modded=0）
+REAL_FH_DECK = (
+    "FhJ0xpRNYlwABiXAAB5yAAHnIABgNwKaAy9aoDL1pgSPRh5jApIDAAAgMAAKB4AAoHgABekgAF6oAAXqoACjVPWmA7AuHqAAAgVvRF6+AAYQgABkkAACB8AAIHwABgRwKWBE86YDz0sehPTWEUAAYDjzqedgAF22AAYRIABeigAGBE86I/L0QIA="
+)
 
 
 class TestDeckEngine(unittest.TestCase):
@@ -50,6 +57,20 @@ class TestDeckEngine(unittest.TestCase):
         self.assertEqual(decoded["ap_used"], res["ap_used"])
         for c in decoded["cards"]:
             self.assertGreater(c["qty"], 0)
+
+    def test_real_deck_reencode_keeps_native_fh_header(self):
+        """BUG-041：重新编码真实卡组后仍必须保留原生 Fh 头，且内容可无损解析。"""
+        original = guardcore.parse_deck(REAL_FH_DECK)
+        res = self.engine.validate_and_encode(original["division"], original["cards"])
+        self.assertTrue(res["ok"], res.get("errors"))
+
+        recoded = res["deck_code"]
+        self.assertTrue(recoded.startswith("Fh"), recoded[:16])
+
+        parsed = guardcore.parse_deck(recoded)
+        self.assertEqual(parsed["headerRaw"], original["headerRaw"])
+        self.assertEqual(parsed["division"], original["division"])
+        self.assertEqual(parsed["cards"], original["cards"])
 
     def test_rejects_invalid_vet_and_foreign_unit_and_slot_overflow(self):
         cat = self.engine.get_division_catalog(408)

@@ -32,7 +32,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 MIN_AGENT_VERSION = "0.1.0"
 REC_AGENT_VERSION = "0.2.0"
 PROTOCOL = 1          # 浏览器和这个服务约定好的协议版本；对不上时网页会提示刷新

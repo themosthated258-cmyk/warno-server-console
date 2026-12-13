@@ -52,26 +52,40 @@ class BaseOpsBackend(object):
         """返回房间内含原始 deck 码的在线玩家列表（仅服务端内部使用，不直接暴露公网）。"""
         raise NotImplementedError
 
+    def list_recent_players_raw(self, room):
+        """返回房间内最近玩家列表（含已离线但仍有卡组缓存的玩家）。默认无此能力。"""
+        return []
+
+    @staticmethod
+    def _player_deck_payload(room, player_id, p, online):
+        code = (p.get("deck") or "").strip()
+        parsed = None
+        if code:
+            try:
+                parsed = guardcore.parse_deck(code)
+            except Exception:
+                parsed = None
+        return {
+            "ok": True,
+            "room": room,
+            "player_id": str(player_id),
+            "name": p.get("name") or "",
+            "division": p.get("division"),
+            "coalition": p.get("coalition"),
+            "deck_code": code,
+            "parsed": parsed,
+            "online": bool(online),
+        }
+
     def get_player_deck(self, room, player_id):
+        # BUG-036：先查在线名单；离线但仍在「最近玩家」里的也要能读到缓存卡组，
+        # 不能一查不到在线就直接 404 导致前端误报「该玩家暂未配置卡组」。
         for p in self.list_online_players_raw(room):
             if str(p.get("id")) == str(player_id):
-                code = (p.get("deck") or "").strip()
-                parsed = None
-                if code:
-                    try:
-                        parsed = guardcore.parse_deck(code)
-                    except Exception:
-                        parsed = None
-                return {
-                    "ok": True,
-                    "room": room,
-                    "player_id": str(player_id),
-                    "name": p.get("name") or "",
-                    "division": p.get("division"),
-                    "coalition": p.get("coalition"),
-                    "deck_code": code,
-                    "parsed": parsed,
-                }
+                return self._player_deck_payload(room, player_id, p, True)
+        for p in self.list_recent_players_raw(room):
+            if str(p.get("id")) == str(player_id):
+                return self._player_deck_payload(room, player_id, p, False)
         return {"ok": False, "error": "该玩家当前不在线或不存在"}
 
     def ban_persist(self, rooms, player_ids, hours):
@@ -481,6 +495,14 @@ class AgentClientOpsBackend(BaseOpsBackend):
         c, bare = self._split_room(room)
         detail = c.room(bare, full=False)
         return list(detail.get("online_players") or [])
+
+    def list_recent_players_raw(self, room):
+        try:
+            c, bare = self._split_room(room)
+            detail = c.room(bare, full=True)
+            return list(detail.get("recent_players") or detail.get("players") or [])
+        except Exception:
+            return []
 
     def _group_rooms_by_client(self, rooms):
         """按节点分组，返回 {client_id: (client, [裸容器名...])}，跨节点互不冲突。"""

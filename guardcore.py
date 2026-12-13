@@ -46,8 +46,10 @@ def parse_deck(code):
 
 def serialize_deck(d):
     def field(v):
-        n = len(bin(v)) - 2 if v else 0
-        return format(n, '05b') + (format(v, '0{}b'.format(n)) if n else '')
+        # BUG-041：v=0 必须编成 1-bit 的 00001 0（与游戏原生 Fh 头一致）。
+        # 旧实现把 0 编成 0-bit 的 00000，导致 version=3/modded=0 的卡组头变成 Fg…。
+        n = max(1, v.bit_length())
+        return format(n, '05b') + format(v, '0{}b'.format(n))
 
     if 'headerRaw' in d:
         bits = d['headerRaw']

@@ -62,6 +62,7 @@ const CATEGORY_DOTS: Record<string, string> = {
 };
 
 const loading = ref(false);
+const loadError = ref("");
 const rawCode = ref("");
 const decoded = ref<DecodedDeck | null>(null);
 const catalog = ref<DivisionCatalog | null>(null);
@@ -208,6 +209,7 @@ function emptySlotCosts(cat: string): number[] {
 
 async function loadPlayerDeck(opts: { retryOnEmpty?: boolean } = {}) {
   if (!props.player) return;
+  loadError.value = "";
   loading.value = true;
   selectedCardKey.value = null;
   closeSlotPicker();
@@ -227,13 +229,13 @@ async function loadPlayerDeck(opts: { retryOnEmpty?: boolean } = {}) {
       decoded.value = null;
       catalog.value = null;
       draftCards.value = [];
-      // BUG-036：玩家刚进房/刚推送时日志可能只回显了空包，1.2 秒后静默重拉一次
+      // BUG-036：玩家刚进房/刚推送时日志可能只回显了空包，按 1.2s / 2.5s 最多静默重拉 2 次
       if (opts.retryOnEmpty !== false && props.player) {
         scheduleEmptyRetry();
       }
       return;
     }
-    emptyRetried.value = false;
+    emptyRetryCount.value = 0;
     const dec = await api.decodeDeck(rawCode.value, bannedIds);
     decoded.value = dec;
     draftDivision.value = dec.division;
@@ -245,14 +247,15 @@ async function loadPlayerDeck(opts: { retryOnEmpty?: boolean } = {}) {
     }
     syncDraftFromDecoded(dec);
   } catch (e: any) {
+    loadError.value = e?.message || "读取玩家卡组失败";
     toast(e?.message || "读取玩家卡组失败", "error");
   } finally {
     loading.value = false;
   }
 }
 
-// ---- BUG-036：空卡组自恢复 ----
-const emptyRetried = ref(false);
+// ---- BUG-036：空卡组自恢复（最多 2 次：1200ms、2500ms） ----
+const emptyRetryCount = ref(0);
 let emptyRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
 function clearEmptyRetry() {
@@ -263,15 +266,16 @@ function clearEmptyRetry() {
 }
 
 function scheduleEmptyRetry() {
-  if (emptyRetried.value || emptyRetryTimer) return;
-  emptyRetried.value = true;
+  if (emptyRetryCount.value >= 2 || emptyRetryTimer) return;
+  const delay = emptyRetryCount.value === 0 ? 1200 : 2500;
+  emptyRetryCount.value += 1;
   emptyRetryTimer = setTimeout(() => {
     emptyRetryTimer = null;
-    // 只在仍是同一名玩家且仍为空时重拉，避免覆盖用户已经编辑出的内容
-    if (props.player && !rawCode.value) {
-      loadPlayerDeck({ retryOnEmpty: false });
+    // 只在仍是同一名玩家、没有报错且仍为空时重拉，避免覆盖用户已经编辑出的内容
+    if (props.player && !rawCode.value && !loadError.value) {
+      loadPlayerDeck({ retryOnEmpty: true });
     }
-  }, 1200);
+  }, delay);
 }
 
 function syncDraftFromDecoded(dec: DecodedDeck) {
@@ -504,6 +508,7 @@ async function validateAndPush() {
   try {
     await api.pushDeck(props.room, props.player.id, code);
     toast(`已将修改后的卡组实时推送给 ${props.player.name}`, "success");
+    await new Promise((resolve) => setTimeout(resolve, 450));
     await loadPlayerDeck();
   } catch (e: any) {
     toast(e?.message || "推送卡组失败", "error");
@@ -607,7 +612,7 @@ watch(
   () => [props.room, props.player?.id],
   () => {
     clearEmptyRetry();
-    emptyRetried.value = false;
+    emptyRetryCount.value = 0;
     if (props.player) loadPlayerDeck();
   },
   { immediate: true }
@@ -619,6 +624,8 @@ watch(
   (now, before) => {
     if (!props.player) return;
     if (before == null && now != null && !rawCode.value) {
+      clearEmptyRetry();
+      emptyRetryCount.value = 0;
       loadPlayerDeck({ retryOnEmpty: false });
     }
   }
@@ -800,7 +807,22 @@ onUnmounted(() => {
         正在加载师规则与卡组单位...
       </div>
 
-      <div v-else-if="!draftCards.length && !catalog" class="py-24 text-center space-y-3">
+      <div v-else-if="loadError" class="py-24 text-center space-y-3">
+        <p class="text-sm font-semibold text-[var(--pact)]">读取玩家卡组失败</p>
+        <p class="text-xs text-[var(--ink-2)]">{{ loadError }}</p>
+        <div class="flex items-center justify-center gap-2">
+          <button
+            type="button"
+            :disabled="loading"
+            class="surface-control rounded-lg hover:bg-[var(--bg-hover)] px-4 py-2 text-xs font-medium text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+            @click="loadPlayerDeck()"
+          >
+            重新读取
+          </button>
+        </div>
+      </div>
+
+      <div v-else-if="!loadError && !rawCode && !draftCards.length && !catalog" class="py-24 text-center space-y-3">
         <p class="text-sm text-[var(--ink-2)]">该玩家当前尚未配置卡组。</p>
         <div class="flex items-center justify-center gap-2">
           <button

@@ -1,8 +1,13 @@
 # -*- coding: utf-8 -*-
 """BUG-036 卡组偶发空读取自恢复 + BUG-037 重启重置参数 + BUG-038 批量 /states。"""
 
+import contextlib
+import io
+import json
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -66,6 +71,83 @@ class TestDeckSyncBug036(unittest.TestCase):
     def test_non_deck_rcon_command_is_untouched(self):
         ag.parse_line(self.st, 'RCon request command : display_all_clients')
         self.assertEqual(self.st.player("1001")["deck"], "")
+
+
+class _FakeRconLink(object):
+    """RCON 替身：只记录命令，不碰真网络。"""
+
+    def __init__(self):
+        self.commands = []
+
+    def command(self, cmd, timeout=2.0):
+        self.commands.append(cmd)
+        return "OK"
+
+
+class TestClientReqDeckGuard(unittest.TestCase):
+    """BUG-041：只来 client_req（无 client_var 回显）时保安也必须净化回推。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="client_req_guard_")
+        self._old_audit = ag.AUDIT_PATH
+        ag.AUDIT_PATH = os.path.join(self.tmp, "audit.log")
+        self.st = ag.State("warno-server1")
+        self.st.guard = {"enabled": True, "banned": [{"id": 93, "name": "BMP-2"}]}
+        self.link = _FakeRconLink()
+        self.st.rcon_link = self.link
+        # 可玩师 391：一张捆绑禁卡载具 93 的卡 + 一张合规卡
+        self.code = ag.serialize_deck({
+            "version": 3, "modded": 0, "division": 391,
+            "cards": [{"xp": 1, "uid": 2927, "tid": 93},
+                      {"xp": 0, "uid": 200, "tid": 0}],
+            "xpW": 0, "unitW": 12, "tail": "000010",
+        })
+
+    def tearDown(self):
+        ag.AUDIT_PATH = self._old_audit
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def parse(self, line):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return ag.parse_line(self.st, line)
+
+    def audits(self):
+        if not os.path.exists(ag.AUDIT_PATH):
+            return []
+        with open(ag.AUDIT_PATH, encoding="utf-8") as f:
+            return [json.loads(x) for x in f if x.strip()]
+
+    def test_client_req_without_client_var_triggers_sanitized_push(self):
+        line = ("Client 1001 request command : setpvar 1001 "
+                "PlayerDeckContent %s" % self.code)
+        kind = self.parse(line)
+        self.assertEqual(kind, "client_req")
+
+        # 恰好 1 条净化回推，且新卡组是游戏原生 Fh 头
+        self.assertEqual(len(self.link.commands), 1)
+        prefix = "setpvar 1001 PlayerDeckContent "
+        self.assertTrue(self.link.commands[0].startswith(prefix))
+        nc = self.link.commands[0][len(prefix):]
+        self.assertTrue(nc.startswith("Fh"), nc[:16])
+        self.assertEqual(ag.parse_deck(nc)["cards"], [{"xp": 0, "uid": 200, "tid": 0}])
+
+        # 内存状态与去重标记都更新，审计留痕
+        self.assertEqual(self.st.players["1001"]["deck"], self.code)
+        self.assertEqual(self.st.last_pushed["1001"], nc)
+        pushes = [r for r in self.audits() if r["action"] == "guard_push"]
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(pushes[0]["removed"][0]["tid"], 93)
+
+    def test_rcon_cmd_never_reenters_guard(self):
+        line = ("RCon request command : setpvar 1001 "
+                "PlayerDeckContent %s" % self.code)
+        kind = self.parse(line)
+        self.assertEqual(kind, "rcon_cmd")
+        # 回推本体绝不能再判定，否则回声死循环
+        self.assertEqual(self.link.commands, [])
+        self.assertEqual(self.st.guard_stats["push"], 0)
+        self.assertEqual(self.st.last_pushed, {})
+        self.assertEqual([r for r in self.audits() if r["action"] == "guard_push"], [])
 
 
 class TestBootResetsSettingsBug037(unittest.TestCase):
@@ -150,8 +232,8 @@ class TestBatchStatesBug038(unittest.TestCase):
             self.assertIn("online_players", c)
         self.assertIn("config", payload["deckguard"])
 
-    def test_agent_version_is_0_2_2(self):
-        self.assertEqual(ag.VERSION, "0.2.2")
+    def test_agent_version_is_0_2_3(self):
+        self.assertEqual(ag.VERSION, "0.2.3")
 
 
 if __name__ == "__main__":

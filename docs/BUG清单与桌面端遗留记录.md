@@ -570,13 +570,13 @@ con.py 等）已正式退役并作为历史资产冻结在本仓库内，不再�
   1. 新增受 Git 跟踪的 `meta/maps_pool.json`（151 张官方中英文地图），`load_maps_list()` 改为三级回退：`data/maps_pool.json` → `meta/maps_pool.json` → `meta/maps.json`。
   2. VPS1 线上已补齐 `meta/` 与 `data/` 两处地图池，实测 `/api/hello` 返回 `maps` 151 条。
 
-### BUG-036 有时打开玩家卡组提示 404 /「玩家没配置卡组」（2026-12-13 20:45 发现 · `bed6144` 部分修复 · **22:23 实测复现 404 · 状态：reopened / open**）
-- **最新实测现象（2026-12-13 22:23）**：上线 `v0.3.1` 后依然会出现「玩家卡组无法读取，**404**」，随后界面显示「该玩家没有配置卡组」。
-- **此前已做改动（`bed6144`）**：
-  1. 采集器 `v0.2.2` 对 `client_req` / `rcon_cmd` 里的非空 `PlayerDeckContent` 立即同步解析，且刚写入有效卡组 10 秒内的空包不覆盖，真正离房才清空。
-  2. `DeckDrawerModal.vue` 空态支持 1.2 秒静默自动重试 + 「重新读取」手动按钮。
-- **新线索（关键：出现 HTTP 404！）**：
-  - 重点排查 **`room_id = site/container` 经 Nginx 反代 / 前端 `encodeURIComponent` 后在 `/api/rooms/<room>/players/<pid>/deck` 路由拆分失败返回 404**，以及采集器 `GET /state` / 玩家离线瞬态导致找不到玩家返回 404 的分支（与 `BUG-041` 推送卡组高度疑似同源或相邻路由问题，待额度刷新后一并排查）。
+### BUG-036 有时打开玩家卡组提示 404 /「玩家没配置卡组」（2026-12-13 20:45 发现 · **23:07 彻底修复并上线 @ `v0.3.2` · 状态：fixed**）
+- **根因**：
+  1. 玩家进房瞬态会先发空 `PlayerDeckContent`，且玩家瞬态重连/刚离房时 `web/ops_bridge.py` 的 `get_player_deck` 只查 `online_players` 直接返 404。
+  2. `DeckDrawerModal.vue` 捕获到 404/502 报错时未记录独立 `loadError` 状态，界面直接因为空卡组码误渲染为「该玩家当前尚未配置卡组」。
+- **修复与上线结果（`v0.2.3` + `v0.3.2`）**：
+  1. `web/ops_bridge.py` 新增 `list_recent_players_raw` 回退：在线名单未命中时查最近玩家列表并返回 `ok=True, online=False`，不再粗暴 404（新增 `tests/test_ops_bridge_deck.py` 回归锁定）。
+  2. `DeckDrawerModal.vue` 拆分独立错误态 `loadError`（「读取玩家卡组失败 + 错误原因 + 重新读取」），绝不误报空卡组；保留粘贴导入空卡组玩家草稿兼容；在线空卡组支持 `1.2s / 2.5s` 最多 2 次静默自动重试；推送成功后等待 450ms 再回读。
 
 ### BUG-037 房间重启后参数栏不重置回 `variables.ini` 默认值（2026-12-13 20:45 实测发现 · **P1 · 状态：fixed @ `bed6144`**）
 - **现象**：通过 RCON 修改过 `Password=222`、`NbMaxPlayer=2`、`NbMinPlayer=1` 后重启房间，游戏服实际已按 `variables.ini` 重置，但网页端「参数」页签仍残留重启前旧值。
@@ -603,16 +603,17 @@ con.py 等）已正式退役并作为历史资产冻结在本仓库内，不再�
 
 ---
 
-### BUG-041 网页端修改并推送玩家卡组无效（对方仍为原卡组）（2026-12-13 22:19 实测发现 · **P1 · 状态：open**）
-- **现象**：线上实测在卡组弹窗中修改某在线玩家的卡组并点击推送，操作未生效，对方实际仍是原来的卡组。
-- **当前进度**：已登记，待额度刷新后第一时间排查。
-- **优先排查方向**：
-  1. 前端 `DeckDrawerModal.vue` → `api.ts` 推送接口的 `room_id` 编码、新卡组编码生成与请求返回值；
-  2. 后端 `web/warno_web.py` / `web/ops_bridge.py` 下发 RCON 命令格式（如 `setpvar <pid> PlayerDeckContent <code...>` 是否需引号、是否被截断、采集器 RCON 回显原文是什么）；
-  3. 实机 `warno-server` 日志核查该次推送是否到达游戏服、游戏服是否接受/回滚，以及 `BUG-036` 新增的「10 秒空包防覆盖」或卡组缓存逻辑是否与推送回显存在交互干扰。
+### BUG-041 网页端修改并推送玩家卡组无效（对方仍为原卡组）（2026-12-13 22:19 发现 · **23:07 根治并上线 @ `v0.2.3` / `v0.3.2` · 状态：fixed**）
+- **实机日志铁证（VPS1 `warno-server5` 玩家 `2284368`）**：
+  - 网页端推送发出的卡组码为 **`FgTp...`**，而全服 7 个实机 WARNO v3 玩家卡组 100% 为 **`Fh...`** 开头；服务器 RCON 虽回 `Ok.`，但玩家游戏客户端拒收非法头并立刻重发自己的原卡组 `FhJ0...`。
+- **位级根因**：
+  - 原生 WARNO v3 卡组头对 `modded=0` 编码为 **1-bit 宽度的 `00001 0`**（`version=3` `00010 11` + `00001 0` → Base64 `Fh...`）。
+  - `guardcore.py` 与 `agent/warno_agent.py` 的 `serialize_deck` 中 `field(v)` 写的是 `n = len(bin(v)) - 2 if v else 0`，把 `0` 编成了 0-bit 的 `00000`，导致 `web/deck_engine.py:validate_and_encode` 编出非法 **`Fg...`** 头。
+- **修复与上线结果**：
+  - 同步修复 `guardcore.py` 与 `agent/warno_agent.py` 的 `serialize_deck`：`field(v)` 统一改为 `n = max(1, v.bit_length())`（`v=0` 恒编 `000010`），新增真实 `Fh...` 卡组重编码逐位回归测试（`tests/test_deck_engine.py`），并同步部署至 VPS1/VPS3。
 
-### 待核验-001 保安功能（DeckGuard）线上生效状态核查（2026-12-13 22:19 登记 · **状态：待实测**）
-- **背景**：多节点 `room_id` 改造上线后，用户尚未确认保安功能（禁卡/限卡拦截、自动踢人/换卡）在现役线上环境中是否正常生效。
-- **待办计划**：
-  1. 额度刷新后检查 VPS1 / VPS3 采集器 `/states` 中的 `deckguard` 配置与日志，确认网页端配置下发、裸容器名映射、违规判定与执行动作链路闭环；
-  2. 明日 WARNO 游戏更新后，同步执行 `sync_game_data.cmd` 更新卡组解析器与保安规则（适配新补丁的单位卡数、老练等级与平衡性调整）。
+### 待核验-001 保安功能（DeckGuard）实机核查与漏拦漏洞修复（2026-12-13 22:19 登记 · **23:07 已核清并加固上线 @ `v0.2.3` · 状态：fixed**）
+- **实机核查真相**：
+  1. VPS1 `/opt/warno_agent/deck_guard.json`（`warno-server2/8`）与 VPS3 `/opt/warno_agent/deck_guard.json`（`warno-server4`）当前**全服 14 房保安开关均处于 `enabled: false` 关闭状态**，因此未触发拦截属正常；可在网页端「保安」页签开启开关并配置禁卡单位后即刻生效。
+  2. **代码排查出 1 个真实漏拦漏洞并已修复**：实机日志证实游戏服有时只记录 `client_req`（`Client <id> request command : setpvar <id> PlayerDeckContent <code...>`）而不回显 `client_var`，旧版 `maybe_guard` 只挂在 `client_var` 上会导致漏拦。`v0.2.3` 已在 `client_req` 分支补挂 `maybe_guard` 净化回推（且严格禁止 `rcon_cmd` 触发，零回声循环），补齐单测并上线。
+- **后续计划**：明日 WARNO 游戏更新后执行 `sync_game_data.cmd` 更新卡组解析器与保安规则（适配新补丁单位卡数、老练等级与平衡补丁）。
