@@ -3,6 +3,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import warno_agent as A
 
 META = A.load_meta(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'divisions_meta.json'))
+# 元表外的师号（STRAT 场景）。r217301 起 453 已是真实可玩师，改用当前最大师号 +1。
+STRAT_DIV = max(META) + 1
 NAMES = A.load_unit_names(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'unit_names.json'))
 
 def code391():
@@ -41,7 +43,7 @@ class TestWiring(unittest.TestCase):
 
     def test_strat_skip(self):
         st = self.st()
-        c = A.serialize_deck({'version': 3, 'modded': 0, 'division': 453,
+        c = A.serialize_deck({'version': 3, 'modded': 0, 'division': STRAT_DIV,
                               'cards': [{'xp': 0, 'uid': 537, 'tid': 0}], 'xpW': 0, 'unitW': 12, 'tail': '000010'})
         act, _ = A.maybe_guard(st, '1', c, META, NAMES)
         self.assertEqual(act, 'skip_strat')

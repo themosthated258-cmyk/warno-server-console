@@ -534,14 +534,13 @@ def _division_names(divisions, blocks, unit_ids, compiled, english, chinese, loc
         require(key in english and english[key], f'Missing original division name: {descriptor}')
         original = english[key]
         division['name'] = original
-        if not division['packs']:
-            continue
         official = chinese.get(key, '')
         entry = local.get(did, {})
         translated = bool(re.search(r'[\u3400-\u9fff]', official))
         bound = isinstance(entry, dict) and entry.get('originalName') == original and entry.get('descriptor') == descriptor and isinstance(entry.get('name'), str) and bool(entry['name'].strip())
         display = official if translated else entry['name'] if bound else original
         method = 'compiled-hash' if translated else 'local-translation' if bound else 'original'
+        # 官方中文名对战役（不可配置）师团同样适用；shared_export 需要全量 411 个师团的中文名。
         names[did] = display
         provenance[did] = {'displayName': display, 'originalName': original,
             'descriptor': descriptor, 'divisionNameToken': token, 'hash': f'0x{key:016x}',
@@ -549,6 +548,8 @@ def _division_names(divisions, blocks, unit_ids, compiled, english, chinese, loc
             'compiledSource': str(compiled.path), 'officialChineseText': official,
             'method': method, 'needsTranslation': method == 'original',
             'translationNote': entry.get('note', '') if bound and not translated else ''}
+        if not division['packs']:
+            continue
     return names, provenance
 
 

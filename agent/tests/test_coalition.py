@@ -7,6 +7,9 @@ import warno_agent as A
 # DIV_META 模块级已加载（warno_agent.py 尾部 try/load_meta）；此处再显式加载一份
 # 供断言用，与 Task3 测试头一致。若模块级加载失败置空，这里直接失败暴露问题。
 META = A.load_meta(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'divisions_meta.json'))
+# 元表外的师号（STRAT 场景）。r217301 起 453 已是真实可玩师，不能再当未知师用；
+# 取当前最大师号 +1，保证落在 9-bit 师号范围内且不在元表里。
+STRAT_DIV = max(META) + 1
 
 JOIN = 'Client added in session (EugNetId : %s, UserSessionId : 1, socket : 1, IP : 1.2.3.4:1)'
 BAD_CODE = '%%not-base64%%'
@@ -71,13 +74,13 @@ class TestCoalitionDefaults(unittest.TestCase):
         self.assertEqual(p['deck'], '')
 
     def test_unknown_division_coalition_null(self):
-        # 师 453 在元表外（STRAT）：coalition 必须是 null，不猜；师号本身照实记录
+        # 该师在元表外（STRAT）：coalition 必须是 null，不猜；师号本身照实记录
         st = A.State('warno-server1')
-        kind = join_and_deck(st, '79', deck_code(453, cards=[{'xp': 0, 'uid': 537, 'tid': 0}]))
+        kind = join_and_deck(st, '79', deck_code(STRAT_DIV, cards=[{'xp': 0, 'uid': 537, 'tid': 0}]))
         self.assertEqual(kind, 'client_var')
-        self.assertNotIn(453, META)
+        self.assertNotIn(STRAT_DIV, META)
         self.assertIsNone(st.players['79']['coalition'])
-        self.assertEqual(st.players['79']['division'], 453)
+        self.assertEqual(st.players['79']['division'], STRAT_DIV)
 
     def test_bad_code_coalition_and_division_null(self):
         st = A.State('warno-server1')
@@ -187,11 +190,11 @@ class TestHttpStateProjection(unittest.TestCase):
         self.assertEqual(p['division'], 20)
 
     def test_state_container_null_for_unknown_division(self):
-        A.parse_line(self.st, deck_line('77', deck_code(453, cards=[{'xp': 0, 'uid': 537, 'tid': 0}])))
+        A.parse_line(self.st, deck_line('77', deck_code(STRAT_DIV, cards=[{'xp': 0, 'uid': 537, 'tid': 0}])))
         body = self.get('/state?container=warno-server1')
         p = body['online_players'][0]
         self.assertIsNone(p['coalition'])
-        self.assertEqual(p['division'], 453)
+        self.assertEqual(p['division'], STRAT_DIV)
 
 
 # ============================================================
@@ -221,10 +224,10 @@ class TestAuditDivision(unittest.TestCase):
             return [json.loads(x) for x in f if x.strip()]
 
     def test_skip_strat_audit_has_real_division(self):
-        self.parse(deck_line('7', deck_code(453, cards=[{'xp': 0, 'uid': 537, 'tid': 0}])))
+        self.parse(deck_line('7', deck_code(STRAT_DIV, cards=[{'xp': 0, 'uid': 537, 'tid': 0}])))
         recs = [r for r in self.audits() if r['action'] == 'guard_skip_strat']
         self.assertEqual(len(recs), 1)
-        self.assertEqual(recs[0]['division'], 453)    # 修复前恒 null
+        self.assertEqual(recs[0]['division'], STRAT_DIV)    # 修复前恒 null
 
     def test_degrade_complex_audit_has_real_division(self):
         code = deck_code(391, cards=[{'xp': 1, 'uid': 2927, 'tid': 93}, {'xp': 0, 'uid': 200, 'tid': 0}],

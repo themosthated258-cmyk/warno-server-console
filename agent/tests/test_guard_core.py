@@ -4,6 +4,8 @@ import warno_agent as A
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 META = A.load_meta(os.path.join(HERE, '..', 'divisions_meta.json'))
+# 元表外的师号（STRAT 场景）。r217301 起 453 已是真实可玩师，改用当前最大师号 +1。
+STRAT_DIV = max(META) + 1
 # 真实卡组码语料在「卡组解析器」里（2026-11-22 搬过去后改成相对路径）；没有就跳过这条
 CORPUS = os.path.normpath(os.path.join(HERE, '..', '..', '..', 'WARNO卡组解析器',
                                        'WARNO轻量卡组解析器', '调查结果', '真实卡组码语料_1371.txt'))
@@ -14,13 +16,13 @@ def mkdeck(div, cards, tail='000010'):
 
 class TestGuardCore(unittest.TestCase):
     def test_meta_counts(self):
-        self.assertEqual(len(META), 409)
-        self.assertEqual(sum(m['playable'] for m in META.values()), 77)
+        self.assertEqual(len(META), 411)
+        self.assertEqual(sum(m['playable'] for m in META.values()), 79)
         self.assertEqual(META[391]['coal'], 1)
         self.assertEqual(META[20]['coal'], 0)
 
     def test_strat_gate(self):
-        code = mkdeck(453, [{'xp': 0, 'uid': 537, 'tid': 0}, {'xp': 0, 'uid': 200, 'tid': 0}])
+        code = mkdeck(STRAT_DIV, [{'xp': 0, 'uid': 537, 'tid': 0}, {'xp': 0, 'uid': 200, 'tid': 0}])
         r = A.guard_filter(code, {93, 537})
         self.assertTrue(r['ok'])
         self.assertEqual(A.guard_decision(r, META), 'skip_strat')

@@ -236,6 +236,12 @@
       "zh": "阿尔基萨尔"
     },
     {
+      "name": "ALQUIZAR",
+      "code": "_3x3_Alquizar_4vs4_DEST",
+      "mode": "DEST",
+      "zh": "阿尔基萨尔"
+    },
+    {
       "name": "BAHIA DUEL",
       "code": "_3x3_Bahia_1vs1_CONQ_DUEL",
       "mode": "CONQ",
@@ -248,6 +254,12 @@
       "zh": "巴伊亚"
     },
     {
+      "name": "BAHIA",
+      "code": "_3x3_Bahia_2vs2_DEST",
+      "mode": "DEST",
+      "zh": "巴伊亚"
+    },
+    {
       "name": "CIENFUEGOS DUEL",
       "code": "_3x3_Cienfuegos_1vs1_CONQ_DUEL",
       "mode": "CONQ",
@@ -257,6 +269,12 @@
       "name": "CIENFUEGOS",
       "code": "_3x3_Cienfuegos_2vs2_CONQ",
       "mode": "CONQ",
+      "zh": "西恩富戈斯"
+    },
+    {
+      "name": "CIENFUEGOS",
+      "code": "_3x3_Cienfuegos_2vs2_DEST",
+      "mode": "DEST",
       "zh": "西恩富戈斯"
     },
     {
@@ -320,6 +338,12 @@
       "zh": "南方"
     },
     {
+      "name": "DELSUR",
+      "code": "_3x3_DelSur_3vs3_DEST",
+      "mode": "DEST",
+      "zh": "南方"
+    },
+    {
       "name": "EICHE",
       "code": "_3x3_Eiche_10vs10_CONQ",
       "mode": "CONQ",
@@ -378,6 +402,12 @@
       "code": "_3x3_IronWaters_10vs10_DEST",
       "mode": "DEST",
       "zh": "铁水"
+    },
+    {
+      "name": "JATIBONICO",
+      "code": "_3x3_Jatibonico_10vs10_DEST",
+      "mode": "DEST",
+      "zh": "哈蒂博尼科"
     },
     {
       "name": "JATIBONICO DUEL",
@@ -533,6 +563,12 @@
       "name": "SOROA",
       "code": "_3x3_Soroa_3vs3_CONQ",
       "mode": "CONQ",
+      "zh": "索罗阿"
+    },
+    {
+      "name": "SOROA",
+      "code": "_3x3_Soroa_3vs3_DEST",
+      "mode": "DEST",
       "zh": "索罗阿"
     },
     {
@@ -782,6 +818,12 @@
       "zh": "大坝"
     },
     {
+      "name": "REPRESA",
+      "code": "_4x2_Represa_4vs4_DEST",
+      "mode": "DEST",
+      "zh": "大坝"
+    },
+    {
       "name": "TALER",
       "code": "_4x2_Taler_10vs10_CONQ",
       "mode": "CONQ",
@@ -839,6 +881,12 @@
       "name": "ROSARIO",
       "code": "_4x3_Rosario_10vs10_CONQ",
       "mode": "CONQ",
+      "zh": "罗萨里奥"
+    },
+    {
+      "name": "ROSARIO",
+      "code": "_4x3_Rosario_10vs10_DEST",
+      "mode": "DEST",
       "zh": "罗萨里奥"
     },
     {
