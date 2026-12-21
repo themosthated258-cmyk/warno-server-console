@@ -45,7 +45,14 @@ DEFAULT_GAME_DIR = r"E:\SteamLibrary\steamapps\common\WARNO"
 CATEGORY_ORDER = ("Logistic", "Infantry", "Art", "Tanks", "Recons", "DCA", "Helis", "Planes")
 
 AGENT_SYNC_FILES = ("divisions_meta.json", "unit_names.json")
-SHARED_EXPORT_FILES = ("units.json", "divisions.json", "manifest.json", "diff_report.md")
+SHARED_EXPORT_FILES = (
+    "units.json",
+    "divisions.json",
+    "manifest.json",
+    "diff_report.md",
+    "deploy_plan.json",
+    "controller_diff.json",
+)
 DIVISION_DESCRIPTOR_PREFIX = "Descriptor_Deck_Division_"
 DIVISION_DESCRIPTOR_SUFFIX = "_multi"
 
@@ -57,6 +64,14 @@ PUSH_PATH_RE = re.compile(
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().upper()
 
 
 def _write_json(path: Path, obj, pretty: bool = False):
@@ -80,6 +95,89 @@ def _atomic_copy(src: Path, dst: Path):
     tmp = dst.with_name(dst.name + ".tmp")
     shutil.copy2(src, tmp)
     os.replace(tmp, dst)
+
+
+def _parse_sha256sums(text: str) -> dict | None:
+    """解析 `<64位十六进制>  <文件名>` 格式；格式异常返回 None。"""
+    out = {}
+    for line in str(text).splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = re.match(r"^([0-9A-Fa-f]{64})\s+\*?(.+?)$", line)
+        if not m:
+            return None
+        name = m.group(2).strip()
+        if not name or Path(name).name != name:
+            return None
+        out[name] = m.group(1).upper()
+    return out
+
+
+def archive_game_sources(game_dir: Path, revision: int, archives_root: Path | None = None) -> dict:
+    """把源包（base.zip / 可选 MAPS.txt）归档到 data/game_archives/r<revision>/。
+
+    幂等：若目标目录已有合法 SHA256SUMS.txt 且其中列出的文件全部存在并校验通过，
+    直接跳过，不覆盖旧档。
+    """
+    game_dir = Path(game_dir)
+    revision = int(revision)
+    if archives_root is None:
+        archives_root = ROOT / "data" / "game_archives"
+    archives_root = Path(archives_root)
+    target_dir = archives_root / ("r%d" % revision)
+    base_zip = game_dir / "Mods" / "ModData" / "base.zip"
+    if not base_zip.is_file():
+        raise FileNotFoundError("找不到源包 base.zip：%s" % base_zip)
+
+    sums_path = target_dir / "SHA256SUMS.txt"
+    if sums_path.is_file():
+        try:
+            parsed = _parse_sha256sums(sums_path.read_text(encoding="utf-8"))
+        except Exception:
+            parsed = None
+        if parsed:
+            valid = True
+            for name, digest in parsed.items():
+                p = target_dir / name
+                if not p.is_file() or _sha256_file(p).upper() != digest.upper():
+                    valid = False
+                    break
+            if valid:
+                return {
+                    "status": "skipped_existing",
+                    "revision": revision,
+                    "dir": str(target_dir),
+                    "files": sorted(parsed.keys()),
+                }
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    sources = [("base.zip", base_zip)]
+    maps_txt = game_dir / "MAPS.txt"
+    if maps_txt.is_file():
+        sources.append(("MAPS.txt", maps_txt))
+    else:
+        stale_maps = target_dir / "MAPS.txt"
+        if stale_maps.is_file():
+            stale_maps.unlink()
+
+    files = []
+    lines = []
+    for name, src in sources:
+        dst = target_dir / name
+        _atomic_copy(src, dst)
+        digest = _sha256_file(dst).upper()
+        files.append(name)
+        lines.append("%s  %s" % (digest, name))
+    tmp = sums_path.with_name(sums_path.name + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, sums_path)
+    return {
+        "status": "archived",
+        "revision": revision,
+        "dir": str(target_dir),
+        "files": files,
+    }
 
 
 def _load_existing_div_zh(meta_dir: Path) -> dict:
@@ -452,6 +550,134 @@ def snapshot_from_dirs(meta_dir: Path, maps_pool_path: Path | None = None,
     }
 
 
+def _file_digest(path: Path) -> str | None:
+    path = Path(path)
+    if not path.is_file():
+        return None
+    return _sha256_file(path).upper()
+
+
+def _diff_digest_maps(old_files: dict, new_files: dict) -> list[str]:
+    changed = []
+    for rel in sorted(set(old_files) | set(new_files)):
+        if old_files.get(rel) != new_files.get(rel):
+            changed.append(rel)
+    return changed
+
+
+def _web_image_digests(folder: Path) -> dict:
+    folder = Path(folder)
+    if not folder.is_dir():
+        return {}
+    out = {}
+    for p in sorted(folder.iterdir()):
+        if p.is_file() and p.suffix.lower() == ".webp":
+            out[p.name] = _sha256_file(p).upper()
+    return out
+
+
+def compute_deploy_plan(old_root: Path, payload_dir: Path, skip_images: bool = False) -> dict:
+    """在覆盖本地旧数据前，按 SHA-256 计算阶段 3（网页端）与阶段 4（采集器/保安）上线判定。"""
+    old_root = Path(old_root)
+    payload_dir = Path(payload_dir)
+
+    # ---- 阶段 3：Web 控制台 JSON（排除含时间戳的 data_manifest.json）----
+    old_meta = old_root / "meta"
+    new_meta = payload_dir / "meta"
+    old_meta_names = {
+        p.name for p in old_meta.glob("*.json")
+        if p.is_file() and p.name != "data_manifest.json"
+    } if old_meta.is_dir() else set()
+    new_meta_names = {
+        p.name for p in new_meta.glob("*.json")
+        if p.is_file() and p.name != "data_manifest.json"
+    } if new_meta.is_dir() else set()
+    web_old = {"meta/" + name: _file_digest(old_meta / name) for name in old_meta_names}
+    web_new = {"meta/" + name: _file_digest(new_meta / name) for name in new_meta_names}
+    for rel, oldp, newp in (
+        ("data/maps_pool.json", old_root / "data" / "maps_pool.json",
+         payload_dir / "data" / "maps_pool.json"),
+    ):
+        od, nd = _file_digest(oldp), _file_digest(newp)
+        if od is not None or nd is not None:
+            web_old[rel] = od
+            web_new[rel] = nd
+    web_changed_json = _diff_digest_maps(web_old, web_new)
+
+    # ---- 阶段 3：图片 ----
+    web_images_added = web_images_modified = web_images_removed = 0
+    if not skip_images:
+        for sub in ("units", "divisions"):
+            old_imgs = _web_image_digests(old_root / "web" / "images" / sub)
+            new_imgs = _web_image_digests(payload_dir / "images" / sub)
+            web_images_added += len(set(new_imgs) - set(old_imgs))
+            web_images_removed += len(set(old_imgs) - set(new_imgs))
+            web_images_modified += sum(
+                1 for name in set(old_imgs) & set(new_imgs) if old_imgs[name] != new_imgs[name]
+            )
+    web_sync_needed = bool(
+        web_changed_json or web_images_added or web_images_modified or web_images_removed
+    )
+
+    # ---- 阶段 4：agent 同步文件 ----
+    agent_changed_files = []
+    for name in AGENT_SYNC_FILES:
+        new_path = payload_dir / "meta" / name
+        old_path = old_root / "agent" / name
+        if not old_path.is_file():
+            old_path = old_root / "meta" / name
+        if _file_digest(old_path) != _file_digest(new_path):
+            agent_changed_files.append(name)
+    agent_sync_needed = bool(agent_changed_files)
+
+    summary_lines = []
+    if web_sync_needed:
+        parts = []
+        if web_changed_json:
+            shown = "、".join(web_changed_json[:8])
+            if len(web_changed_json) > 8:
+                shown += " 等 %d 个" % len(web_changed_json)
+            parts.append("JSON 变动：%s" % shown)
+        if skip_images:
+            parts.append("图片比对已跳过（--skip-images）")
+        else:
+            parts.append(
+                "图片 新增 %d / 修改 %d / 移除 %d"
+                % (web_images_added, web_images_modified, web_images_removed)
+            )
+        summary_lines.append(
+            "阶段 3（VPS1 warno-web + CDN）：需要同步 —— %s。" % "；".join(parts)
+        )
+    else:
+        suffix = "图片比对已跳过（--skip-images）" if skip_images else "JSON 与图片均零变动"
+        summary_lines.append(
+            "阶段 3（VPS1 warno-web + CDN）：无需同步 —— %s。" % suffix
+        )
+
+    if agent_sync_needed:
+        summary_lines.append(
+            "阶段 4（VPS1/VPS3 warno-agent）：需要同步 —— 变动文件：%s。"
+            % "、".join(agent_changed_files)
+        )
+    else:
+        summary_lines.append(
+            "阶段 4（VPS1/VPS3 warno-agent）：无需同步 —— "
+            "divisions_meta.json / unit_names.json 零变动，无需同步 VPS1/VPS3 warno-agent。"
+        )
+
+    return {
+        "web_sync_needed": web_sync_needed,
+        "web_changed_json": web_changed_json,
+        "web_images_added": web_images_added,
+        "web_images_modified": web_images_modified,
+        "web_images_removed": web_images_removed,
+        "skip_images": bool(skip_images),
+        "agent_sync_needed": agent_sync_needed,
+        "agent_changed_files": agent_changed_files,
+        "summary_lines": summary_lines,
+    }
+
+
 def _md(value) -> str:
     return str("" if value is None else value).replace("|", "\\|").replace("\n", " ")
 
@@ -586,6 +812,101 @@ def _diff_maps(old: dict, new: dict) -> dict:
             renamed.append((code, x, y))
     return {"added": added, "removed": removed, "renamed": renamed,
             "old_map": a, "new_map": b}
+
+
+def build_controller_diff(old: dict, new: dict, runtime: dict, checks: list[dict],
+                          deploy_plan: dict | None = None,
+                          archive: dict | None = None) -> dict:
+    """生成紧凑、机器可读的控制器数据差异 JSON。"""
+    old_manifest = old.get("manifest") or {}
+    new_manifest = new.get("manifest") or {}
+    old_names = old.get("unit_names") or {}
+    new_names = new.get("unit_names") or {}
+    units = _diff_units(old, new)
+    divisions = _diff_divisions(old, new, runtime)
+    pool = _diff_pool(old.get("div_packs") or {}, new.get("div_packs") or {})
+    maps = _diff_maps(old, new)
+
+    price_changes = []
+    for uid, a, b in units["price_rows"]:
+        price_changes.append({
+            "id": int(uid),
+            "name": new_names.get(uid) or old_names.get(uid) or "",
+            "old": int(a),
+            "new": int(b),
+            "delta": int(b) - int(a),
+        })
+
+    return {
+        "old_revision": old_manifest.get("revision"),
+        "new_revision": new_manifest.get("revision"),
+        "old_version": old_manifest.get("data_version"),
+        "new_version": new_manifest.get("data_version"),
+        "generated_at": int(new_manifest.get("generated_at") or time.time()),
+        "counts": {
+            "units": len(new_names),
+            "divisions": len(new.get("divisions_meta") or {}),
+            "playable_divisions": len(new.get("div_packs") or {}),
+            "maps": len(new.get("maps") or []),
+            "old_units": len(old_names),
+            "old_divisions": len(old.get("divisions_meta") or {}),
+            "old_playable_divisions": len(old.get("div_packs") or {}),
+            "old_maps": len(old.get("maps") or []),
+        },
+        "divisions": {
+            "added": [int(x) for x in divisions["added"]],
+            "removed": [int(x) for x in divisions["removed"]],
+            "renamed": [
+                {"id": int(did), "old_name": on, "new_name": nn,
+                 "old_zh": oz, "new_zh": nz}
+                for did, on, oz, nn, nz in divisions["renamed"]
+            ],
+        },
+        "units": {
+            "added": [int(x) for x in units["added"]],
+            "removed": [int(x) for x in units["removed"]],
+            "renamed": [
+                {"id": int(uid), "old": old_names.get(uid), "new": new_names.get(uid)}
+                for uid in units["renamed"]
+            ],
+            "price_changes": price_changes,
+        },
+        "div_packs": {
+            "changed_divs": int(pool["changed_divs"]),
+            "entries_added": int(pool["entries_added"]),
+            "entries_removed": int(pool["entries_removed"]),
+            "fields": dict(pool["fields"]),
+            "cost_rows": int(pool["cost_rows"]),
+            "max_changed": int(pool["max_changed"]),
+            "top": [
+                {
+                    "id": int(did),
+                    "name": (
+                        ((pool["new_packs"].get(did) or {}).get("zh")
+                         or (pool["new_packs"].get(did) or {}).get("name")
+                         or "")
+                    ),
+                    "weight": int(weight),
+                }
+                for did, weight in pool["top"]
+            ],
+        },
+        "maps": {
+            "added": list(maps["added"]),
+            "removed": list(maps["removed"]),
+            "renamed": [
+                {"code": code, "old": a, "new": b}
+                for code, a, b in maps["renamed"]
+            ],
+        },
+        "deploy_plan": deploy_plan or {},
+        "archive": archive or {},
+        "checks_ok": all(bool(c.get("ok")) for c in checks) if checks else True,
+        "checks": [
+            {"key": c.get("key"), "ok": bool(c.get("ok")), "text": c.get("text")}
+            for c in (checks or [])
+        ],
+    }
 
 
 def _parse_serializer(path: Path) -> dict:
@@ -782,8 +1103,51 @@ def compatibility_checks(new: dict, runtime: dict, source_dir: Path | None,
     return checks
 
 
+def render_deploy_plan_lines(deploy_plan: dict) -> list[str]:
+    """把上线判定整理成 Markdown 表格 + 摘要行。"""
+    if not deploy_plan:
+        return []
+    web_need = bool(deploy_plan.get("web_sync_needed"))
+    agent_need = bool(deploy_plan.get("agent_sync_needed"))
+    changed_json = deploy_plan.get("web_changed_json") or []
+    agent_files = deploy_plan.get("agent_changed_files") or []
+    if deploy_plan.get("skip_images"):
+        image_note = "图片比对已跳过"
+    else:
+        image_note = "图片 新增 %d / 修改 %d / 移除 %d" % (
+            int(deploy_plan.get("web_images_added") or 0),
+            int(deploy_plan.get("web_images_modified") or 0),
+            int(deploy_plan.get("web_images_removed") or 0),
+        )
+    web_reason = "JSON 变动 %d 个：%s；%s" % (
+        len(changed_json),
+        "、".join(str(x) for x in changed_json[:8]) + (" 等" if len(changed_json) > 8 else "")
+        if changed_json else "无",
+        image_note,
+    )
+    agent_reason = (
+        "变动文件：%s" % "、".join(str(x) for x in agent_files)
+        if agent_files else "divisions_meta.json / unit_names.json 零变动"
+    )
+    lines = [
+        "## 上线判定（阶段 3 / 阶段 4）",
+        "",
+        "| 阶段 | 目标 | 判定 | 依据 |",
+        "| --- | --- | --- | --- |",
+        "| 阶段 3 | VPS1 `warno-web` + CDN | %s | %s |"
+        % ("**需要同步**" if web_need else "**无需同步**", _md(web_reason)),
+        "| 阶段 4 | VPS1/VPS3 `warno-agent` | %s | %s |"
+        % ("**需要同步**" if agent_need else "**无需同步**", _md(agent_reason)),
+        "",
+    ]
+    for line in deploy_plan.get("summary_lines") or []:
+        lines.append("- %s" % line)
+    lines.append("")
+    return lines
+
+
 def render_diff_report(old: dict, new: dict, runtime: dict, checks: list[dict],
-                       skip_images: bool = False) -> str:
+                       skip_images: bool = False, deploy_plan: dict | None = None) -> str:
     """生成 data/shared_export/diff_report.md 的 Markdown 文本。"""
     old_manifest, new_manifest = old["manifest"], new["manifest"]
     old_rev = old_manifest.get("revision")
@@ -814,8 +1178,12 @@ def render_diff_report(old: dict, new: dict, runtime: dict, checks: list[dict],
     ]
     if skip_images:
         lines.append("- 注意：本次使用 `--skip-images`，图片数量沿用本地现有数据。")
+    lines.append("")
+    if deploy_plan:
+        lines += render_deploy_plan_lines(deploy_plan)
+    else:
+        lines.append("")
     lines += [
-        "",
         "## 总数变化",
         "",
         "| 项目 | 旧 | 新 | 增减 |",
@@ -1005,9 +1373,13 @@ def render_diff_report(old: dict, new: dict, runtime: dict, checks: list[dict],
     return "\n".join(lines)
 
 
-def publish_shared_export(bundle: dict, old_root: Path = ROOT, export_dir: Path | None = None) -> dict:
+def publish_shared_export(bundle: dict, old_root: Path | None = None,
+                          export_dir: Path | None = None,
+                          archive: dict | None = None,
+                          deploy_plan: dict | None = None,
+                          write: bool = True) -> dict:
     """在覆盖本地旧数据前生成 shared_export 与 diff_report（临时目录写入后原子替换）。"""
-    old_root = Path(old_root)
+    old_root = Path(old_root) if old_root is not None else ROOT
     payload_dir = Path(bundle["payload_dir"])
     runtime = bundle["runtime"]
     manifest = bundle["manifest"]
@@ -1031,24 +1403,41 @@ def publish_shared_export(bundle: dict, old_root: Path = ROOT, export_dir: Path 
     source_dir = Path(bundle["source_dir"]) if bundle.get("source_dir") else None
     checks = compatibility_checks(new_snap, runtime, source_dir,
                                   new_snap["div_packs"])
-    report = render_diff_report(old_snap, new_snap, runtime, checks,
-                                skip_images=bool(bundle.get("skip_images")))
+    if deploy_plan is None:
+        deploy_plan = compute_deploy_plan(
+            old_root, payload_dir, skip_images=bool(bundle.get("skip_images"))
+        )
+    archive_info = archive if archive is not None else (bundle.get("archive") or {})
+    report = render_diff_report(
+        old_snap, new_snap, runtime, checks,
+        skip_images=bool(bundle.get("skip_images")),
+        deploy_plan=deploy_plan,
+    )
+    controller_diff = build_controller_diff(
+        old_snap, new_snap, runtime, checks,
+        deploy_plan=deploy_plan, archive=archive_info,
+    )
 
-    export_dir.parent.mkdir(parents=True, exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(prefix=".shared-export-", dir=str(export_dir.parent)))
-    try:
-        _write_json(tmp / "units.json", export["units"], pretty=True)
-        _write_json(tmp / "divisions.json", export["divisions"], pretty=True)
-        _write_json(tmp / "manifest.json", export["manifest"], pretty=True)
-        (tmp / "diff_report.md").write_text(report, encoding="utf-8")
-        export_dir.mkdir(parents=True, exist_ok=True)
-        for name in SHARED_EXPORT_FILES:
-            os.replace(tmp / name, export_dir / name)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    if write:
+        export_dir.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix=".shared-export-", dir=str(export_dir.parent)))
+        try:
+            _write_json(tmp / "units.json", export["units"], pretty=True)
+            _write_json(tmp / "divisions.json", export["divisions"], pretty=True)
+            _write_json(tmp / "manifest.json", export["manifest"], pretty=True)
+            (tmp / "diff_report.md").write_text(report, encoding="utf-8")
+            _write_json(tmp / "deploy_plan.json", deploy_plan, pretty=True)
+            _write_json(tmp / "controller_diff.json", controller_diff, pretty=False)
+            export_dir.mkdir(parents=True, exist_ok=True)
+            for name in SHARED_EXPORT_FILES:
+                os.replace(tmp / name, export_dir / name)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     return {"export_dir": export_dir, "diff_report": export_dir / "diff_report.md",
-            "checks": checks, "export": export}
+            "checks": checks, "export": export, "deploy_plan": deploy_plan,
+            "controller_diff": controller_diff, "archive": archive_info,
+            "report_text": report}
 
 
 def print_diff_summary(new_payload: Path):
@@ -1073,9 +1462,9 @@ def print_diff_summary(new_payload: Path):
 # 本地落盘
 # ---------------------------------------------------------------------------
 
-def apply_local(payload_dir: Path, root: Path = ROOT):
+def apply_local(payload_dir: Path, root: Path | None = None):
     """备份后原子替换本地 meta/、maps_pool.json（两份）、agent/ 元数据与 web/images/。"""
-    root = Path(root)
+    root = Path(root) if root is not None else ROOT
     payload_dir = Path(payload_dir)
     ts = time.strftime("%Y%m%d-%H%M%S")
     bak_root = root / "data" / ".sync_backups" / ("local-bak-" + ts)
@@ -1155,6 +1544,10 @@ def push_to_server(base_url: str, username: str, password: str, bundle: dict, fu
 
     print("      服务端版本：%s -> 新版本：%s" % (remote.get("data_version"), bundle["data_version"]))
     print("      需上传文件：%d / %d 个（%s模式）" % (len(to_upload), len(files_map), "全量" if full else "增量哈希对比"))
+    if (not full and len(to_upload) == 0
+            and remote.get("data_version") == bundle["data_version"]):
+        print("      服务端已是同一 data_version 且无文件差异，跳过 begin/commit 事务。")
+        return
 
     begin = client.request("POST", "/api/admin/data-sync", {
         "action": "begin",
@@ -1212,27 +1605,80 @@ def main(argv=None):
     ap.add_argument("--game", default=DEFAULT_GAME_DIR, help="WARNO 游戏安装目录（默认 %s）" % DEFAULT_GAME_DIR)
     ap.add_argument("--local-only", action="store_true", help="仅更新本地项目 meta/、data/maps_pool.json 与 web/images/")
     ap.add_argument("--push", default="", help="推送目标网页端根地址（如 https://example.xyz）")
+    ap.add_argument("--push-only", action="store_true", help="仅推送线上，不落盘更新本地数据")
     ap.add_argument("--user", default="2779304136", help="超级管理员登录账号")
     ap.add_argument("--password", default="", help="超级管理员密码（留空则交互提示输入）")
     ap.add_argument("--full", action="store_true", help="强制全量推送全部文件并清理旧图")
     ap.add_argument("--skip-images", action="store_true", help="跳过 WebP 图片提取（仅提 JSON 规则）")
+    ap.add_argument("--no-archive", action="store_true", help="不归档源包（默认归档到 data/game_archives/r<rev>）")
+    ap.add_argument("--check-only", action="store_true", help="只看不改：全量临时解包、自检、差异与上线判定，不写任何本地文件")
     ap.add_argument("--no-pause", action="store_true", help="命令行批处理用：结束后不 pause（由 .cmd 处理）")
     a = ap.parse_args(argv)
+
+    if a.check_only and a.push:
+        print("[ERROR] --check-only 与 --push 互斥：--check-only 模式下不允许推送线上。")
+        return 2
+    if a.push_only and not a.push:
+        print("[ERROR] --push-only 需要同时指定 --push <URL>。")
+        return 2
 
     game_dir = Path(a.game)
     with tempfile.TemporaryDirectory(prefix="warno-full-sync-") as td:
         bundle = extract_full_to_staging(game_dir, Path(td), skip_images=a.skip_images)
         print_diff_summary(bundle["payload_dir"])
-        print("[5/6] 生成 data/shared_export 与差异报告...")
-        published = publish_shared_export(bundle)
-        print("      已写入：%s" % published["export_dir"])
-        print("      差异报告：%s" % published["diff_report"])
+        revision = int(bundle["manifest"]["revision"])
+        if a.check_only:
+            archive_info = {
+                "status": "skipped_check_only",
+                "revision": revision,
+                "dir": str(ROOT / "data" / "game_archives" / ("r%d" % revision)),
+                "files": [],
+            }
+        elif a.push_only:
+            archive_info = {
+                "status": "skipped_push_only",
+                "revision": revision,
+                "dir": str(ROOT / "data" / "game_archives" / ("r%d" % revision)),
+                "files": [],
+            }
+        elif a.no_archive:
+            archive_info = {
+                "status": "disabled",
+                "revision": revision,
+                "dir": "",
+                "files": [],
+            }
+        else:
+            archive_info = archive_game_sources(game_dir, revision)
+        bundle["archive"] = archive_info
+        print("[5/6] %s data/shared_export 与差异报告..." % (
+            "计算（--check-only 不写入）" if a.check_only
+            else ("计算（--push-only 不落盘本地）" if a.push_only else "生成")
+        ))
+        published = publish_shared_export(
+            bundle, old_root=ROOT, archive=archive_info,
+            write=not (a.check_only or a.push_only),
+        )
+        deploy_plan = published.get("deploy_plan") or {}
+        if not a.check_only and not a.push_only:
+            print("      源包归档：%s" % archive_info.get("status"))
+            print("      已写入：%s" % published["export_dir"])
+            print("      差异报告：%s" % published["diff_report"])
+        print("      阶段 3 / 阶段 4 上线判定：")
+        for line in deploy_plan.get("summary_lines") or []:
+            print("        - %s" % line)
+        if a.check_only:
+            print("      （--check-only：未写入 meta/、maps_pool、agent/、web/images、备份、归档或 shared_export）")
+            return 0
         if a.push:
             pw = a.password or getpass.getpass("请输入超级管理员 %s 的密码: " % a.user)
             push_to_server(a.push, a.user, pw, bundle, full=a.full)
+            if not a.push_only:
+                apply_local(bundle["payload_dir"])
         else:
             apply_local(bundle["payload_dir"])
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

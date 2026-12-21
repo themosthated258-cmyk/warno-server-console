@@ -27,10 +27,12 @@ import argparse
 import collections
 import csv
 import datetime as _dt
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import sys
 import zipfile
 from pathlib import Path
@@ -645,7 +647,11 @@ def unit_meta() -> dict:
         for u in json.loads(p.read_text(encoding="utf-8")):
             desc = (u.get("descriptorName") or "").replace("Descriptor_Unit_", "")
             if desc:
-                out[desc] = {"name": u.get("name") or desc, "country": u.get("country") or ""}
+                out[desc] = {
+                    "name": u.get("name") or desc,
+                    "country": u.get("country") or "",
+                    "cost": u.get("commandPoints"),
+                }
     return out
 
 
@@ -657,6 +663,25 @@ FIELDS_ARTY = [
     "aim_s", "deploy_s", "has_radio", "corr_mult", "is_reservist", "shots", "salves", "total_ammo",
     "shot_gap_s", "salvo_cycle_s", "speed", "range_m", "min_range_m", "splash_r_m", "dmg",
     "supp_r_m", "supp", "disp_min_m", "disp_max_m", "fire", "fire_prob", "xp_pack", "div_cap",
+]
+
+FIELDS_ARTY_PREV = [
+    "cost", "max_guns", "aim_s", "deploy_s", "shots", "salves", "total_ammo", "shot_gap_s",
+    "salvo_cycle_s", "speed", "range_m", "min_range_m", "splash_r_m", "dmg", "supp_r_m", "supp",
+    "disp_min_m", "disp_max_m",
+]
+
+FIELDS_AIRCRAFT_PREV = [
+    "cost", "max_guns", "n", "bays", "v", "stick_m", "spacing_m", "r", "dmg", "rs", "supp",
+    "cover", "disp", "width", "alt", "max_range_m",
+]
+
+FIELDS_FIRE_PREV = ["radius_m", "ttl_s", "tick_s", "burn_dps", "burn_supp_per_s"]
+
+FIELDS_BURN_PREV = [
+    "fire", "fire_short", "kind", "family", "dmg", "supp", "r_m", "rs_m", "shots", "dt",
+    "salvo_gap_s", "range_m", "aim_s", "proj_speed", "fire_prob", "div_cap",
+    "burn_dps", "burn_supp_per_s", "burn_ttl_s", "burn_radius_m",
 ]
 
 
@@ -736,6 +761,8 @@ def build_artillery(
                     "xp_pack": u["xp_pack"],
                     "legacy_scope": (u["xp_pack"] or "").endswith("XP_pack_artillery"),
                     "div_cap": div_caps.get(short),
+                    "cost": (names.get(short) or {}).get("cost"),
+                    "max_guns": div_caps.get(short),
                     "flight_s_at_max": round(a["rng_m"] / a["proj_speed"], 2) if a["proj_speed"] else None,
                 }
             )
@@ -822,6 +849,8 @@ def build_aircraft(units: dict, ammo: dict, weapons: dict, div_caps: dict, names
                     "hit_prob": a["hit_mod"] if method == "lgb" else 0.0,
                     "force_top": a["force_top"],
                     "div_cap": div_caps.get(short),
+                    "cost": (names.get(short) or {}).get("cost"),
+                    "max_guns": div_caps.get(short),
                 }
             )
     order = {"level": 0, "dive": 1, "dispenser": 2, "lgb": 3}
@@ -901,6 +930,8 @@ def build_burn_rows(units, ammo, div_caps, names, fires) -> list[dict]:
                     ),
                     "xp_pack": u["xp_pack"],
                     "div_cap": div_caps.get(short),
+                    "cost": (names.get(short) or {}).get("cost"),
+                    "max_guns": div_caps.get(short),
                 }
             )
     rows.sort(key=lambda r: (0 if r["indirect"] else 1, -(r["r_m"] or 0)))
@@ -1035,6 +1066,384 @@ def _keep_old_arty(r: dict) -> bool:
 
 def _short_key(k):
     return " / ".join(str(x) for x in k)
+
+
+def _empty_diff():
+    return {"added": [], "removed": [], "changed": [], "per_field": collections.Counter()}
+
+
+def _norm_deep(value, digits=6):
+    if isinstance(value, dict):
+        return {str(k): _norm_deep(v, digits) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, list):
+        return [_norm_deep(v, digits) for v in value]
+    return _norm(value, digits)
+
+
+def load_previous_snapshot(out_dir: Path) -> dict | None:
+    """从 out_dir 当前已有导出中加载上一版快照；必须存在 manifest.json。"""
+    out_dir = Path(out_dir)
+    manifest = _load_json(out_dir / "manifest.json")
+    if not isinstance(manifest, dict) or manifest.get("revision") is None:
+        return None
+    try:
+        prev_rev = int(manifest["revision"])
+    except (TypeError, ValueError):
+        return None
+
+    def first_obj(*names):
+        for name in names:
+            p = out_dir / name
+            if p.is_file():
+                obj = _load_json(p)
+                if obj is not None:
+                    return obj
+        return None
+
+    def rows_of(obj, key="rows"):
+        if isinstance(obj, dict):
+            val = obj.get(key)
+            return val if isinstance(val, list) else []
+        if isinstance(obj, list):
+            return obj
+        return []
+
+    arts_obj = first_obj("artillery.json", "artillery_r%d.json" % prev_rev)
+    air_obj = first_obj("aircraft_bombs.json", "aircraft_bombs_r%d.json" % prev_rev)
+    fire_obj = first_obj("fire_specs.json")
+    napalm_obj = first_obj("napalm_weapons.json")
+    dmg_obj = first_obj("damage_resistance.json")
+    terr_obj = first_obj("terrains_and_constants.json")
+    fires = {}
+    if isinstance(fire_obj, dict) and isinstance(fire_obj.get("descriptors"), dict):
+        fires = fire_obj["descriptors"]
+    return {
+        "dir": str(out_dir),
+        "revision": prev_rev,
+        "manifest": manifest,
+        "artillery": rows_of(arts_obj),
+        "aircraft": rows_of(air_obj),
+        "fires": fires,
+        "burn_weapons": rows_of(napalm_obj, "entries"),
+        "damage_resistance": dmg_obj if isinstance(dmg_obj, dict) else {},
+        "terrains_constants": terr_obj if isinstance(terr_obj, dict) else {},
+    }
+
+
+def diff_fires_previous(old_fires, new_fires) -> dict:
+    def to_rows(fires):
+        if not isinstance(fires, dict):
+            return []
+        out = []
+        for name, spec in fires.items():
+            if isinstance(spec, dict):
+                row = dict(spec)
+                row.setdefault("name", name)
+                out.append(row)
+        return out
+
+    old_rows, new_rows = to_rows(old_fires), to_rows(new_fires)
+    if not old_rows:
+        return _empty_diff()
+    return diff_index(old_rows, new_rows, ("name",), FIELDS_FIRE_PREV)
+
+
+def _prep_burn_rows(rows) -> list[dict]:
+    out = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        row = dict(r)
+        burn = r.get("burn") if isinstance(r.get("burn"), dict) else {}
+        row["burn_dps"] = burn.get("dps")
+        row["burn_supp_per_s"] = burn.get("supp_per_s")
+        row["burn_ttl_s"] = burn.get("ttl_s")
+        row["burn_radius_m"] = burn.get("radius_m")
+        out.append(row)
+    return out
+
+
+def diff_burn_previous(old_rows, new_rows) -> dict:
+    old_prep = _prep_burn_rows(old_rows)
+    if not old_prep:
+        return _empty_diff()
+    return diff_index(old_prep, _prep_burn_rows(new_rows), ("unit", "ammo"), FIELDS_BURN_PREV)
+
+
+def diff_damage_previous(old_obj, new_obj) -> dict:
+    old_obj = old_obj if isinstance(old_obj, dict) else {}
+    new_obj = new_obj if isinstance(new_obj, dict) else {}
+    old_matrix = old_obj.get("matrix") if isinstance(old_obj.get("matrix"), dict) else {}
+    new_matrix = new_obj.get("matrix") if isinstance(new_obj.get("matrix"), dict) else {}
+    empty = {
+        "rows_added": [], "rows_removed": [], "cols_added": [], "cols_removed": [],
+        "changed": [], "common_rows": 0, "common_cols": 0,
+    }
+    if not old_matrix:
+        return empty
+    old_rows = [str(x) for x in (old_obj.get("rows") or [])]
+    new_rows = [str(x) for x in (new_obj.get("rows") or [])]
+    old_cols = [str(x) for x in (old_obj.get("columns") or [])]
+    new_cols = [str(x) for x in (new_obj.get("columns") or [])]
+    old_row_set, new_row_set = set(old_rows), set(new_rows)
+    old_col_set, new_col_set = set(old_cols), set(new_cols)
+    rows_added = [r for r in new_rows if r not in old_row_set]
+    rows_removed = [r for r in old_rows if r not in new_row_set]
+    cols_added = [c for c in new_cols if c not in old_col_set]
+    cols_removed = [c for c in old_cols if c not in new_col_set]
+    common_rows = [r for r in new_rows if r in old_row_set]
+    common_cols = [c for c in new_cols if c in old_col_set]
+    changed = []
+    for rk in common_rows:
+        old_row = old_matrix.get(rk) if isinstance(old_matrix.get(rk), dict) else {}
+        new_row = new_matrix.get(rk) if isinstance(new_matrix.get(rk), dict) else {}
+        for ck in common_cols:
+            if ck not in old_row and ck not in new_row:
+                continue
+            ov, nv = old_row.get(ck), new_row.get(ck)
+            if ov is None or nv is None:
+                if ov != nv:
+                    changed.append({"row": rk, "col": ck, "old": ov, "new": nv})
+                continue
+            try:
+                if abs(float(ov) - float(nv)) > 1e-6:
+                    changed.append({"row": rk, "col": ck, "old": ov, "new": nv})
+            except (TypeError, ValueError):
+                if ov != nv:
+                    changed.append({"row": rk, "col": ck, "old": ov, "new": nv})
+    return {
+        "rows_added": rows_added,
+        "rows_removed": rows_removed,
+        "cols_added": cols_added,
+        "cols_removed": cols_removed,
+        "changed": changed,
+        "common_rows": len(common_rows),
+        "common_cols": len(common_cols),
+    }
+
+
+def diff_terrains_constants_previous(old_obj, new_obj) -> dict:
+    old_obj = old_obj if isinstance(old_obj, dict) else {}
+    new_obj = new_obj if isinstance(new_obj, dict) else {}
+    terrain_changed = []
+    terrains_added = []
+    terrains_removed = []
+    old_t = old_obj.get("terrains") if isinstance(old_obj.get("terrains"), dict) else {}
+    new_t = new_obj.get("terrains") if isinstance(new_obj.get("terrains"), dict) else {}
+    if old_t:
+        for name in sorted(set(old_t) | set(new_t)):
+            if name not in old_t:
+                terrains_added.append(name)
+                continue
+            if name not in new_t:
+                terrains_removed.append(name)
+                continue
+            a, b = old_t[name] if isinstance(old_t[name], dict) else {}, new_t[name] if isinstance(new_t[name], dict) else {}
+            for field in ("concealment_bonus", "inflammability_probability",
+                          "dissimulation_air", "dissimulation_ground", "height_m"):
+                if _norm_deep(a.get(field)) != _norm_deep(b.get(field)):
+                    terrain_changed.append({"terrain": name, "field": field,
+                                            "old": a.get(field), "new": b.get(field)})
+            if _norm_deep(a.get("damage_modifiers")) != _norm_deep(b.get("damage_modifiers")):
+                terrain_changed.append({"terrain": name, "field": "damage_modifiers",
+                                        "old": a.get("damage_modifiers"), "new": b.get("damage_modifiers")})
+
+    old_speed = old_obj.get("terrain_speed_factors") if isinstance(old_obj.get("terrain_speed_factors"), dict) else {}
+    new_speed = new_obj.get("terrain_speed_factors") if isinstance(new_obj.get("terrain_speed_factors"), dict) else {}
+    speed_changed = []
+    if old_speed:
+        for move in sorted(set(old_speed) | set(new_speed)):
+            a = old_speed.get(move) if isinstance(old_speed.get(move), dict) else {}
+            b = new_speed.get(move) if isinstance(new_speed.get(move), dict) else {}
+            for terrain in sorted(set(a) | set(b)):
+                if _norm_deep(a.get(terrain)) != _norm_deep(b.get(terrain)):
+                    speed_changed.append({
+                        "move": move, "terrain": terrain,
+                        "old": a.get(terrain), "new": b.get(terrain),
+                    })
+
+    old_const = old_obj.get("constants") if isinstance(old_obj.get("constants"), dict) else {}
+    new_const = new_obj.get("constants") if isinstance(new_obj.get("constants"), dict) else {}
+    const_added, const_removed, const_changed = [], [], []
+    if old_const:
+        for key in sorted(set(old_const) | set(new_const)):
+            if key not in old_const:
+                const_added.append({"key": key, "new": new_const.get(key)})
+            elif key not in new_const:
+                const_removed.append({"key": key, "old": old_const.get(key)})
+            elif _norm_deep(old_const.get(key)) != _norm_deep(new_const.get(key)):
+                const_changed.append({"key": key, "old": old_const.get(key),
+                                      "new": new_const.get(key)})
+
+    changed_count = (len(terrains_added) + len(terrains_removed) + len(terrain_changed)
+                     + len(speed_changed) + len(const_added) + len(const_removed)
+                     + len(const_changed))
+    return {
+        "terrains": {
+            "added": terrains_added,
+            "removed": terrains_removed,
+            "changed": terrain_changed,
+        },
+        "terrain_speed": {"changed": speed_changed},
+        "constants": {
+            "added": const_added,
+            "removed": const_removed,
+            "changed": const_changed,
+        },
+        "changed_count": changed_count,
+    }
+
+
+def _cap_list(items, limit: int = 200):
+    items = list(items)
+    if len(items) <= limit:
+        return items, False
+    return items[:limit], True
+
+
+def summarize_diff_index(diff: dict, limit: int = 200) -> dict:
+    added = list(diff.get("added") or [])
+    removed = list(diff.get("removed") or [])
+    changed = []
+    for c in diff.get("changed") or []:
+        item = dict(c)
+        if isinstance(item.get("key"), tuple):
+            item["key"] = list(item["key"])
+        changed.append(item)
+    added_cap, a_tr = _cap_list(added, limit)
+    removed_cap, r_tr = _cap_list(removed, limit)
+    changed_cap, c_tr = _cap_list(changed, limit)
+    per_field = diff.get("per_field") or {}
+    if isinstance(per_field, collections.Counter):
+        per_field = dict(per_field)
+    return {
+        "added_count": len(added),
+        "removed_count": len(removed),
+        "changed_count": len(changed),
+        "added": added_cap,
+        "removed": removed_cap,
+        "changed": changed_cap,
+        "per_field": per_field,
+        "truncated": bool(a_tr or r_tr or c_tr),
+    }
+
+
+def summarize_damage(diff: dict, limit: int = 200) -> dict:
+    changed = list(diff.get("changed") or [])
+    changed_cap, c_tr = _cap_list(changed, limit)
+    rows_added, ra_tr = _cap_list(diff.get("rows_added") or [], limit)
+    rows_removed, rr_tr = _cap_list(diff.get("rows_removed") or [], limit)
+    cols_added, ca_tr = _cap_list(diff.get("cols_added") or [], limit)
+    cols_removed, cr_tr = _cap_list(diff.get("cols_removed") or [], limit)
+    return {
+        "common_rows": int(diff.get("common_rows") or 0),
+        "common_cols": int(diff.get("common_cols") or 0),
+        "rows_added_count": len(diff.get("rows_added") or []),
+        "rows_removed_count": len(diff.get("rows_removed") or []),
+        "cols_added_count": len(diff.get("cols_added") or []),
+        "cols_removed_count": len(diff.get("cols_removed") or []),
+        "changed_cells": len(changed),
+        "rows_added": rows_added,
+        "rows_removed": rows_removed,
+        "cols_added": cols_added,
+        "cols_removed": cols_removed,
+        "changed": changed_cap,
+        "truncated": bool(c_tr or ra_tr or rr_tr or ca_tr or cr_tr),
+    }
+
+
+def summarize_legacy_damage(diff: dict, limit: int = 200) -> dict:
+    changed = list(diff.get("changed") or [])
+    changed_cap, c_tr = _cap_list(changed, limit)
+    return {
+        "old_groups": int(diff.get("old_groups") or 0),
+        "common_rows": int(diff.get("common") or 0),
+        "common": int(diff.get("common") or 0),
+        "changed_cells": len(changed),
+        "changed": changed_cap,
+        "truncated": bool(c_tr),
+    }
+
+
+def summarize_terrains_constants(diff: dict, limit: int = 200) -> dict:
+    t = diff.get("terrains") or {}
+    s = diff.get("terrain_speed") or {}
+    c = diff.get("constants") or {}
+    t_added, t_a_tr = _cap_list(t.get("added") or [], limit)
+    t_removed, t_r_tr = _cap_list(t.get("removed") or [], limit)
+    t_changed, t_c_tr = _cap_list(t.get("changed") or [], limit)
+    s_changed, s_c_tr = _cap_list(s.get("changed") or [], limit)
+    c_added, c_a_tr = _cap_list(c.get("added") or [], limit)
+    c_removed, c_r_tr = _cap_list(c.get("removed") or [], limit)
+    c_changed, c_c_tr = _cap_list(c.get("changed") or [], limit)
+    return {
+        "changed_count": int(diff.get("changed_count") or 0),
+        "terrains": {"added": t_added, "removed": t_removed, "changed": t_changed},
+        "terrain_speed": {"changed": s_changed},
+        "constants": {"added": c_added, "removed": c_removed, "changed": c_changed},
+        "truncated": bool(t_a_tr or t_r_tr or t_c_tr or s_c_tr or c_a_tr or c_r_tr or c_c_tr),
+    }
+
+
+def _json_summary_has_changes(summary: dict) -> bool:
+    for key in ("artillery", "aircraft", "fires", "burn_weapons"):
+        item = summary.get(key) or {}
+        if (item.get("added_count") or item.get("removed_count")
+                or item.get("changed_count")):
+            return True
+    dmg = summary.get("damage") or {}
+    if (dmg.get("changed_cells") or dmg.get("rows_added_count")
+            or dmg.get("rows_removed_count") or dmg.get("cols_added_count")
+            or dmg.get("cols_removed_count")):
+        return True
+    tc = summary.get("terrains_constants") or {}
+    if tc.get("changed_count"):
+        return True
+    return False
+
+
+def archive_previous_snapshot(out_dir: Path, prev_rev: int) -> dict:
+    """把上一版顶层 JSON 快照归档到 out_dir/history/r<prev_rev>/；已有 manifest 则跳过。"""
+    out_dir = Path(out_dir)
+    hist_dir = out_dir / "history" / ("r%d" % int(prev_rev))
+    if (hist_dir / "manifest.json").is_file():
+        return {"status": "skipped_existing", "dir": str(hist_dir), "files": []}
+    hist_dir.mkdir(parents=True, exist_ok=True)
+    files = []
+    for src in sorted(out_dir.glob("*.json")):
+        if not src.is_file():
+            continue
+        dst = hist_dir / src.name
+        tmp = dst.with_name(dst.name + ".tmp")
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+        files.append(src.name)
+    return {"status": "archived", "dir": str(hist_dir), "files": files}
+
+
+def cleanup_old_versioned(out_dir: Path, rev: int) -> list[str]:
+    out_dir = Path(out_dir)
+    keep = {"artillery_r%d.json" % rev, "aircraft_bombs_r%d.json" % rev}
+    removed = []
+    for pattern in ("artillery_r*.json", "aircraft_bombs_r*.json"):
+        for p in sorted(out_dir.glob(pattern)):
+            if not p.is_file():
+                continue
+            if not re.match(r"^(?:artillery|aircraft_bombs)_r\d+\.json$", p.name):
+                continue
+            if p.name in keep:
+                continue
+            p.unlink()
+            removed.append(p.name)
+    return removed
+
+
+def _sha256_file_lower(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 # --------------------------------------------------------------------------- #
@@ -1513,6 +1922,376 @@ def _rocket_verdict(ctx) -> str:
     )
 
 
+def _cell(value) -> str:
+    return str("" if value is None else value).replace("|", "\\|").replace("\n", " ")
+
+
+def _category_changed(summary_cat: dict) -> bool:
+    if not isinstance(summary_cat, dict):
+        return False
+    return bool(
+        summary_cat.get("added_count") or summary_cat.get("removed_count")
+        or summary_cat.get("changed_count")
+    )
+
+
+def print_tactical_summary(summary: dict, mode: str, prev_rev, rev: int):
+    label = ("r%d → r%d" % (int(prev_rev), int(rev))) if mode == "previous" else ("legacy 基线 → r%d" % int(rev))
+    print("      基线：%s（baseline_mode=%s）" % (label, mode))
+    art = summary.get("artillery") or {}
+    air = summary.get("aircraft") or {}
+    fires = summary.get("fires") or {}
+    burn = summary.get("burn_weapons") or {}
+    dmg = summary.get("damage") or {}
+    tc = summary.get("terrains_constants") or {}
+    print("      火炮：新增 %d / 移除 %d / 字段变动 %d；航弹：新增 %d / 移除 %d / 字段变动 %d"
+          % (art.get("added_count", 0), art.get("removed_count", 0), art.get("changed_count", 0),
+             air.get("added_count", 0), air.get("removed_count", 0), air.get("changed_count", 0)))
+    print("      火焰描述符：新增 %d / 移除 %d / 变动 %d；燃烧/温压：新增 %d / 移除 %d / 变动 %d"
+          % (fires.get("added_count", 0), fires.get("removed_count", 0), fires.get("changed_count", 0),
+             burn.get("added_count", 0), burn.get("removed_count", 0), burn.get("changed_count", 0)))
+    print("      装甲矩阵：变化格 %d（行 +%d/-%d，列 +%d/-%d）；地形与常数：变动 %d"
+          % (dmg.get("changed_cells", 0),
+             dmg.get("rows_added_count", 0), dmg.get("rows_removed_count", 0),
+             dmg.get("cols_added_count", 0), dmg.get("cols_removed_count", 0),
+             tc.get("changed_count", 0)))
+    print("      是否有变动：%s" % ("是" if summary.get("has_changes") else "否（0 变动）"))
+
+
+def render_previous_report(ctx: dict) -> str:
+    """previous 模式报告：基线为上一版导出，逐项列出各分类变动明细。"""
+    rev = ctx["revision"]
+    prev = ctx["prev_revision"]
+    s = ctx["summary"]
+    lines = []
+    A = lines.append
+    A(f"# Phase 2 战术数值重抽报告（r{rev}）")
+    A("")
+    A(f"- 生成时间：{ctx['generated_at']}")
+    A(f"- 生成命令：`python tools/export_tactical_data.py --revision {rev}`")
+    A(f"- 数据源：`{ctx['zip']}`（明文 NDF，{ctx['zip_size_mb']:.1f} MB）")
+    A(f"- 基线：上一版导出 r{prev}（`{ctx.get('baseline_dir') or ''}`）")
+    A(f"- 对比模式：previous（r{prev} → r{rev}）")
+    A("- 口径：1 GRU = 1 游戏米；伤害/压制为 NDF 原值（单发或单 tick），未做游戏内缩放。")
+    A("")
+
+    A("## 0. 变更摘要")
+    A("")
+    A(f"- **总体变更**：{'有变动' if s.get('has_changes') else '0 变动'}。")
+    for key, label in (
+        ("artillery", "火炮（artillery）"),
+        ("aircraft", "航弹（aircraft）"),
+        ("fires", "火焰描述符（fires）"),
+        ("burn_weapons", "燃烧/温压武器（burn_weapons）"),
+    ):
+        cat = s.get(key) or {}
+        if _category_changed(cat):
+            A(f"- {label}：新增 {cat.get('added_count', 0)}、移除 {cat.get('removed_count', 0)}、"
+              f"字段变动 {cat.get('changed_count', 0)}。")
+        else:
+            A(f"- {label}：**0 变动**。")
+    dmg = s.get("damage") or {}
+    if (dmg.get("changed_cells") or dmg.get("rows_added_count") or dmg.get("rows_removed_count")
+            or dmg.get("cols_added_count") or dmg.get("cols_removed_count")):
+        A(f"- 装甲矩阵（damage）：变化格 {dmg.get('changed_cells', 0)}，"
+          f"行 +{dmg.get('rows_added_count', 0)}/-{dmg.get('rows_removed_count', 0)}，"
+          f"列 +{dmg.get('cols_added_count', 0)}/-{dmg.get('cols_removed_count', 0)}。")
+    else:
+        A("- 装甲矩阵（damage）：**0 变动**。")
+    tc = s.get("terrains_constants") or {}
+    A(f"- 地形与常数（terrains_constants）：**{tc.get('changed_count', 0)} 变动**。")
+    A("")
+
+    def section_diff_index(idx_title: str, key: str, id_fields: tuple[str, ...]):
+        cat = s.get(key) or {}
+        A(f"## {idx_title}")
+        A("")
+        if not _category_changed(cat):
+            A("**0 变动**。")
+            A("")
+            return
+        A(f"- 新增 {cat.get('added_count', 0)} 行、移除 {cat.get('removed_count', 0)} 行、"
+          f"字段变动 {cat.get('changed_count', 0)} 处。")
+        if cat.get("truncated"):
+            A("- 注意：明细过长，以下仅展示前 200 条（完整统计见 `diff_summary.json`）。")
+        A("")
+        if cat.get("added"):
+            A("### 新增行")
+            A("")
+            headers = ["标识"] + list(id_fields[1:]) + ["关键数值"]
+            rows = []
+            for r in cat["added"]:
+                ident = [" / ".join(str(r.get(k, "")) for k in id_fields)]
+                extra = [r.get(k) for k in id_fields[1:]]
+                key_vals = " / ".join(
+                    f"{k}={_fmt(r.get(k))}" for k in
+                    ("range_m", "dmg", "splash_r_m", "r", "n", "fire")
+                    if r.get(k) is not None
+                )
+                rows.append(ident + extra + [key_vals])
+            A(md_table(headers, rows))
+            A("")
+        if cat.get("removed"):
+            A("### 移除行")
+            A("")
+            rows = []
+            for r in cat["removed"]:
+                rows.append([" / ".join(str(r.get(k, "")) for k in id_fields),
+                             " / ".join(f"{k}={_fmt(r.get(k))}" for k in ("name", "dmg") if r.get(k) is not None)])
+            A(md_table(["标识", "概要"], rows))
+            A("")
+        if cat.get("changed"):
+            A("### 逐字段变化")
+            A("")
+            rows = []
+            for c in cat["changed"]:
+                rows.append([_short_key(c.get("key") or []), c.get("field"),
+                             _fmt(c.get("old")), _fmt(c.get("new"))])
+            A(md_table(["键", "字段", "旧", "新"], rows))
+            A("")
+
+    section_diff_index("1. 火炮（artillery）", "artillery", ("unit", "ammo"))
+    section_diff_index("2. 航弹（aircraft）", "aircraft", ("unit", "ammo"))
+    section_diff_index("3. 火焰描述符（fires）", "fires", ("name",))
+    section_diff_index("4. 燃烧/温压武器（burn_weapons）", "burn_weapons", ("unit", "ammo"))
+
+    A("## 5. 装甲矩阵（damage）")
+    A("")
+    if (dmg.get("changed_cells") or dmg.get("rows_added_count") or dmg.get("rows_removed_count")
+            or dmg.get("cols_added_count") or dmg.get("cols_removed_count")):
+        A(f"- 共同行 {dmg.get('common_rows', 0)} / 共同列 {dmg.get('common_cols', 0)}；"
+          f"单元格变化 {dmg.get('changed_cells', 0)} 处。")
+        if dmg.get("rows_added"):
+            A(f"- 新增行：{', '.join(str(x) for x in dmg['rows_added'])}")
+        if dmg.get("rows_removed"):
+            A(f"- 移除行：{', '.join(str(x) for x in dmg['rows_removed'])}")
+        if dmg.get("cols_added"):
+            A(f"- 新增列：{', '.join(str(x) for x in dmg['cols_added'])}")
+        if dmg.get("cols_removed"):
+            A(f"- 移除列：{', '.join(str(x) for x in dmg['cols_removed'])}")
+        A("")
+        if dmg.get("changed"):
+            A("### 单元格变化")
+            A("")
+            A(md_table(["行", "列", "旧", "新"],
+                       [[c.get("row"), c.get("col"), _fmt(c.get("old")), _fmt(c.get("new"))]
+                        for c in dmg["changed"]]))
+            A("")
+    else:
+        A("**0 变动**。")
+        A("")
+
+    A("## 6. 地形与常数（terrains_constants）")
+    A("")
+    if tc.get("changed_count"):
+        t = tc.get("terrains") or {}
+        sp = tc.get("terrain_speed") or {}
+        co = tc.get("constants") or {}
+        if t.get("added") or t.get("removed") or t.get("changed"):
+            A("### 地形掩体/属性")
+            A("")
+            rows = []
+            for name in t.get("added") or []:
+                rows.append([name, "新增", "—", "—"])
+            for name in t.get("removed") or []:
+                rows.append([name, "移除", "—", "—"])
+            for c in t.get("changed") or []:
+                rows.append([c.get("terrain"), c.get("field"), _fmt(c.get("old")), _fmt(c.get("new"))])
+            A(md_table(["地形", "字段", "旧", "新"], rows))
+            A("")
+        if (sp.get("changed")):
+            A("### 地形移速系数")
+            A("")
+            A(md_table(["移动类型", "地形", "旧", "新"],
+                       [[c.get("move"), c.get("terrain"), _fmt(c.get("old")), _fmt(c.get("new"))]
+                        for c in sp["changed"]]))
+            A("")
+        if co.get("added") or co.get("removed") or co.get("changed"):
+            A("### 核心常数")
+            A("")
+            rows = []
+            for c in co.get("added") or []:
+                rows.append([c.get("key"), "新增", "—", _fmt(c.get("new"))])
+            for c in co.get("removed") or []:
+                rows.append([c.get("key"), "移除", _fmt(c.get("old")), "—"])
+            for c in co.get("changed") or []:
+                rows.append([c.get("key"), "修改", _fmt(c.get("old")), _fmt(c.get("new"))])
+            A(md_table(["常数", "变化", "旧", "新"], rows))
+            A("")
+    else:
+        A("**0 变动**。")
+        A("")
+
+    A("## 7. 验收自检")
+    A("")
+    rows = [["✅" if ok else "❌", name, detail] for name, ok, detail in ctx["checks"]]
+    A(md_table(["", "检查项", "结果"], rows))
+    A("")
+    A(f"结论：{sum(1 for _, ok, _ in ctx['checks'] if ok)}/{len(ctx['checks'])} 项通过。")
+    A("")
+    return "\n".join(lines)
+
+
+def _load_dict(path: Path) -> dict:
+    obj = _load_json(path)
+    return obj if isinstance(obj, dict) else {}
+
+
+def write_update_summary(shared_dir: Path, tactical_dir: Path) -> Path:
+    """生成一页总览 shared_dir/UPDATE_SUMMARY.md；任意输入缺失时优雅降级。"""
+    shared_dir = Path(shared_dir)
+    tactical_dir = Path(tactical_dir)
+    controller = _load_dict(shared_dir / "controller_diff.json")
+    deploy = _load_dict(shared_dir / "deploy_plan.json")
+    if not deploy and isinstance(controller.get("deploy_plan"), dict):
+        deploy = controller["deploy_plan"]
+    tactical = _load_dict(tactical_dir / "diff_summary.json")
+    manifest = _load_dict(tactical_dir / "manifest.json")
+    now = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines = ["# WARNO 数据更新总览", "", f"- 生成时间：{now}", ""]
+    A = lines.append
+
+    A("## 1. 版本变化与源包归档")
+    A("")
+    if controller:
+        old_rev = controller.get("old_revision")
+        new_rev = controller.get("new_revision")
+        old_ver = controller.get("old_version") or "（无）"
+        new_ver = controller.get("new_version") or "（无）"
+        A(f"- 控制器版本：r{old_rev}（`{old_ver}`）→ r{new_rev}（`{new_ver}`）")
+        archive = controller.get("archive") if isinstance(controller.get("archive"), dict) else {}
+        if archive:
+            status_map = {
+                "archived": "已归档",
+                "skipped_existing": "已存在且校验通过（跳过）",
+                "disabled": "已禁用（--no-archive）",
+                "skipped_check_only": "check-only 未写入",
+            }
+            status = archive.get("status")
+            A(f"- 源包归档状态：{status_map.get(status, status or '未知')}"
+              + (f"（`{archive.get('dir')}`）" if archive.get("dir") else ""))
+            if archive.get("files"):
+                A(f"- 归档文件：{', '.join(str(x) for x in archive['files'])}")
+        else:
+            A("- 源包归档状态：无归档信息")
+    else:
+        rev = manifest.get("revision")
+        if rev is not None:
+            A(f"- 战术导出版本：r{rev}")
+        A("- 未找到 `controller_diff.json`，控制器版本与归档信息降级跳过。")
+    if manifest.get("revision") is not None:
+        A(f"- 战术导出版本：r{manifest.get('revision')}"
+          + (f"（上一版 r{manifest.get('prev_revision')}，模式 {manifest.get('baseline_mode')}）"
+             if manifest.get("prev_revision") is not None else ""))
+    A("")
+
+    A("## 2. 上线判定（阶段 3 / 阶段 4）")
+    A("")
+    if deploy:
+        web_need = bool(deploy.get("web_sync_needed"))
+        agent_need = bool(deploy.get("agent_sync_needed"))
+        A(f"- 阶段 3（VPS1 `warno-web` + CDN）：**{'需要同步' if web_need else '无需同步'}**"
+          f"（JSON 变动 {len(deploy.get('web_changed_json') or [])} 个；"
+          + ("图片比对跳过" if deploy.get("skip_images") else
+             f"图片 +{deploy.get('web_images_added', 0)}/修改 {deploy.get('web_images_modified', 0)}/移除 {deploy.get('web_images_removed', 0)}")
+          + "）")
+        if deploy.get("web_changed_json"):
+            A(f"  - 变更 JSON：{', '.join(str(x) for x in deploy['web_changed_json'][:12])}")
+        A(f"- 阶段 4（VPS1/VPS3 `warno-agent`）：**{'需要同步' if agent_need else '无需同步'}**"
+          + (f"（变动文件：{', '.join(str(x) for x in deploy.get('agent_changed_files') or [])}）"
+             if deploy.get("agent_changed_files") else
+             "（divisions_meta.json / unit_names.json 零变动，无需同步 VPS1/VPS3 warno-agent）"))
+        for line in deploy.get("summary_lines") or []:
+            A(f"- {line}")
+    else:
+        A("- 未找到 `deploy_plan.json`，上线判定降级跳过。")
+    A("")
+
+    A("## 3. 控制器数据变动摘要")
+    A("")
+    if controller:
+        counts = controller.get("counts") if isinstance(controller.get("counts"), dict) else {}
+        div = controller.get("divisions") if isinstance(controller.get("divisions"), dict) else {}
+        units = controller.get("units") if isinstance(controller.get("units"), dict) else {}
+        pool = controller.get("div_packs") if isinstance(controller.get("div_packs"), dict) else {}
+        maps = controller.get("maps") if isinstance(controller.get("maps"), dict) else {}
+        A(f"- 总量：单位 {counts.get('units', '—')}、全量师 {counts.get('divisions', '—')}、"
+          f"可玩师卡池 {counts.get('playable_divisions', '—')}、地图 {counts.get('maps', '—')}")
+        A(f"- 单位：新增 {len(units.get('added') or [])}、移除 {len(units.get('removed') or [])}、"
+          f"改名 {len(units.get('renamed') or [])}、价格变动 {len(units.get('price_changes') or [])}")
+        A(f"- 师团：新增 {len(div.get('added') or [])}、移除 {len(div.get('removed') or [])}、"
+          f"改名 {len(div.get('renamed') or [])}")
+        fields = pool.get("fields") if isinstance(pool.get("fields"), dict) else {}
+        A(f"- 卡池：变动师团 {pool.get('changed_divs', 0)}，条目 +{pool.get('entries_added', 0)}/"
+          f"-{pool.get('entries_removed', 0)}，costs 变动 {pool.get('cost_rows', 0)}，"
+          f"max AP 变动 {pool.get('max_changed', 0)}，字段 {fields}")
+        A(f"- 地图：新增 {len(maps.get('added') or [])}、移除 {len(maps.get('removed') or [])}、"
+          f"改名 {len(maps.get('renamed') or [])}")
+        checks = controller.get("checks") or []
+        if checks:
+            A(f"- 兼容性自检：{sum(1 for c in checks if c.get('ok'))}/{len(checks)} 项通过"
+              f"（checks_ok={controller.get('checks_ok')}）")
+    else:
+        A("- 未找到 `controller_diff.json`，控制器数据变动摘要降级跳过。")
+    A("")
+
+    A("## 4. WARNO 战术工具箱数据变动摘要")
+    A("")
+    if tactical:
+        A(f"- 对比模式：`{tactical.get('baseline_mode', manifest.get('baseline_mode', '—'))}`，"
+          f"r{tactical.get('prev_revision')} → r{tactical.get('revision')}，"
+          f"has_changes={tactical.get('has_changes')}")
+        art = tactical.get("artillery") or {}
+        air = tactical.get("aircraft") or {}
+        fires = tactical.get("fires") or {}
+        burn = tactical.get("burn_weapons") or {}
+        dmg = tactical.get("damage") or {}
+        tc = tactical.get("terrains_constants") or {}
+        A(f"- 火炮：新增 {art.get('added_count', 0)} / 移除 {art.get('removed_count', 0)} / "
+          f"字段变动 {art.get('changed_count', 0)}")
+        A(f"- 航弹：新增 {air.get('added_count', 0)} / 移除 {air.get('removed_count', 0)} / "
+          f"字段变动 {air.get('changed_count', 0)}")
+        A(f"- 火焰描述符：新增 {fires.get('added_count', 0)} / 移除 {fires.get('removed_count', 0)} / "
+          f"变动 {fires.get('changed_count', 0)}；燃烧/温压：新增 {burn.get('added_count', 0)} / "
+          f"移除 {burn.get('removed_count', 0)} / 变动 {burn.get('changed_count', 0)}")
+        A(f"- 装甲矩阵：变化格 {dmg.get('changed_cells', 0)}；"
+          f"地形与常数：变动 {tc.get('changed_count', 0)}")
+    else:
+        A("- 未找到 `diff_summary.json`，战术数据变动明细降级跳过。")
+    A("")
+    A("### 稳定 JSON 文件清单")
+    A("")
+    files_map = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+    stable_names = (
+        "artillery.json", "aircraft_bombs.json", "fire_specs.json", "napalm_weapons.json",
+        "damage_resistance.json", "terrains_and_constants.json", "diff_summary.json",
+    )
+    rows = []
+    for name in stable_names:
+        info = files_map.get(name) if isinstance(files_map.get(name), dict) else {}
+        if info:
+            rows.append([f"`{name}`", info.get("sha256", "—"), info.get("size_bytes", "—")])
+        else:
+            rows.append([f"`{name}`", "—", "—"])
+    for name, info in sorted(files_map.items()):
+        if name in stable_names or not isinstance(info, dict):
+            continue
+        rows.append([f"`{name}`", info.get("sha256", "—"), info.get("size_bytes", "—")])
+    A(md_table(["文件", "SHA-256", "大小 (bytes)"], rows))
+    A("")
+    if manifest:
+        counts = manifest.get("counts") if isinstance(manifest.get("counts"), dict) else {}
+        A(f"- 战术导出计数：{counts}")
+    A("")
+
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    out_path = shared_dir / "UPDATE_SUMMARY.md"
+    tmp = out_path.with_name(out_path.name + ".tmp")
+    tmp.write_text("\n".join(lines), encoding="utf-8")
+    os.replace(tmp, out_path)
+    return out_path
+
+
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
@@ -1523,17 +2302,45 @@ def main(argv=None) -> int:
     ap.add_argument("--baseline", default=str(DEFAULT_BASELINE))
     ap.add_argument("--out", default=str(OUT_DIR))
     ap.add_argument("--no-report", action="store_true")
+    ap.add_argument("--zip", default=None, help="直接指定任意 base.zip（如 data/game_archives/r217301/base.zip）")
+    ap.add_argument("--check-only", action="store_true", help="只看不改：解析/校验/对比并打印摘要，不写任何文件")
+    ap.add_argument("--baseline-mode", choices=("auto", "previous", "legacy"), default="auto",
+                    help="对比基线模式：auto（有上一版快照则用 previous，否则 legacy）、previous、legacy")
     args = ap.parse_args(argv)
 
     game_dir = Path(args.game_dir)
-    zip_path = game_dir / "Mods" / "ModData" / "base.zip"
-    if not zip_path.exists():
+    if args.zip:
+        zip_path = Path(args.zip)
+    else:
+        zip_path = game_dir / "Mods" / "ModData" / "base.zip"
+    if not zip_path.is_file():
         raise SystemExit(f"找不到 base.zip：{zip_path}")
-    rev = args.revision or detect_revision(game_dir)
+    rev = args.revision
+    if rev is None:
+        m = re.match(r"^r(\d+)$", zip_path.parent.name)
+        rev = int(m.group(1)) if m else detect_revision(game_dir)
+    rev = int(rev)
     out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
+
+    prev_snapshot = load_previous_snapshot(out_dir)
+    prev_rev = prev_snapshot.get("revision") if prev_snapshot else None
+    if args.baseline_mode == "legacy":
+        mode = "legacy"
+    elif args.baseline_mode == "previous":
+        if prev_snapshot:
+            mode = "previous"
+        else:
+            print("      [WARN] 未找到上一版导出快照，--baseline-mode previous 回退为 legacy。")
+            mode = "legacy"
+    else:
+        mode = "previous" if prev_snapshot else "legacy"
+
+    maps_txt = zip_path.parent / "MAPS.txt"
+    if not maps_txt.is_file():
+        maps_txt = game_dir / "MAPS.txt"
 
     print(f"[1/5] 读取 {zip_path} (revision {rev})")
+    _CACHE.clear()
     zf = zipfile.ZipFile(zip_path)
     weapons = parse_weapons(zf)
     print(f"      武器描述符 {len(weapons)}")
@@ -1567,53 +2374,92 @@ def main(argv=None) -> int:
     print("[3/5] 新旧差异")
     bl = load_baseline(Path(args.baseline))
     diff = {}
-    old_arts = [r for r in (bl.get("artillery_json") or []) if _keep_old_arty(r)]
-    diff["artillery"] = diff_index(
-        old_arts,
-        arts,
-        ("unit", "ammo"),
-        ["aim_s", "deploy_s", "shots", "salves", "total_ammo", "shot_gap_s", "salvo_cycle_s", "speed",
-         "range_m", "min_range_m", "splash_r_m", "dmg", "supp_r_m", "supp", "disp_min_m", "disp_max_m"],
-    )
-    old_scope = [r for r in (bl.get("D") or {}).get("arty", [])]
-    diff["artillery"]["old_all_n"] = len(old_arts)
-    diff["artillery"]["old_scope_n"] = len(old_scope)
-    diff["artillery"]["old_scope_units"] = len({r["unit"] for r in old_scope})
-
-    old_air = [_norm_old_air_row(r) for r in (bl.get("divelevel_csv") or [])]
-    diff["aircraft"] = diff_index(
-        old_air,
-        air,
-        ("unit", "ammo"),
-        ["n", "bays", "v", "stick_m", "spacing_m", "r", "dmg", "rs", "supp", "cover", "disp", "width", "alt"],
-        digits=1,
-    )
-    diff["aircraft"]["old_n"] = len(old_air)
-
-    old_mult = (bl.get("D") or {}).get("dmgMult") or {}
+    old_scope = []
+    old_arts = []
+    old_air = []
     dmg_changed = []
-    common = 0
-    for row_key, cols in old_mult.items():
-        if row_key not in dr["matrix"]:
-            continue
-        common += 1
-        for col, ov in cols.items():
-            # 旧列名 v1/v2/i1/h1..b21 -> 新列 key
-            nk = _old_col_to_new(col, dr["column_labels"])
-            if not nk:
-                continue
-            nv = dr["matrix"][row_key].get(nk)
-            if nv is None:
-                continue
-            if abs(float(ov) - float(nv)) > 1e-6:
-                dmg_changed.append({"row": row_key, "col": col, "old": ov, "new": nv})
-    diff["damage"] = {
-        "old_groups": len(old_mult),
-        "common": common,
-        "changed": dmg_changed,
+    new_tc_for_diff = {
+        "terrains": terrains,
+        "terrain_speed_factors": terrain_speed,
+        "constants": consts,
     }
+    if mode == "previous":
+        old_rows_art = prev_snapshot.get("artillery") or []
+        old_rows_air = prev_snapshot.get("aircraft") or []
+        diff["artillery"] = (
+            diff_index(old_rows_art, arts, ("unit", "ammo"), FIELDS_ARTY_PREV)
+            if old_rows_art else _empty_diff()
+        )
+        diff["aircraft"] = (
+            diff_index(old_rows_air, air, ("unit", "ammo"), FIELDS_AIRCRAFT_PREV)
+            if old_rows_air else _empty_diff()
+        )
+        diff["fires"] = diff_fires_previous(prev_snapshot.get("fires"), fires)
+        diff["burn_weapons"] = diff_burn_previous(prev_snapshot.get("burn_weapons"), burn_rows)
+        diff["damage"] = diff_damage_previous(prev_snapshot.get("damage_resistance"), dr)
+        diff["terrains_constants"] = diff_terrains_constants_previous(
+            prev_snapshot.get("terrains_constants"), new_tc_for_diff
+        )
+        old_arts = old_rows_art
+        old_air = old_rows_air
+    else:
+        old_arts = [r for r in (bl.get("artillery_json") or []) if _keep_old_arty(r)]
+        diff["artillery"] = diff_index(
+            old_arts,
+            arts,
+            ("unit", "ammo"),
+            ["aim_s", "deploy_s", "shots", "salves", "total_ammo", "shot_gap_s", "salvo_cycle_s", "speed",
+             "range_m", "min_range_m", "splash_r_m", "dmg", "supp_r_m", "supp", "disp_min_m", "disp_max_m"],
+        )
+        old_scope = [r for r in (bl.get("D") or {}).get("arty", [])]
+        diff["artillery"]["old_all_n"] = len(old_arts)
+        diff["artillery"]["old_scope_n"] = len(old_scope)
+        diff["artillery"]["old_scope_units"] = len({r["unit"] for r in old_scope})
 
-    maps = build_map_diff(game_dir, bl)
+        old_air = [_norm_old_air_row(r) for r in (bl.get("divelevel_csv") or [])]
+        diff["aircraft"] = diff_index(
+            old_air,
+            air,
+            ("unit", "ammo"),
+            ["n", "bays", "v", "stick_m", "spacing_m", "r", "dmg", "rs", "supp", "cover", "disp", "width", "alt"],
+            digits=1,
+        )
+        diff["aircraft"]["old_n"] = len(old_air)
+
+        old_mult = (bl.get("D") or {}).get("dmgMult") or {}
+        dmg_changed = []
+        common = 0
+        for row_key, cols in old_mult.items():
+            if row_key not in dr["matrix"]:
+                continue
+            common += 1
+            for col, ov in cols.items():
+                # 旧列名 v1/v2/i1/h1..b21 -> 新列 key
+                nk = _old_col_to_new(col, dr["column_labels"])
+                if not nk:
+                    continue
+                nv = dr["matrix"][row_key].get(nk)
+                if nv is None:
+                    continue
+                if abs(float(ov) - float(nv)) > 1e-6:
+                    dmg_changed.append({"row": row_key, "col": col, "old": ov, "new": nv})
+        diff["damage"] = {
+            "old_groups": len(old_mult),
+            "common": common,
+            "changed": dmg_changed,
+        }
+        diff["fires"] = _empty_diff()
+        diff["burn_weapons"] = _empty_diff()
+        diff["terrains_constants"] = {
+            "terrains": {"added": [], "removed": [], "changed": []},
+            "terrain_speed": {"changed": []},
+            "constants": {"added": [], "removed": [], "changed": []},
+            "changed_count": 0,
+        }
+
+    maps = build_map_diff(game_dir, bl, maps_txt=maps_txt)
+    maps["old_base_set"] = sorted(maps.get("old_base_set") or [])
+    maps["new_base_set"] = sorted(maps.get("new_base_set") or [])
     road_dist = collections.Counter(
         _fmt(round(u["road_factor"], 2)) for u in units.values() if u.get("road_factor")
     )
@@ -1658,54 +2504,133 @@ def main(argv=None) -> int:
         f"{len(div_caps)} 个单位",
     ))
 
-    print("[4/5] 写 JSON")
     generated = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    summary = {
+        "prev_revision": prev_rev,
+        "revision": rev,
+        "baseline_mode": mode,
+        "generated_at": generated,
+        "has_changes": False,
+        "artillery": summarize_diff_index(diff["artillery"]),
+        "aircraft": summarize_diff_index(diff["aircraft"]),
+        "fires": summarize_diff_index(diff["fires"]),
+        "burn_weapons": summarize_diff_index(diff["burn_weapons"]),
+        "damage": (
+            summarize_damage(diff["damage"])
+            if mode == "previous" else summarize_legacy_damage(diff["damage"])
+        ),
+        "terrains_constants": summarize_terrains_constants(diff["terrains_constants"]),
+        "maps": maps,
+    }
+    if mode == "previous":
+        summary["has_changes"] = _json_summary_has_changes(summary)
+    else:
+        summary["artillery"].update({
+            "old_all_n": len(old_arts),
+            "old_scope_n": len(old_scope),
+            "new_n": len(arts),
+        })
+        summary["aircraft"].update({"old_n": len(old_air), "new_n": len(air)})
+        summary["has_changes"] = bool(
+            summary["artillery"].get("added_count")
+            or summary["artillery"].get("removed_count")
+            or summary["artillery"].get("changed_count")
+            or summary["aircraft"].get("added_count")
+            or summary["aircraft"].get("removed_count")
+            or summary["aircraft"].get("changed_count")
+            or summary["damage"].get("changed_cells")
+            or maps.get("added")
+        )
+
+    print_tactical_summary(summary, mode, prev_rev, rev)
+    if args.check_only:
+        print("[check-only] 已完成解析、校验与新旧对比；未写入任何 JSON / history / 报告 / UPDATE_SUMMARY.md。")
+        return 0
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    archive_info = None
+    if prev_rev is not None and int(prev_rev) != rev:
+        archive_info = archive_previous_snapshot(out_dir, prev_rev)
+        if archive_info.get("status") == "archived":
+            print(f"      已归档上一版 r{prev_rev} 至 {archive_info['dir']}")
+        else:
+            print(f"      历史归档已存在，跳过：{archive_info['dir']}")
+
+    print("[4/5] 写 JSON")
+    fixed_payloads = {
+        "artillery.json": {"revision": rev, "groups": len({r['unit'] for r in arts}), "rows": arts},
+        "aircraft_bombs.json": {"revision": rev, "groups": len({r['unit'] for r in air}), "rows": air},
+        "fire_specs.json": {"revision": rev, "gru_per_meter": GRU_PER_M, "descriptors": fires},
+        "napalm_weapons.json": {"revision": rev, "entries": burn_rows},
+        "damage_resistance.json": {"revision": rev, **dr},
+        "terrains_and_constants.json": {
+            "revision": rev,
+            "terrains": terrains,
+            "terrain_speed_factors": terrain_speed,
+            "constants": consts,
+            "xp_meta": xp,
+            "divisions": divisions["divisions"],
+            "unit_index": {
+                k: {
+                    "name": (names.get(k) or {}).get("name"),
+                    "country": (names.get(k) or {}).get("country"),
+                    "xp_pack": v["xp_pack"],
+                    "div_cap": div_caps.get(k),
+                }
+                for k, v in units.items()
+            },
+        },
+        "diff_summary.json": summary,
+    }
+    for name, obj in fixed_payloads.items():
+        _dump(out_dir / name, obj)
+    _dump(out_dir / f"artillery_r{rev}.json", fixed_payloads["artillery.json"])
+    _dump(out_dir / f"aircraft_bombs_r{rev}.json", fixed_payloads["aircraft_bombs.json"])
+    removed_old = cleanup_old_versioned(out_dir, rev)
+    if removed_old:
+        print("      已清理顶层旧版本文件：%s" % "、".join(removed_old))
+
+    fixed_names = (
+        "artillery.json", "aircraft_bombs.json", "fire_specs.json", "napalm_weapons.json",
+        "damage_resistance.json", "terrains_and_constants.json", "diff_summary.json",
+    )
+    files_info = {
+        name: {
+            "sha256": _sha256_file_lower(out_dir / name),
+            "size_bytes": (out_dir / name).stat().st_size,
+        }
+        for name in fixed_names
+    }
     manifest = {
         "revision": rev,
+        "prev_revision": prev_rev,
+        "baseline_mode": mode,
         "generated_at": generated,
         "source_zip": str(zip_path),
         "zip_size_mb": zip_path.stat().st_size / 1024 / 1024,
         "gru_per_meter": GRU_PER_M,
-        "counts": {"artillery_rows": len(arts), "aircraft_rows": len(air), "burn_rows": len(burn_rows),
-                   "fire_descriptors": len(fires), "terrain": len(terrains), "divisions": len(divisions["divisions"])},
+        "counts": {
+            "artillery_rows": len(arts),
+            "aircraft_rows": len(air),
+            "burn_rows": len(burn_rows),
+            "fire_descriptors": len(fires),
+            "terrain": len(terrains),
+            "divisions": len(divisions["divisions"]),
+        },
+        "files": files_info,
     }
-    _dump(out_dir / "fire_specs.json", {"revision": rev, "gru_per_meter": GRU_PER_M, "descriptors": fires})
-    _dump(out_dir / "napalm_weapons.json", {"revision": rev, "entries": burn_rows})
-    _dump(out_dir / f"artillery_r{rev}.json", {"revision": rev, "groups": len({r['unit'] for r in arts}), "rows": arts})
-    _dump(out_dir / f"aircraft_bombs_r{rev}.json", {"revision": rev, "groups": len({r['unit'] for r in air}), "rows": air})
-    _dump(out_dir / "damage_resistance.json", {"revision": rev, **dr})
-    _dump(out_dir / "terrains_and_constants.json", {
-        "revision": rev,
-        "terrains": terrains,
-        "terrain_speed_factors": terrain_speed,
-        "constants": consts,
-        "xp_meta": xp,
-        "divisions": divisions["divisions"],
-        "unit_index": {k: {"name": (names.get(k) or {}).get("name"), "country": (names.get(k) or {}).get("country"),
-                           "xp_pack": v["xp_pack"], "div_cap": div_caps.get(k)} for k, v in units.items()},
-    })
-    _dump(out_dir / "diff_summary.json", {
-        "revision": rev,
-        "generated_at": generated,
-        "baseline": bl.get("root"),
-        "baseline_available": bl.get("available"),
-        "artillery": {"old_all_n": len(old_arts), "old_scope_n": len(old_scope), "new_n": len(arts),
-                      "added": len(diff["artillery"]["added"]), "removed": len(diff["artillery"]["removed"]),
-                      "changed": len(diff["artillery"]["changed"]), "per_field": dict(diff["artillery"]["per_field"])},
-        "aircraft": {"old_n": len(old_air), "new_n": len(air),
-                     "added": len(diff["aircraft"]["added"]), "removed": len(diff["aircraft"]["removed"]),
-                     "changed": len(diff["aircraft"]["changed"]), "per_field": dict(diff["aircraft"]["per_field"])},
-        "damage": {"common_rows": diff["damage"]["common"], "changed_cells": len(dmg_changed)},
-        "maps": maps,
-    })
+    if archive_info is not None:
+        manifest["history_archive"] = archive_info
     _dump(out_dir / "manifest.json", manifest)
 
     print("[5/5] 生成报告")
     report_path = None
     if not args.no_report:
-        REPORT_DIR.mkdir(parents=True, exist_ok=True)
         ctx = {
             "revision": rev,
+            "prev_revision": prev_rev,
+            "baseline_mode": mode,
+            "baseline_dir": prev_snapshot.get("dir") if prev_snapshot else "",
             "generated_at": generated,
             "zip": str(zip_path),
             "zip_size_mb": zip_path.stat().st_size / 1024 / 1024,
@@ -1720,6 +2645,7 @@ def main(argv=None) -> int:
             "constants": consts,
             "xp_meta": xp,
             "diff": diff,
+            "summary": summary,
             "maps": maps,
             "road_dist": dict(road_dist),
             "checks": checks,
@@ -1728,13 +2654,22 @@ def main(argv=None) -> int:
             "arty_scope_units": len({r["unit"] for r in arts if r["legacy_scope"]}),
             "old_arty_raw_n": len(bl.get("artillery_json") or []),
         }
-        report = render_report(ctx)
+        report = render_previous_report(ctx) if mode == "previous" else render_report(ctx)
+        REPORT_DIR.mkdir(parents=True, exist_ok=True)
         report_path = REPORT_DIR / f"Phase2_战术数值重抽_r{rev}.md"
         report_path.write_text(report, encoding="utf-8")
         SHARED.mkdir(parents=True, exist_ok=True)
         (SHARED / "tactical_diff_report.md").write_text(report, encoding="utf-8")
         print(f"      -> {report_path}")
         print(f"      -> {SHARED / 'tactical_diff_report.md'}")
+
+    if out_dir == OUT_DIR or (out_dir.parent / "controller_diff.json").is_file():
+        summary_path = write_update_summary(out_dir.parent, out_dir)
+        print(f"      -> {summary_path}")
+        print(
+            "      [总览] r%s → r%s：%s"
+            % (prev_rev, rev, "检测到变动" if summary["has_changes"] else "0 变动")
+        )
     for p in sorted(out_dir.glob("*.json")):
         print(f"      -> {p} ({p.stat().st_size / 1024:.1f} KB)")
     return 0
@@ -1759,8 +2694,8 @@ def _old_arty_index(bl) -> dict:
     return out
 
 
-def build_map_diff(game_dir: Path, bl) -> dict:
-    maps_txt = game_dir / "MAPS.txt"
+def build_map_diff(game_dir: Path, bl, maps_txt: Path | None = None) -> dict:
+    maps_txt = Path(maps_txt) if maps_txt is not None else (Path(game_dir) / "MAPS.txt")
     new_ids = []
     conq = dest = 0
     if maps_txt.exists():
@@ -1812,10 +2747,13 @@ def _base_of(scenario_id: str) -> str:
 
 
 def _dump(path: Path, obj):
-    path.write_text(
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(
         json.dumps(obj, ensure_ascii=False, indent=1, default=lambda o: sorted(o) if isinstance(o, set) else str(o)),
         encoding="utf-8",
     )
+    os.replace(tmp, path)
 
 
 if __name__ == "__main__":
