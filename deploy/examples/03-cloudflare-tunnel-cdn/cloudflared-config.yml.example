@@ -1,0 +1,29 @@
+# WARNO 控制器 2.0 — 案例 C：cloudflared 配置示例
+# 目标路径：/etc/cloudflared/config.yml（或 root 测试时的 /root/.cloudflared/config.yml）
+# 请替换 <TUNNEL_UUID>、<YOUR_DOMAIN>、<YOUR_CDN_DOMAIN> 占位符。
+# 凭据 JSON 由 `cloudflared tunnel create <TUNNEL_NAME>` 生成，不要提交到仓库。
+
+tunnel: <TUNNEL_UUID>
+credentials-file: /etc/cloudflared/<TUNNEL_UUID>.json
+
+# 可选：日志与指标（仅回环，排障用）
+metrics: 127.0.0.1:20241
+loglevel: info
+
+ingress:
+  # 主控制台入口：Cloudflare 边缘 -> cloudflared -> 本机 Nginx 127.0.0.1:8766
+  - hostname: <YOUR_DOMAIN>
+    service: http://127.0.0.1:8766
+    originRequest:
+      connectTimeout: 10s
+      keepAliveTimeout: 90s
+
+  # 独立卡图 CDN 域名（可选）：例如 img.<YOUR_DOMAIN> -> 同样回源本机 Nginx
+  - hostname: <YOUR_CDN_DOMAIN>
+    service: http://127.0.0.1:8766
+    originRequest:
+      connectTimeout: 10s
+      keepAliveTimeout: 90s
+
+  # 兜底：未匹配的 Host 一律返回 404
+  - service: http_status:404

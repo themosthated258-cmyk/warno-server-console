@@ -33,10 +33,10 @@ const auditItems = ref<AuditLogItem[]>([]);
 const rconItems = ref<RconHistoryItem[]>([]);
 const traffic = ref<TrafficSnapshot | null>(null);
 
-// 配置快照与回滚（保安黑名单 / 地图轮换池 / 账号权限，绝不触碰 variables.ini）
+// 配置快照与回滚（保安黑名单 / 地图轮换池 / 账号权限 / 永久配置 variables.ini）
 const snapshots = ref<ConfigSnapshotItem[]>([]);
-const snapFilterScope = ref<"" | "guard" | "rotation" | "users">("");
-const snapCreateScope = ref<"guard" | "rotation" | "users">("guard");
+const snapFilterScope = ref<"" | "guard" | "rotation" | "users" | "variables">("");
+const snapCreateScope = ref<"guard" | "rotation" | "users" | "variables">("guard");
 const snapCreateRoom = ref("");
 const snapCreateLabel = ref("");
 const snapBusy = ref(false);
@@ -46,6 +46,7 @@ const SNAP_SCOPE_LABELS: Record<string, string> = {
   guard: "卡组保安",
   rotation: "地图轮换池",
   users: "账号权限",
+  variables: "永久配置 (variables.ini)",
 };
 
 async function loadSnapshots() {
@@ -95,6 +96,8 @@ async function doRollbackSnapshot(s: ConfigSnapshotItem) {
       ? "\n回滚后会自动复扫该房在线玩家卡组。"
       : s.scope === "rotation"
       ? "\n回滚后需重启房间生效（绝不改动 variables.ini）。"
+      : s.scope === "variables"
+      ? "\n仅写回 variables.ini，不自动重启房间；重启房间后生效。"
       : "\n回滚将恢复账号权限与启停状态（保留密码哈希，且不会锁定您当前超管账号）。";
   if (
     !(await askConfirm({
@@ -119,7 +122,16 @@ async function doRollbackSnapshot(s: ConfigSnapshotItem) {
   }
 }
 
-const ALL_PERMS: PermKey[] = ["view", "moderate", "ban", "room_ops", "guard", "deck_edit", "rcon"];
+const ALL_PERMS: PermKey[] = [
+  "view",
+  "moderate",
+  "ban",
+  "room_ops",
+  "guard",
+  "deck_edit",
+  "rcon",
+  "config_edit",
+];
 const ALL_ROLES: RoleKey[] = ["superadmin", "admin", "moderator", "viewer"];
 
 async function loadUsers() {
@@ -337,7 +349,7 @@ onUnmounted(() => {
       <div class="px-5 py-4 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 class="text-sm font-semibold text-[var(--ink)]">管理员与访客子账号</h2>
-          <p class="text-xs text-[var(--ink-2)] mt-0.5">支持 4 级现代风角色、7 项权限复选框及房间级隔离，禁用即刻吊销会话</p>
+          <p class="text-xs text-[var(--ink-2)] mt-0.5">支持 4 级现代风角色、8 项权限复选框及房间级隔离，禁用即刻吊销会话</p>
         </div>
         <button
           type="button"
@@ -558,7 +570,7 @@ onUnmounted(() => {
           <div>
             <h2 class="text-sm font-semibold text-[var(--ink)]">配置快照与一键回滚</h2>
             <p class="text-xs text-[var(--ink-2)] mt-0.5">
-              每次修改「卡组保安 / 地图轮换池 / 账号权限」前都会自动留存快照（每类保留最近 30 份），绝不触碰 variables.ini。
+              每次修改「卡组保安 / 地图轮换池 / 账号权限 / 永久配置 (variables.ini)」前都会自动留存快照（每类保留最近 30 份）；「永久配置」回滚仅写回 variables.ini，不自动重启房间（其余快照也绝不触碰 variables.ini）。
             </p>
           </div>
           <button
@@ -577,6 +589,7 @@ onUnmounted(() => {
           >
             <option value="guard">卡组保安黑名单</option>
             <option value="rotation">地图轮换池</option>
+            <option value="variables">永久配置 (variables.ini)</option>
             <option value="users">账号权限配置</option>
           </select>
 
@@ -620,6 +633,7 @@ onUnmounted(() => {
                 { k: '', l: '全部' },
                 { k: 'guard', l: '卡组保安' },
                 { k: 'rotation', l: '地图轮换池' },
+                { k: 'variables', l: '永久配置 (variables.ini)' },
                 { k: 'users', l: '账号权限' },
               ]"
               :key="opt.k"
@@ -682,7 +696,7 @@ onUnmounted(() => {
               </tr>
               <tr v-if="!snapshots.length">
                 <td colspan="6" class="px-4 py-10 text-center text-[var(--ink-3)]">
-                  暂无配置快照（修改保安/轮换池/账号时会自动保存，也可在上方手动拍快照）
+                  暂无配置快照（修改保安/轮换池/账号/永久配置时会自动保存，也可在上方手动拍快照）
                 </td>
               </tr>
             </tbody>
@@ -785,7 +799,7 @@ onUnmounted(() => {
         </div>
 
         <div class="space-y-2 text-xs">
-          <label class="block text-[var(--ink-2)] font-medium">7 项细粒度权限勾选</label>
+          <label class="block text-[var(--ink-2)] font-medium">8 项细粒度权限勾选</label>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <label
               v-for="p in ALL_PERMS"

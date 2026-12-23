@@ -1,0 +1,131 @@
+# WARNO 控制器 2.0 — 案例 A：无域名公网 IP HTTPS（Let's Encrypt shortlived EC-384）
+# 放到 /etc/nginx/conf.d/warno.conf 前，请先把所有 <YOUR_PUBLIC_IP> 替换为你的公网 IPv4。
+# 依赖：
+#   - web/install_web.sh 已安装：warno-web 监听 127.0.0.1:8765（TRUST_PROXY=nginx, SECURE_COOKIE=1）
+#   - 证书文件：/etc/nginx/ssl/warno-ip.fullchain.pem 与 /etc/nginx/ssl/warno-ip.key
+#   - ACME webroot 目录：/var/www/html/.well-known/acme-challenge/
+
+limit_req_zone $binary_remote_addr zone=warno_login:10m rate=5r/m;
+
+# 80：只保留 ACME HTTP-01 验证路径，其余全部 301 到 HTTPS
+server {
+    listen 80;
+    listen [::]:80;
+    server_name <YOUR_PUBLIC_IP>;
+
+    access_log /var/log/nginx/warno-access.log;
+    error_log  /var/log/nginx/warno-error.log;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/html;
+        default_type "text/plain";
+        try_files $uri =404;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# 443：TLS 1.2/1.3 + HTTP/2 + HSTS + 静态资源磁盘零拷贝 + SSE 关闭缓冲
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name <YOUR_PUBLIC_IP>;
+
+    access_log /var/log/nginx/warno-access.log;
+    error_log  /var/log/nginx/warno-error.log;
+
+    ssl_certificate     /etc/nginx/ssl/warno-ip.fullchain.pem;
+    ssl_certificate_key /etc/nginx/ssl/warno-ip.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:WARNO_SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    add_header Strict-Transport-Security "max-age=604800" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    client_max_body_size 64m;
+    root /opt/warno-web/web/static;
+    index index.html;
+
+    # 隐藏文件（.git/.env 等）直接 444 断开；不包含 /.well-known/
+    location ~ /\.(?!well-known) {
+        return 444;
+    }
+
+    # 静态图片磁盘零拷贝直出（www-data 可读 /opt/warno-web/web/images，目录 755）
+    location /images/ {
+        alias /opt/warno-web/web/images/;
+        access_log off;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header Access-Control-Allow-Origin "*" always;
+        try_files $uri =404;
+    }
+
+    # 前端构建静态资源磁盘零拷贝直出
+    location /assets/ {
+        alias /opt/warno-web/web/static/assets/;
+        access_log off;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        try_files $uri =404;
+    }
+
+    # 登录 / 改密：按 IP 限流 5r/m（burst 容忍短时连点）
+    location ~ ^/api/auth/(login|change-password)$ {
+        limit_req zone=warno_login burst=5 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
+    # SSE 事件流：关闭代理缓冲与缓存，延长读超时
+    location = /api/events {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+        gzip off;
+        chunked_transfer_encoding on;
+        proxy_read_timeout 24h;
+        proxy_send_timeout 24h;
+    }
+
+    # 其余 API 反向代理到回环 warno-web
+    location /api/ {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
+
+    # index.html 不做强缓存，避免前端升级后浏览器仍拿旧壳
+    location = /index.html {
+        add_header Cache-Control "no-cache" always;
+        try_files $uri =404;
+    }
+
+    # SPA 前端路由回退
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

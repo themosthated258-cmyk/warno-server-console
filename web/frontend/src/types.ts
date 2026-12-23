@@ -7,7 +7,8 @@ export type PermKey =
   | "room_ops"
   | "guard"
   | "deck_edit"
-  | "rcon";
+  | "rcon"
+  | "config_edit";
 
 export interface UserInfo {
   username: string;
@@ -320,11 +321,49 @@ export interface TrafficSnapshot {
 export interface ConfigSnapshotItem {
   id: number;
   at: number;
-  scope: "guard" | "rotation" | "users";
+  scope: "guard" | "rotation" | "users" | "variables";
   room: string;
   label: string;
   created_by: string;
   auto: boolean;
   summary: string;
   payload: Record<string, any>;
+}
+
+export interface VariableEntry {
+  key: string;
+  value: string;
+  quoted?: boolean;
+  masked?: boolean;
+}
+
+export interface RoomVariablesResponse {
+  ok: boolean;
+  exists?: boolean;
+  entries: VariableEntry[];
+  sha256: string;
+  mtime?: number;
+  writable?: boolean;
+  path?: string;
+  warnings?: string[];
+  can_edit: boolean;
+  known_vars?: string[];
+  masked?: boolean;
+  error?: string;
+}
+
+export interface SaveVariablesResponse {
+  ok: boolean;
+  sha256?: string;
+  count?: number;
+  auto_quoted_keys?: string[];
+  unknown_keys?: string[];
+  warnings?: string[];
+  backup?: string;
+  rcon_applied?: Array<{ key: string; ok: boolean; reply?: string }>;
+  rcon_applied_keys?: string[];
+  note?: string;
+  code?: string;
+  error?: string;
+  current_sha256?: string;
 }

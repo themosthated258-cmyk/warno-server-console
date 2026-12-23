@@ -195,7 +195,8 @@ async function copyText(val: string, label: string) {
 
 const SIDE_TAB_LABELS: Record<string, string> = {
   maps: "地图",
-  settings: "参数",
+  settings: "实时参数 (RCON)",
+  variables: "永久配置 (INI)",
   guard: "保安",
   rcon: "RCON",
   bans: "封禁",

@@ -96,11 +96,21 @@ if [ "$HTTPS" = "1" ]; then
   CERT_DIR="/etc/warno_agent"
   mkdir -p "$CERT_DIR"
   if [ ! -f "$CERT_DIR/cert.pem" ]; then
-    IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    # NAT 云主机（阿里云/腾讯云等）网卡只有内网 IP，客户端可能走公网 IP 进来；
+    # 证书 SAN 同时写入 127.0.0.1、内网 IP 与探测到的公网 IP（去重，探测失败不中断安装）。
+    PUBLIC_IP="$(curl -4s --max-time 3 https://api.ipify.org 2>/dev/null | tr -d '\r\n ' || true)"
+    SAN="IP:127.0.0.1"
+    if [ -n "$IP" ] && [ "$IP" != "127.0.0.1" ]; then
+      SAN="$SAN,IP:$IP"
+    fi
+    if [ -n "$PUBLIC_IP" ] && [ "$PUBLIC_IP" != "$IP" ] && [ "$PUBLIC_IP" != "127.0.0.1" ]; then
+      SAN="$SAN,IP:$PUBLIC_IP"
+    fi
     openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
       -keyout "$CERT_DIR/key.pem" -out "$CERT_DIR/cert.pem" \
       -subj "/CN=warno-agent" \
-      -addext "subjectAltName=IP:$IP" 2>/dev/null
+      -addext "subjectAltName=$SAN" 2>/dev/null
     chmod 600 "$CERT_DIR/key.pem"
   fi
   CERT_FLAG=" --cert $CERT_DIR/cert.pem --key $CERT_DIR/key.pem"
@@ -158,21 +168,19 @@ if [ -n "$FP" ]; then
 fi
 echo
 echo "  验证一下（本机）："
-echo "     curl -s http://127.0.0.1:$PORT/health"
-echo
-echo "  从你自己电脑验证（换成服务器公网 IP）："
-echo "     curl.exe "http://公网IP:$PORT/state?token=$TOKEN""
-echo
-echo "  浏览器直接看（有内置监控面板）："
-echo "     http://公网IP:$PORT/?token=$TOKEN"
+if [ "$HTTPS" = "1" ]; then
+  echo "     curl -sk https://127.0.0.1:$PORT/health"
+else
+  echo "     curl -s http://127.0.0.1:$PORT/health"
+fi
 echo
 echo "  常用命令："
 echo "     看日志   journalctl -u warno-agent -f"
 echo "     重启     systemctl restart warno-agent"
 echo "     停止     systemctl stop warno-agent"
-echo "     卸载     sudo bash uninstall_agent.sh"
+echo "     卸载     sudo systemctl disable --now warno-agent && sudo rm -rf $DIR $SERVICE $ENV_FILE"
 echo
-echo "  ⚠ 记得在防火墙（1Panel / ufw）和云服务商安全组放行 TCP $PORT"
+echo "  ⚠ 单机部署（控制台与采集器同机）无需对外放行 TCP $PORT；多机部署仅对主节点 IP 放行"
 echo
 if [ "$WRITE" = "1" ]; then
   echo "  ⚠ 你现在开的是可写模式。不想用了就重新跑一遍不带 --write 的安装命令。"

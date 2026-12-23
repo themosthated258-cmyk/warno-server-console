@@ -13,12 +13,101 @@
 """
 
 import copy
+import hashlib
 import os
+import re
 import threading
 import time
 
 import guardcore
 from web import rcon_policy as R
+
+
+VALID_VARIABLE_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+
+KNOWN_SERVER_VARS = (
+    "ServerName", "Password", "NbMaxPlayer", "NbMinPlayer", "MaxTeamSize",
+    "DeltaMaxTeamSize", "GameType", "CombatRule", "InitMoney", "IncomeRate",
+    "Upkeep", "TimeLimit", "ScoreLimit", "WarmupCountdown", "LoadingTimeMax",
+    "DeploiementTimeMax", "DebriefingTimeMax", "AllowObservers", "ObserverDelay",
+    "MapRotationType", "InverseSpawnPoints", "Map", "AutoFillAI", "NbIA",
+    "CoopVsAI", "DeltaTimeCheckAutoFillAI", "Private", "NeedPassword", "Seed",
+    "WithHost", "TickRate", "ModList", "ModTagList", "ServerTag",
+    "IsNetworkMode", "EnvironmentSettings", "GameMode", "DeploymentMode",
+    "MapSelection", "MustRandomizeStartingPoints", "DivisionTagFilter",
+    "PlayerMinLevel", "PlayerMaxLevel",
+)
+
+
+def serialize_variable_value(raw):
+    """返回 (落盘文本, 是否自动加外层双引号)。"""
+    v = str(raw)
+    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+        return v, False
+    if "=" in v or v != v.strip() or '"' in v:
+        return '"' + v.replace('"', '\\"') + '"', True
+    return v, False
+
+
+def render_variables_text(entries):
+    """entries: [(key, value), ...] -> (text, auto_quoted_keys)。"""
+    lines = []
+    auto = []
+    for k, v in entries:
+        rendered, quoted = serialize_variable_value(v)
+        if quoted:
+            auto.append(k)
+        lines.append("%s = %s" % (k, rendered))
+    return (chr(10).join(lines) + chr(10) if lines else ""), auto
+
+
+def normalize_variable_value(raw):
+    """把已经带外层双引号的值还原为逻辑值（供演示后端/内存比对使用）。"""
+    s = str(raw)
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1].replace('\\"', '"')
+    return s
+
+
+def validate_variable_entries(entries):
+    """严格校验永久参数条目，返回 (clean_entries, auto_quoted_keys, unknown_keys, warnings)。
+
+    clean_entries: [{"key": k, "value": original_value_str}, ...]
+    """
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("entries 必须是非空数组")
+    if len(entries) > 200:
+        raise ValueError("entries 最多 200 项")
+    clean = []
+    seen = set()
+    unknown = []
+    known = set(KNOWN_SERVER_VARS)
+    for idx, item in enumerate(entries):
+        if not isinstance(item, dict) or "key" not in item or "value" not in item:
+            raise ValueError("entries[%d] 必须是含 key 和 value 的对象" % idx)
+        k = item.get("key")
+        if not isinstance(k, str) or not VALID_VARIABLE_KEY_RE.match(k):
+            raise ValueError("变量名不合法: %r" % (k,))
+        if k in seen:
+            raise ValueError("同一请求中出现重复变量名: %s" % k)
+        seen.add(k)
+        raw_v = item.get("value")
+        v = "" if raw_v is None else str(raw_v)
+        if ("\r" in v) or ("\n" in v) or ("\x00" in v):
+            raise ValueError("变量值不能包含换行或空字符: %s" % k)
+        if k == "ServerName" and ("[" in v or "]" in v):
+            raise ValueError("ServerName 不能包含方括号 [ 或 ]")
+        clean.append({"key": k, "value": v})
+        if k not in known and k not in unknown:
+            unknown.append(k)
+    _, auto_quoted = render_variables_text([(e["key"], e["value"]) for e in clean])
+    warnings = []
+    kv = {e["key"]: e["value"] for e in clean}
+    if str(kv.get("MapRotationType", "")).strip() == "0":
+        mv = str(kv.get("Map", "")).strip()
+        if not mv or mv == '""':
+            warnings.append("MapRotationType=0（关闭轮换）但未设置 Map，重启后房间初始地图可能为空")
+    return clean, auto_quoted, unknown, warnings
 
 
 def _load_meta_pair(meta_dir):
@@ -104,6 +193,12 @@ class BaseOpsBackend(object):
         return {"ok": True, "room": room, "maps": []}
 
     def set_rotation(self, room, maps, expect=None, confirm_drop=False):
+        raise NotImplementedError
+
+    def get_variables(self, room):
+        raise NotImplementedError
+
+    def set_variables(self, room, entries, expected_sha256=None):
         raise NotImplementedError
 
     def restart_rooms(self, rooms):
@@ -289,6 +384,30 @@ class DemoOpsBackend(BaseOpsBackend):
         self.renamed_players = {}  # pid -> name
         self.side_overrides = {}   # pid -> coalition
         self.players_by_room = copy.deepcopy(initial_players or {})
+        self._demo_variables = {}  # room -> [{"key": ..., "value": ...}, ...]
+
+    def _demo_vars_for(self, room):
+        """返回房间的内存变量条目（首次访问时预置常见 10v10 参数）。"""
+        room = str(room)
+        if room not in self._demo_variables:
+            self._demo_variables[room] = [
+                {"key": "ServerName", "value": "WARNO 10v10 演示房间"},
+                {"key": "NbMaxPlayer", "value": "20"},
+                {"key": "NbMinPlayer", "value": "2"},
+                {"key": "GameType", "value": "0"},
+                {"key": "CombatRule", "value": "0"},
+                {"key": "InitMoney", "value": "2500"},
+                {"key": "AutoFillAI", "value": "1"},
+                {"key": "AllowObservers", "value": "1"},
+                {"key": "MapRotationType", "value": "1"},
+                {"key": "Map", "value": "_Hesse"},
+            ]
+        return self._demo_variables[room]
+
+    def _demo_vars_sha(self, room, entries=None):
+        items = entries if entries is not None else self._demo_vars_for(room)
+        text, _auto = render_variables_text([(e["key"], e["value"]) for e in items])
+        return hashlib.sha256(text.encode("utf-8")).hexdigest(), text
 
     def set_room_players(self, room, players):
         with self._lock:
@@ -430,6 +549,61 @@ class DemoOpsBackend(BaseOpsBackend):
         with self._lock:
             return {"ok": True, "room": room, "maps": list(self.rotations.get(room, [])),
                     "source": "demo"}
+
+    def get_variables(self, room):
+        with self._lock:
+            entries = self._demo_vars_for(room)
+            sha, _text = self._demo_vars_sha(room, entries)
+            out_entries = []
+            for e in entries:
+                _rendered, quoted = serialize_variable_value(e["value"])
+                out_entries.append({"key": e["key"], "value": e["value"],
+                                    "quoted": bool(quoted)})
+            return {
+                "ok": True,
+                "room": str(room),
+                "exists": True,
+                "entries": out_entries,
+                "sha256": sha,
+                "writable": True,
+                "path": "demo://%s/variables.ini" % room,
+                "mtime": time.time(),
+                "warnings": [],
+                "source": "demo",
+            }
+
+    def set_variables(self, room, entries, expected_sha256=None):
+        clean, auto_quoted, unknown, warnings = validate_variable_entries(entries)
+        # 逻辑值存内存（外层引号还原），与真实 variables.ini 读取结果一致
+        logical = [{"key": e["key"],
+                    "value": normalize_variable_value(e["value"])} for e in clean]
+        with self._lock:
+            cur_entries = self._demo_vars_for(room)
+            cur_sha, _cur_text = self._demo_vars_sha(room, cur_entries)
+            exp = "" if expected_sha256 is None else str(expected_sha256).strip()
+            if exp and exp != cur_sha:
+                return {
+                    "ok": False,
+                    "code": "conflict",
+                    "error": "variables.ini 已被其他操作修改，请刷新后重试",
+                    "current_sha256": cur_sha,
+                }
+            new_sha, _new_text = self._demo_vars_sha(room, logical)
+            self._demo_variables[str(room)] = logical
+        return {
+            "ok": True,
+            "action": "variables",
+            "room": str(room),
+            "path": "demo://%s/variables.ini" % room,
+            "sha256": new_sha,
+            "count": len(clean),
+            "auto_quoted_keys": auto_quoted,
+            "unknown_keys": unknown,
+            "warnings": warnings,
+            "backup": "",
+            "source": "demo",
+            "note": "已写入 variables.ini，将在下次房间重启后持久生效",
+        }
 
     def set_rotation(self, room, maps, expect=None, confirm_drop=False):
         if not isinstance(maps, list) or not maps:
@@ -694,6 +868,34 @@ class AgentClientOpsBackend(BaseOpsBackend):
             return c.set_maps(bare, maps, expect=expect, confirm_drop=confirm_drop)
         except Exception as e:
             # 采集器用 409 表示"池子被改过/需要二次确认"，把结构化结果转给上层；
+            # 其它错误（离线、超时）继续抛，让路由回 502。
+            data = getattr(e, "data", None) or {}
+            if getattr(e, "status", None) in (400, 409) and isinstance(data, dict):
+                inner = data.get("result")
+                merged = dict(inner) if isinstance(inner, dict) else {}
+                for k, v in data.items():
+                    if k != "result":
+                        merged.setdefault(k, v)
+                merged.setdefault("ok", False)
+                merged.setdefault("error", str(e))
+                merged.setdefault("room", str(room))
+                return merged
+            raise
+
+    def get_variables(self, room):
+        c, bare = self._split_room(room)
+        res = c.get_variables(bare)
+        if isinstance(res, dict):
+            res = dict(res, room=str(room))
+        return res
+
+    def set_variables(self, room, entries, expected_sha256=None):
+        clean, _auto, _unknown, _warnings = validate_variable_entries(entries)
+        c, bare = self._split_room(room)
+        try:
+            return c.set_variables(bare, clean, expected_sha256=expected_sha256)
+        except Exception as e:
+            # 采集器用 409 表示 sha256 冲突、400 表示校验失败，把结构化结果转给上层；
             # 其它错误（离线、超时）继续抛，让路由回 502。
             data = getattr(e, "data", None) or {}
             if getattr(e, "status", None) in (400, 409) and isinstance(data, dict):

@@ -5,7 +5,7 @@
   1. 房间状态与增量事件存储（Store）：修复 BUG-034 全部 4 处协议问题
      （ping/snapshot 统一带 kind、Last-Event-ID 优先于 ?since=、全量状态 diff、X-Accel-Buffering: no）。
   2. 认证与细粒度权限（AuthDB）：scrypt 密码、HttpOnly 会话 Cookie、登录防爆破、
-     超级管理员 / 管理员 / 协管员 / 观察员 + 7 项细粒度权限 + 房间级隔离。
+     超级管理员 / 管理员 / 协管员 / 观察员 + 8 项细粒度权限 + 房间级隔离。
   3. 6 大核心运维接口 + 实时推卡组 + 卡组保安保存自动全房复扫，
      所有 RCON 指令按操作账号归属落库（密码自动脱敏），严守 BUG-022 绝不写 variables.ini。
   4. 出站流量实时计量（TrafficMeter），守护 VPS1 1 TB 月流量额度。
@@ -32,7 +32,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = "0.3.3"
+VERSION = "0.3.5"
 MIN_AGENT_VERSION = "0.1.0"
 # BUG-042：地图轮换池要读服务器真实 maps.ini，需要采集器 v0.2.4+（旧的自动退回日志值）
 REC_AGENT_VERSION = "0.2.4"
@@ -54,8 +54,34 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from web import auth_db as _auth
+from web import ops_bridge as _ops_bridge
 from web.deck_engine import DeckEngine
 from web.traffic import TrafficMeter
+
+# 允许随永久配置保存同步下发 RCON setsvar 的安全键集合
+SAFE_RCON_VARIABLE_KEYS = frozenset({
+    "ServerName", "NbMaxPlayer", "NbMinPlayer", "GameType", "CombatRule",
+    "InitMoney", "IncomeRate", "Upkeep", "TimeLimit", "ScoreLimit",
+    "WarmupCountdown", "LoadingTimeMax", "DeploiementTimeMax",
+    "DebriefingTimeMax", "AllowObservers", "ObserverDelay",
+    "MapRotationType", "InverseSpawnPoints", "Password",
+})
+
+
+def _mask_variable_entries_for_audit(entries):
+    """审计详情中把 Password 的 value 脱敏为 <redacted>。"""
+    out = []
+    if not isinstance(entries, list):
+        return out
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        k = str(e.get("key") or "")
+        v = e.get("value")
+        if k.lower() == "password":
+            v = "<redacted>"
+        out.append({"key": k, "value": v})
+    return out
 
 
 # ---------------------------------------------------------------- 数据整理
@@ -505,6 +531,7 @@ _MIME = {
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "WarnoWeb/" + VERSION
+    protocol_version = "HTTP/1.1"   # v0.3.4：开启 Keep-Alive，所有响应必须带精确 Content-Length
     timeout = IDLE_TIMEOUT_S
     store = None
     static_dir = None
@@ -943,6 +970,44 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"ok": False, "error": "采集器暂时离线或响应超时，请稍后重试"}, 502, user=user)
                 return self._json(res, user=user)
 
+            if len(segs) == 2 and segs[1] == "variables":
+                # 只读永久参数：config_edit 或 room_ops 均可查看（且满足房间白名单）
+                room = segs[0]
+                user, err = self._require_auth()
+                if err:
+                    return
+                can_edit = True
+                if self.auth_db is not None:
+                    can_edit = bool(self.auth_db.can(user, "config_edit", room=room))
+                    can_view = can_edit or bool(self.auth_db.can(user, "room_ops", room=room))
+                    if not can_view:
+                        return self._json({"ok": False, "error": "权限不足或无该房间访问权限"}, 403, user=user)
+                if self.ops is None:
+                    return self._json({"ok": False, "error": "操作后端未挂载"}, 503, user=user)
+                try:
+                    res = self.ops.get_variables(room)
+                except KeyError as e:
+                    return self._json({"ok": False, "error": str(e)}, 404, user=user)
+                except (OSError, RuntimeError, TimeoutError):
+                    return self._json({"ok": False, "error": "采集器暂时离线或响应超时，请稍后重试"}, 502, user=user)
+                if not isinstance(res, dict):
+                    res = {"ok": False, "error": "操作后端返回异常"}
+                else:
+                    res = dict(res)
+                res["can_edit"] = can_edit
+                res["known_vars"] = list(_ops_bridge.KNOWN_SERVER_VARS)
+                if not can_edit:
+                    new_entries = []
+                    for e in (res.get("entries") or []):
+                        if isinstance(e, dict):
+                            e = dict(e)
+                            if str(e.get("key") or "").lower() == "password":
+                                e["value"] = ""
+                        new_entries.append(e)
+                    res["entries"] = new_entries
+                    res["masked"] = True
+                return self._json(res, 200 if res.get("ok") else 400, user=user)
+
             if len(segs) == 3 and segs[1] == "deck":
                 room, pid = segs[0], segs[2]
                 user, err = self._require_auth("view", room=room)
@@ -1112,8 +1177,20 @@ class Handler(BaseHTTPRequestHandler):
                         return self._json({"ok": False, "error": "操作后端未挂载"}, 503, user=user)
                     rot = self.ops.get_rotation(room)
                     payload = {"maps": list(rot.get("maps") or [])}
+                elif scope == "variables":
+                    if not room:
+                        return self._json({"ok": False, "error": "variables 快照必须指定房间"}, 400, user=user)
+                    if self.ops is None:
+                        return self._json({"ok": False, "error": "操作后端未挂载"}, 503, user=user)
+                    cur_v = self.ops.get_variables(room)
+                    if not isinstance(cur_v, dict) or not cur_v.get("ok"):
+                        return self._json({"ok": False, "error": "读取 variables.ini 失败，无法创建快照"}, 400, user=user)
+                    payload = {"entries": [
+                        {"key": e.get("key"), "value": e.get("value")}
+                        for e in (cur_v.get("entries") or []) if isinstance(e, dict)
+                    ]}
                 else:
-                    return self._json({"ok": False, "error": "仅支持 guard / rotation / users 三类快照"}, 400, user=user)
+                    return self._json({"ok": False, "error": "仅支持 guard / rotation / users / variables 四类快照"}, 400, user=user)
                 snap = self.auth_db.save_snapshot(
                     scope, payload, room=room, label=label,
                     created_by=user["username"], auto=False,
@@ -1199,6 +1276,29 @@ class Handler(BaseHTTPRequestHandler):
                     res_detail = self.ops.set_rotation(room, maps_target, confirm_drop=True)
                     if not res_detail.get("ok"):
                         return self._json({"ok": False, "error": res_detail.get("error") or "回滚轮换池失败"}, 400, user=user)
+                elif scope == "variables":
+                    if self.ops is None:
+                        return self._json({"ok": False, "error": "操作后端未挂载"}, 503, user=user)
+                    entries_target = list(payload.get("entries") or [])
+                    if not entries_target:
+                        return self._json({"ok": False, "error": "该永久配置快照为空，无法回滚"}, 400, user=user)
+                    # 回滚前自动备份当前 variables.ini 到快照
+                    try:
+                        cur_v = self.ops.get_variables(room)
+                        if isinstance(cur_v, dict) and cur_v.get("ok") and (
+                                cur_v.get("exists", True) or cur_v.get("entries")):
+                            self.auth_db.save_snapshot(
+                                "variables",
+                                {"entries": list(cur_v.get("entries") or [])},
+                                room=room, label="回滚 #%d 前自动备份" % snap["id"],
+                                created_by=user["username"], auto=True,
+                            )
+                    except Exception:
+                        pass
+                    res_detail = self.ops.set_variables(room, entries_target)
+                    if not res_detail.get("ok"):
+                        code = 409 if res_detail.get("code") == "conflict" else 400
+                        return self._json({"ok": False, "error": res_detail.get("error") or "回滚永久配置失败"}, code, user=user)
                 else:
                     return self._json({"ok": False, "error": "不支持回滚的快照类型"}, 400, user=user)
             except KeyError as e:
@@ -1265,6 +1365,7 @@ class Handler(BaseHTTPRequestHandler):
             "ban-sync": "ban",
             "map": "room_ops",
             "rotation": "room_ops",
+            "variables": "config_edit",
             "setting": "room_ops",
             "restart": "room_ops",
             "guard": "guard",
@@ -1504,6 +1605,111 @@ class Handler(BaseHTTPRequestHandler):
                 status = 200 if res.get("ok") else (
                     409 if res.get("code") in ("conflict", "would_drop", "read_failed") else 400)
                 return self._json(res, status, user=user)
+
+            if action == "variables":
+                entries = body.get("entries")
+                # 本地先校验一遍，避免非法请求写入前自动快照
+                try:
+                    clean_entries, _auto_keys, _unknown, _warn = \
+                        _ops_bridge.validate_variable_entries(entries)
+                except ValueError as e:
+                    return self._json({"ok": False, "error": str(e)}, 400, user=user)
+                expected_sha = body.get("expected_sha256")
+                if expected_sha is not None and not isinstance(expected_sha, str):
+                    return self._json({"ok": False, "error": "expected_sha256 必须是字符串"}, 400, user=user)
+                also_apply = bool(body.get("also_apply_rcon"))
+
+                # 写盘前先抓取当前 variables.ini（仅在真正写盘成功后再落自动快照，避免 409 冲突刷垃圾快照）
+                old_entries = []
+                old_exists = False
+                try:
+                    cur_v = self.ops.get_variables(room)
+                    if isinstance(cur_v, dict) and cur_v.get("ok"):
+                        old_entries = list(cur_v.get("entries") or [])
+                        old_exists = bool(cur_v.get("exists", True)) or bool(old_entries)
+                except Exception:
+                    old_entries = []
+                    old_exists = False
+
+                try:
+                    res = self.ops.set_variables(room, entries, expected_sha256=expected_sha)
+                except ValueError as e:
+                    return self._json({"ok": False, "error": str(e)}, 400, user=user)
+                except KeyError as e:
+                    return self._json({"ok": False, "error": str(e)}, 404, user=user)
+                except (OSError, RuntimeError, TimeoutError):
+                    return self._json({"ok": False, "error": "采集器暂时离线或响应超时，永久配置未修改"}, 502, user=user)
+                if not isinstance(res, dict):
+                    res = {"ok": False, "error": "操作后端返回异常"}
+                else:
+                    res = dict(res)
+
+                if not res.get("ok"):
+                    status = 409 if res.get("code") == "conflict" else 400
+                    _audit("variables_save",
+                           detail={"entries": _mask_variable_entries_for_audit(entries),
+                                   "expected_sha256": expected_sha,
+                                   "also_apply_rcon": also_apply},
+                           ok=False, result=str(res.get("error") or ""))
+                    return self._json(res, status, user=user)
+
+                if self.auth_db and old_exists:
+                    try:
+                        self.auth_db.save_snapshot(
+                            "variables", {"entries": old_entries},
+                            room=room, label="修改永久配置前自动快照",
+                            created_by=uname, auto=True,
+                        )
+                    except Exception:
+                        pass
+
+                rcon_applied = []
+                if also_apply:
+                    old_map = {}
+                    for e in old_entries:
+                        if isinstance(e, dict) and e.get("key"):
+                            old_map[str(e["key"])] = _ops_bridge.normalize_variable_value(
+                                "" if e.get("value") is None else e.get("value"))
+                    for e in clean_entries:
+                        k = e["key"]
+                        v = e["value"]
+                        if k not in SAFE_RCON_VARIABLE_KEYS:
+                            continue
+                        norm_v = _ops_bridge.normalize_variable_value(v)
+                        if k in old_map and old_map[k] == norm_v:
+                            continue
+                        try:
+                            r = self.ops.apply_setting(room, k, norm_v)
+                        except (ValueError, TypeError) as ex:
+                            r = {"ok": False, "command": "", "reply": str(ex)}
+                        except (OSError, RuntimeError, TimeoutError) as ex:
+                            r = {"ok": False, "command": "", "reply": str(ex) or "RCON 失败"}
+                        _rcon_log(room, r.get("command") or "", r.get("reply") or "",
+                                  bool(r.get("ok")), source="variables")
+                        rcon_applied.append({
+                            "key": k,
+                            "ok": bool(r.get("ok")),
+                            "reply": str(r.get("reply") or ""),
+                        })
+                    res["rcon_applied"] = rcon_applied
+                    res["rcon_applied_keys"] = [x["key"] for x in rcon_applied]
+
+                _audit("variables_save",
+                       detail={
+                           "entries": _mask_variable_entries_for_audit(entries),
+                           "count": res.get("count"),
+                           "expected_sha256": expected_sha,
+                           "sha256": res.get("sha256"),
+                           "auto_quoted_keys": res.get("auto_quoted_keys") or [],
+                           "unknown_keys": res.get("unknown_keys") or [],
+                           "warnings": res.get("warnings") or [],
+                           "backup": res.get("backup") or "",
+                           "also_apply_rcon": also_apply,
+                           "rcon_applied": rcon_applied,
+                       },
+                       ok=True, result=str(res.get("note") or ""))
+                self._poke_room(room)
+                return self._json(res, 200, user=user)
 
             if action == "setting":
                 key = body.get("key")
@@ -1901,6 +2107,7 @@ class Handler(BaseHTTPRequestHandler):
                     _write_sse(('event: ping\ndata: {"kind":"ping","t":%d}\n\n' % int(time.time())).encode("utf-8"))
                     self.wfile.flush()
         finally:
+            self.close_connection = True   # SSE 结束不复用连接，避免脏流污染后续请求
             with cls._sse_lock:
                 cls._sse_total = max(0, cls._sse_total - 1)
                 left = cls._sse_by_user.get(ukey, 1) - 1
@@ -1939,6 +2146,7 @@ class Handler(BaseHTTPRequestHandler):
             inm = (self.headers.get("If-None-Match") or "").strip()
             if inm and (inm == etag or inm == ("W/" + etag)):
                 self.send_response(304)
+                self.send_header("Content-Length", "0")
                 for k, v in extra.items():
                     self.send_header(k, v)
                 self.send_header("X-Content-Type-Options", "nosniff")
@@ -2573,7 +2781,7 @@ def main(argv=None):
                     help="回环代理透传 IP 模式（默认 cloudflare 读取 CF-Connecting-IP）")
     ap.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
     ap.add_argument("--image-base-url", default="",
-                    help="卡图 CDN 前缀（如 https://cdn.dingzhenzhengzhu.eu.cc），留空走相对路径")
+                    help="卡图 CDN 前缀（如 https://cdn.example.com），留空走相对路径")
     a = ap.parse_args(argv)
 
     auth_db = _auth.AuthDB(a.db) if a.db else None

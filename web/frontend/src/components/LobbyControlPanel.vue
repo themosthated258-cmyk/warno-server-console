@@ -3,7 +3,9 @@ import { computed, onMounted, reactive, ref, watch } from "vue";
 import {
   AlertTriangle,
   CheckCircle2,
+  FileText,
   Map as MapIcon,
+  Plus,
   RefreshCw,
   RotateCcw,
   Save,
@@ -14,18 +16,28 @@ import {
   Sliders,
   Terminal,
   Trash2,
+  Undo2,
   X,
   Zap,
 } from "lucide-vue-next";
 import { ApiError, api } from "../api";
 import { useAppState, type LobbySideTab } from "../composables/useAppState";
 import { GAME_FIELDS, type GameFieldSpec } from "../gamefields";
-import type { BanDetail, GuardConfig, GuardUnit } from "../types";
+import type { BanDetail, GuardConfig, GuardUnit, RoomVariablesResponse } from "../types";
 import UnitThumb from "./UnitThumb.vue";
 import { formatMapTitle, parseMapMeta, type MapSizeFilter } from "../utils/mapMeta";
 import { formatRemainingDays } from "../utils/banTime";
 import { matchesFuzzyQuery } from "../utils/playerSearch";
 import { droppedMaps, normalizeRotation, sameRotation } from "../utils/rotationPool";
+import {
+  KNOWN_SERVER_VARS,
+  VARIABLE_KEY_RE,
+  VARIABLE_PRESETS,
+  applyVariablePreset,
+  stripOuterQuotes,
+  validateVariableEntriesDraft,
+  type VariablePresetKey,
+} from "../utils/variablesIni";
 
 const {
   state,
@@ -53,7 +65,8 @@ const tabs = computed<Array<{ key: LobbySideTab; label: string; show: boolean }>
   const c = currentRoom.value?.id;
   const raw: Array<{ key: LobbySideTab; label: string; show: boolean }> = [
     { key: "maps", label: "地图", show: true },
-    { key: "settings", label: "参数", show: true },
+    { key: "settings", label: "实时参数", show: true },
+    { key: "variables", label: "永久配置", show: can("config_edit", c) || can("room_ops", c) },
     { key: "guard", label: "保安", show: true },
     { key: "rcon", label: "RCON", show: can("rcon", c) },
     { key: "bans", label: "封禁", show: can("ban", c) },
@@ -468,6 +481,7 @@ const SOURCE_LABELS: Record<string, string> = {
   guard: "保安回推",
   deck_edit: "卡组推送",
   console: "控制台",
+  variables: "永久配置同步",
 };
 
 function sourceLabel(src: string) {
@@ -696,6 +710,346 @@ function backfillFromRoomSettings(force = false) {
   }
 }
 
+// ---- 永久配置（variables.ini，独立于 RCON 实时参数，防误触写盘） ----
+interface VarRow {
+  uid: number;
+  key: string;
+  value: string;
+}
+
+interface VarMeta {
+  label: string;
+  hint: string;
+  risky?: boolean;
+}
+
+interface VarsSaveResult {
+  appliedRcon: boolean;
+  backup: string;
+  autoQuotedKeys: string[];
+  unknownKeys: string[];
+  warnings: string[];
+  rconApplied: Array<{ key: string; ok: boolean; reply?: string }>;
+  rconAppliedKeys: string[];
+  note: string;
+  count?: number;
+  sha256: string;
+}
+
+const FIELD_META: Record<string, VarMeta> = Object.fromEntries(
+  GAME_FIELDS.map((f) => [f.var, { label: f.label, hint: f.hint, risky: f.risky }])
+);
+
+// 复查 gamefields.ts 之外、variables.ini 中常见的已知参数中文说明
+const EXTRA_VAR_META: Record<string, VarMeta> = {
+  Map: {
+    label: "地图标识（初始 / 固定地图）",
+    hint: "如 _4x2_DarkStream_10vs10_CONQ；MapRotationType=0 时必填，否则重启后初始地图可能为空",
+  },
+  AutoFillAI: { label: "自动补 AI 开关", hint: "1=允许自动补 AI 空位，0=禁止（通常配合 NbIA=0、CoopVsAI=0）" },
+  NbIA: { label: "AI 填充数量上限", hint: "自动补充的 AI 数量上限，0 表示不补 AI" },
+  CoopVsAI: { label: "人机对战开关", hint: "0=关闭 / 1=开启 人机（Coop vs AI）模式" },
+  DeltaTimeCheckAutoFillAI: { label: "自动补 AI 检测间隔", hint: "检测空位并自动补 AI 的间隔（秒）" },
+  Private: { label: "私有房间标记", hint: "服务器私有 / 隐藏标记" },
+  NeedPassword: { label: "需要密码", hint: "1=需要房密，0=无需房密" },
+  Seed: { label: "随机种子", hint: "地图 / 对局随机种子" },
+  WithHost: { label: "主机模式", hint: "是否带主机" },
+  TickRate: { label: "服务器刷新率 (TickRate)", hint: "服务器模拟频率，通常保持默认" },
+  ModList: { label: "Mod 列表", hint: "启用的 Mod 标识列表" },
+  ModTagList: { label: "Mod 标签列表", hint: "启用的 Mod 标签列表" },
+  ServerTag: { label: "服务器标签", hint: "大厅显示的服务器标签" },
+  IsNetworkMode: { label: "网络模式", hint: "网络模式标记" },
+  EnvironmentSettings: { label: "环境设置", hint: "环境参数串" },
+  GameMode: { label: "游戏模式标识", hint: "较底层模式标识，通常无需手动修改" },
+  DeploymentMode: { label: "部署模式", hint: "较底层部署模式标识，通常无需手动修改" },
+  MapSelection: { label: "地图选择", hint: "地图选择相关配置" },
+  MustRandomizeStartingPoints: { label: "随机出生点", hint: "1=强制随机出生点，0=不随机" },
+  DivisionTagFilter: { label: "师级标签过滤", hint: "按师标签过滤可用单位" },
+  PlayerMinLevel: { label: "最低玩家等级", hint: "允许加入的最低玩家等级" },
+  PlayerMaxLevel: { label: "最高玩家等级", hint: "允许加入的最高玩家等级" },
+};
+
+function varMeta(key: string): VarMeta | null {
+  return EXTRA_VAR_META[key] || FIELD_META[key] || null;
+}
+
+let varRowSeq = 0;
+function makeVarRow(key: string, value: string): VarRow {
+  return { uid: ++varRowSeq, key, value };
+}
+
+const varsResp = ref<RoomVariablesResponse | null>(null);
+const varsRows = ref<VarRow[]>([]);
+const varsBaseline = ref<Array<{ key: string; value: string }>>([]);
+const varsSha = ref("");
+const varsLoading = ref(false);
+const varsSaving = ref<"" | "save" | "save_rcon">("");
+const varsError = ref("");
+const varsConflict = ref(false);
+const varsConflictMessage = ref("");
+const varsDeleted = ref<Array<{ row: VarRow; index: number }>>([]);
+const varsResult = ref<VarsSaveResult | null>(null);
+const presetNotice = ref("");
+const newVarKey = ref("");
+const newVarValue = ref("");
+const newVarError = ref("");
+let varsReqSeq = 0;
+
+const canEditConfig = computed(() => {
+  const c = currentRoom.value?.id;
+  return !!c && can("config_edit", c);
+});
+const varsCanEdit = computed(() => !!varsResp.value?.can_edit && canEditConfig.value);
+const knownVarsList = computed<string[]>(() => {
+  const fromApi = varsResp.value?.known_vars;
+  return Array.isArray(fromApi) && fromApi.length ? fromApi : KNOWN_SERVER_VARS;
+});
+const varsDirty = computed(() => {
+  const cur = varsRows.value.map((r) => [r.key, r.value]);
+  const base = varsBaseline.value.map((r) => [r.key, r.value]);
+  return JSON.stringify(cur) !== JSON.stringify(base);
+});
+const varsValidation = computed(() =>
+  validateVariableEntriesDraft(
+    varsRows.value.map((r) => ({ key: r.key, value: r.value })),
+    knownVarsList.value
+  )
+);
+const activeMapCode = computed(() => {
+  const rm = currentRoom.value?.map;
+  if (rm) return String(rm).trim();
+  const s = liveSettings.value as Record<string, unknown>;
+  return String(s.Map ?? "").trim();
+});
+
+function resetVariablesState() {
+  varsReqSeq++;
+  varsResp.value = null;
+  varsRows.value = [];
+  varsBaseline.value = [];
+  varsSha.value = "";
+  varsLoading.value = false;
+  varsSaving.value = "";
+  varsError.value = "";
+  varsConflict.value = false;
+  varsConflictMessage.value = "";
+  varsDeleted.value = [];
+  varsResult.value = null;
+  presetNotice.value = "";
+  newVarKey.value = "";
+  newVarValue.value = "";
+  newVarError.value = "";
+}
+
+async function loadRoomVariables(opts?: { silent?: boolean }) {
+  const rid = currentRoom.value?.id;
+  if (!rid) return;
+  if (!can("config_edit", rid) && !can("room_ops", rid)) {
+    varsResp.value = null;
+    return;
+  }
+  const seq = ++varsReqSeq;
+  varsLoading.value = true;
+  varsError.value = "";
+  try {
+    const res = await api.getRoomVariables(rid);
+    if (seq !== varsReqSeq || currentRoom.value?.id !== rid) return;
+    varsResp.value = res;
+    varsSha.value = res.sha256 || "";
+    varsRows.value = (res.entries || []).map((e) =>
+      makeVarRow(String(e.key ?? ""), e.value == null ? "" : String(e.value))
+    );
+    varsBaseline.value = varsRows.value.map((r) => ({ key: r.key, value: r.value }));
+    varsDeleted.value = [];
+    varsConflict.value = false;
+    varsConflictMessage.value = "";
+  } catch (e: any) {
+    if (seq !== varsReqSeq || currentRoom.value?.id !== rid) return;
+    varsError.value = e?.message || "读取 variables.ini 失败";
+    if (!opts?.silent) toast(varsError.value, "error");
+  } finally {
+    if (seq === varsReqSeq) varsLoading.value = false;
+  }
+}
+
+async function refreshVariables() {
+  if (varsDirty.value) {
+    const ok = await askConfirm({
+      title: "重新加载 variables.ini",
+      message: "当前有未保存的修改，重新加载将丢弃这些修改。确定继续吗？",
+      confirmText: "丢弃并重新加载",
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  presetNotice.value = "";
+  await loadRoomVariables();
+}
+
+function applyPreset(key: VariablePresetKey) {
+  if (!varsCanEdit.value || varsLoading.value || varsSaving.value) return;
+  const res = applyVariablePreset(
+    varsRows.value.map((r) => ({ key: r.key, value: r.value })),
+    key,
+    { currentMap: activeMapCode.value }
+  );
+  // 保留未涉及行的 uid，避免输入框失焦/重建
+  const oldUidByKey = new Map<string, number>();
+  for (const r of varsRows.value) {
+    if (!oldUidByKey.has(r.key)) oldUidByKey.set(r.key, r.uid);
+  }
+  varsRows.value = res.entries.map((e) => {
+    const old = oldUidByKey.get(e.key);
+    if (old) {
+      oldUidByKey.delete(e.key);
+      return { uid: old, key: e.key, value: e.value };
+    }
+    return makeVarRow(e.key, e.value);
+  });
+  presetNotice.value = res.notice;
+  newVarError.value = "";
+}
+
+function removeVarRow(idx: number) {
+  if (!varsCanEdit.value) return;
+  const [row] = varsRows.value.splice(idx, 1);
+  if (row) varsDeleted.value.push({ row, index: idx });
+}
+
+function undoRemoveVarRow() {
+  if (!varsCanEdit.value) return;
+  const item = varsDeleted.value.pop();
+  if (!item) return;
+  const at = Math.max(0, Math.min(item.index, varsRows.value.length));
+  varsRows.value.splice(at, 0, item.row);
+}
+
+function addCustomVar() {
+  if (!varsCanEdit.value) return;
+  newVarError.value = "";
+  const k = newVarKey.value.trim();
+  const v = newVarValue.value;
+  if (!k) {
+    newVarError.value = "变量名不能为空";
+    return;
+  }
+  if (!VARIABLE_KEY_RE.test(k)) {
+    newVarError.value = "变量名不合法：需字母开头，仅含字母/数字/下划线，最长 64 位";
+    return;
+  }
+  if (varsRows.value.some((r) => r.key === k)) {
+    newVarError.value = `已存在同名参数：${k}`;
+    return;
+  }
+  if (/[\r\n\x00]/.test(v)) {
+    newVarError.value = "参数值不能包含换行或空字符";
+    return;
+  }
+  if (k === "ServerName" && /[\[\]]/.test(v)) {
+    newVarError.value = "ServerName 不能包含方括号 [ 或 ]";
+    return;
+  }
+  varsRows.value.push(makeVarRow(k, v));
+  newVarKey.value = "";
+  newVarValue.value = "";
+}
+
+function fillCurrentMap() {
+  if (!varsCanEdit.value) return;
+  const map = activeMapCode.value;
+  if (!map) {
+    toast("暂未获取到当前地图，请等待房间状态刷新或手动输入 Map", "error");
+    return;
+  }
+  const existing = varsRows.value.find((r) => r.key === "Map");
+  if (existing) existing.value = map;
+  else varsRows.value.push(makeVarRow("Map", map));
+  toast(`已填入当前地图：${map}`, "success");
+}
+
+async function saveVariables(applyRcon: boolean) {
+  const rid = currentRoom.value?.id;
+  if (!rid || !varsCanEdit.value || varsSaving.value) return;
+  if (!varsValidation.value.ok) {
+    toast(varsValidation.value.errorMessages[0] || "永久配置校验未通过，请修正后再保存", "error");
+    return;
+  }
+  if (!varsDirty.value) return;
+  if (applyRcon) {
+    const ok = await askConfirm({
+      title: "保存并同步到当前局 (RCON)",
+      message:
+        "将写入 variables.ini，并把可实时下发的参数通过 RCON setsvar 同步到当前对局。\n\n• 高危参数 MaxTeamSize / DeltaMaxTeamSize 与未知自定义键不会走 RCON；\n• 不会自动重启任何有人房间，重启后永久配置完全生效。\n\n确认继续吗？",
+      confirmText: "保存并同步",
+    });
+    if (!ok) return;
+  }
+  varsSaving.value = applyRcon ? "save_rcon" : "save";
+  varsConflict.value = false;
+  varsConflictMessage.value = "";
+  varsError.value = "";
+  try {
+    const res = await api.saveRoomVariables(
+      rid,
+      varsRows.value.map((r) => ({ key: r.key, value: r.value })),
+      {
+        expected_sha256: varsSha.value || undefined,
+        also_apply_rcon: applyRcon,
+      }
+    );
+    if (currentRoom.value?.id !== rid) return;
+    varsResult.value = {
+      appliedRcon: applyRcon,
+      backup: res.backup || "",
+      autoQuotedKeys: res.auto_quoted_keys || [],
+      unknownKeys: res.unknown_keys || [],
+      warnings: res.warnings || [],
+      rconApplied: Array.isArray(res.rcon_applied) ? res.rcon_applied : [],
+      rconAppliedKeys: res.rcon_applied_keys || [],
+      note: res.note || "",
+      count: res.count,
+      sha256: res.sha256 || "",
+    };
+    presetNotice.value = "";
+    toast(
+      applyRcon ? "永久配置已保存，并已尝试同步到当前局 (RCON)" : "永久配置已保存（下次重启房间生效）",
+      "success"
+    );
+    await loadRoomVariables({ silent: true });
+  } catch (e: any) {
+    if (currentRoom.value?.id !== rid) return;
+    if (e instanceof ApiError && e.status === 409) {
+      varsConflict.value = true;
+      const d = e.details as { error?: string; message?: string } | undefined;
+      varsConflictMessage.value = e.message || d?.error || "variables.ini 已被其他操作修改";
+      toast("保存冲突：配置文件已被其他操作修改，请重新加载最新配置后再保存", "error");
+    } else {
+      varsError.value = e?.message || "保存永久配置失败";
+      toast(varsError.value, "error");
+    }
+  } finally {
+    if (currentRoom.value?.id === rid) varsSaving.value = "";
+  }
+}
+
+/** 实时参数当前值是否与 variables.ini 永久值不同（仅已加载永久配置时比较） */
+function differsFromPermanent(varName: string): boolean {
+  const resp = varsResp.value;
+  const entries = resp?.entries;
+  if (!resp || !entries || !entries.length) return false;
+  const entry = entries.find((e) => e.key === varName);
+  if (!entry) return false;
+  if (varName === "Password") {
+    if (resp.masked) return false;
+    const livePw = currentRoom.value?.id ? roomPasswords.value[currentRoom.value.id] || "" : "";
+    return stripOuterQuotes(entry.value).trim() !== livePw.trim();
+  }
+  const s = liveSettings.value as Record<string, unknown>;
+  const raw = s[varName];
+  if (raw === undefined || raw === null || raw === "") return false;
+  return String(raw).trim() !== stripOuterQuotes(entry.value).trim();
+}
+
 watch(
   () => currentRoom.value?.id,
   () => {
@@ -729,6 +1083,8 @@ watch(
   () => currentRoom.value?.id,
   (c) => {
     resetRoomLocalDrafts(c);
+    resetVariablesState();
+    if (c) void loadRoomVariables({ silent: true });
     loadGuard();
     if (activeSubTab.value === "bans") loadBans();
     if (c && activeSubTab.value === "rcon") refreshRconHistory();
@@ -746,10 +1102,12 @@ watch(activeSubTab, (t) => {
   if (t === "bans") loadBans();
   if (t === "rcon") refreshRconHistory();
   if (t === "settings") backfillFromRoomSettings(true);
+  if (t === "variables") void loadRoomVariables();
 });
 
 onMounted(async () => {
   resetRoomLocalDrafts(currentRoom.value?.id);
+  if (currentRoom.value?.id) void loadRoomVariables({ silent: true });
   // 老快照没有 rotation 字段（旧采集器），主动向采集器要一次真实 maps.ini
   if (currentRoom.value && currentRoom.value.rotation === undefined) {
     void refreshRotation(false);
@@ -773,8 +1131,15 @@ onMounted(async () => {
           v-for="t in tabs"
           :key="t.key"
           type="button"
-          class="segmented-item py-1.5 font-medium cursor-pointer text-center"
+          class="segmented-item py-1.5 px-0.5 font-medium cursor-pointer text-center text-[11px]"
           :class="activeSubTab === t.key ? 'segmented-item-active' : ''"
+          :title="
+            t.key === 'settings'
+              ? '实时参数 (RCON 临时)：本局生效，重启后恢复为 variables.ini'
+              : t.key === 'variables'
+              ? '永久配置 (variables.ini)：写盘持久化，默认下次重启生效'
+              : t.label
+          "
           @click="activeSubTab = t.key"
         >
           {{ t.label }}
@@ -948,7 +1313,9 @@ onMounted(async () => {
       <template v-else-if="activeSubTab === 'settings'">
         <div class="rounded-xl bg-[var(--warn-soft)] px-3 py-2.5 flex items-start gap-2 text-[11px] text-[var(--ink)]">
           <AlertTriangle class="w-3.5 h-3.5 text-[var(--warn)] shrink-0 mt-0.5" />
-          <span>仅通过 RCON <code>setsvar</code> 实时生效，绝不写 <code>variables.ini</code>。</span>
+          <span>
+            通过 RCON 下发，本局立即生效，重启房间后恢复为 <code>variables.ini</code>；本页仅发送 <code>setsvar</code>，绝不写盘。
+          </span>
         </div>
 
         <div class="flex items-center gap-2">
@@ -992,7 +1359,16 @@ onMounted(async () => {
               <span class="font-medium text-[var(--ink)] flex items-center gap-1.5">
                 <Sliders class="w-3 h-3 text-[var(--ink-2)]" />{{ f.label }}
               </span>
-              <span class="font-mono text-[10px] text-[var(--ink-3)]">{{ f.var }}</span>
+              <span class="flex items-center gap-1.5 min-w-0">
+                <span
+                  v-if="differsFromPermanent(f.var)"
+                  class="px-1.5 py-0.5 rounded bg-[var(--warn-soft)] text-[var(--warn)] text-[10px] font-medium shrink-0"
+                  title="当前 RCON 实时值与 variables.ini 中的永久值不一致"
+                >
+                  与永久值不同
+                </span>
+                <span class="font-mono text-[10px] text-[var(--ink-3)]">{{ f.var }}</span>
+              </span>
             </div>
             <div class="flex items-center gap-1.5">
               <select
@@ -1053,6 +1429,452 @@ onMounted(async () => {
             </div>
           </div>
         </div>
+      </template>
+
+      <!-- 2b. 永久配置（variables.ini，独立子页签） -->
+      <template v-else-if="activeSubTab === 'variables'">
+        <div class="rounded-xl bg-[var(--accent-soft)] px-3 py-2.5 flex items-start gap-2 text-[11px] text-[var(--accent-text)]">
+          <FileText class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+          <span>
+            独立于「实时参数」的永久配置：直接读写服务器真实 <code>variables.ini</code>。
+            保存后默认<strong>下次重启房间生效</strong>，与 RCON 实时参数彻底分开，避免误触写盘。
+          </span>
+        </div>
+
+        <div
+          v-if="!canEditConfig"
+          class="rounded-xl bg-[var(--warn-soft)] px-3 py-2.5 flex items-start gap-2 text-[11px] text-[var(--ink)]"
+        >
+          <AlertTriangle class="w-3.5 h-3.5 text-[var(--warn)] shrink-0 mt-0.5" />
+          <span>
+            只读视图：当前账号缺少「永久配置 (variables.ini)」权限（<code>config_edit</code>），无法修改或保存；密码等敏感字段已脱敏。
+          </span>
+        </div>
+
+        <!-- 文件信息 -->
+        <div class="rounded-xl bg-[var(--bg-subtle)]/70 p-3 space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-medium text-[var(--ink)] flex items-center gap-1.5">
+              <FileText class="w-3 h-3" />variables.ini 文件信息
+            </span>
+            <button
+              type="button"
+              :disabled="varsLoading"
+              class="inline-flex items-center gap-1 rounded-lg surface-control px-2 py-1 text-[11px] text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer disabled:opacity-40"
+              @click="refreshVariables"
+            >
+              <RefreshCw class="w-3 h-3" :class="varsLoading ? 'animate-spin' : ''" />刷新
+            </button>
+          </div>
+          <div class="font-mono text-[10px] text-[var(--ink-2)] break-all" :title="varsResp?.path || ''">
+            {{ varsResp?.path || (varsLoading ? "正在读取..." : "（未加载）") }}
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
+            <span
+              v-if="varsResp"
+              class="px-1.5 py-0.5 rounded"
+              :class="
+                varsResp.writable
+                  ? 'bg-[var(--ok-soft)] text-[var(--ok)]'
+                  : 'bg-[var(--warn-soft)] text-[var(--warn)]'
+              "
+            >
+              {{ varsResp.writable ? "可写" : "不可写 / 只读" }}
+            </span>
+            <span
+              v-if="varsResp"
+              class="font-mono px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-2)]"
+              :title="varsSha"
+            >
+              sha256: {{ varsSha ? varsSha.slice(0, 8) : "-" }}
+            </span>
+            <span
+              v-if="varsResp && varsResp.exists === false"
+              class="px-1.5 py-0.5 rounded bg-[var(--warn-soft)] text-[var(--warn)]"
+            >
+              文件不存在（保存后新建）
+            </span>
+            <span
+              v-if="varsDirty"
+              class="px-1.5 py-0.5 rounded bg-[var(--warn-soft)] text-[var(--warn)] font-medium"
+            >
+              有未保存修改
+            </span>
+          </div>
+        </div>
+
+        <div
+          v-if="varsLoading && !varsResp"
+          class="text-center py-6 text-[11px] text-[var(--ink-3)]"
+        >
+          正在读取 variables.ini...
+        </div>
+        <div
+          v-else-if="varsError && !varsResp"
+          class="rounded-xl bg-[var(--pact-soft)] px-3 py-2.5 text-[11px] text-[var(--pact)] space-y-2"
+        >
+          <div class="flex items-start gap-2">
+            <AlertTriangle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span>读取失败：{{ varsError }}</span>
+          </div>
+          <button
+            type="button"
+            class="btn-tactile rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] cursor-pointer"
+            @click="loadRoomVariables()"
+          >
+            重试读取
+          </button>
+        </div>
+
+        <template v-else-if="varsResp">
+          <!-- 409 冲突 -->
+          <div
+            v-if="varsConflict"
+            class="rounded-xl bg-[var(--pact-soft)] px-3 py-2.5 text-[11px] text-[var(--pact)] space-y-2"
+          >
+            <div class="flex items-start gap-2">
+              <AlertTriangle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>
+                保存冲突：{{ varsConflictMessage || "variables.ini 已被其他操作修改" }}（sha256
+                不匹配，本次未写盘）。请先重新加载最新配置，再决定是否重新修改。
+              </span>
+            </div>
+            <button
+              type="button"
+              :disabled="varsLoading"
+              class="btn-tactile inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--ink)] cursor-pointer disabled:opacity-40"
+              @click="loadRoomVariables()"
+            >
+              <RefreshCw class="w-3 h-3" :class="varsLoading ? 'animate-spin' : ''" />重新加载最新配置
+            </button>
+          </div>
+
+          <div
+            v-if="varsError && varsResp"
+            class="rounded-xl bg-[var(--pact-soft)] px-3 py-2 text-[11px] text-[var(--pact)] flex items-start gap-2"
+          >
+            <AlertTriangle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span>操作失败：{{ varsError }}</span>
+          </div>
+
+          <div
+            v-if="varsResp.warnings && varsResp.warnings.length"
+            class="rounded-xl bg-[var(--warn-soft)] px-3 py-2 text-[11px] text-[var(--ink)] space-y-1"
+          >
+            <div class="font-medium">服务端校验提醒</div>
+            <ul class="list-disc pl-4 space-y-0.5">
+              <li v-for="(w, i) in varsResp.warnings" :key="i">{{ w }}</li>
+            </ul>
+          </div>
+
+          <!-- 一键快捷预设 -->
+          <div class="space-y-1.5">
+            <div class="text-[11px] font-medium text-[var(--ink-2)] flex items-center gap-1">
+              <Zap class="w-3 h-3" />一键快捷预设（仅修改下方草稿，点击保存后才会写盘）
+            </div>
+            <div class="grid grid-cols-2 gap-1.5">
+              <button
+                v-for="p in VARIABLE_PRESETS"
+                :key="p.key"
+                type="button"
+                :disabled="!varsCanEdit || !!varsSaving || varsLoading"
+                :title="p.description"
+                class="btn-tactile rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent)] px-2 py-1.5 text-[11px] font-medium text-[var(--accent-text)] hover:text-white cursor-pointer transition disabled:opacity-40 disabled:cursor-not-allowed"
+                @click="applyPreset(p.key)"
+              >
+                {{ p.label }}
+              </button>
+            </div>
+            <div
+              v-if="presetNotice"
+              class="rounded-lg bg-[var(--warn-soft)] px-2.5 py-1.5 text-[11px] text-[var(--warn)]"
+            >
+              {{ presetNotice }}
+            </div>
+          </div>
+
+          <!-- 有序键值对表格 -->
+          <div class="rounded-xl border border-[var(--border)] overflow-hidden">
+            <div class="max-h-[360px] overflow-y-auto divide-y divide-[var(--border)]">
+              <div
+                v-for="(r, idx) in varsRows"
+                :key="r.uid"
+                class="p-2.5 space-y-1.5"
+                :class="
+                  varMeta(r.key)?.risky
+                    ? 'bg-[var(--pact-soft)]'
+                    : idx % 2
+                    ? 'bg-[var(--bg-subtle)]/40'
+                    : ''
+                "
+              >
+                <div class="flex items-start justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-1.5 flex-wrap">
+                      <span class="font-medium text-[var(--ink)]">
+                        {{ varMeta(r.key)?.label || r.key }}
+                      </span>
+                      <span class="font-mono text-[10px] text-[var(--ink-3)]">{{ r.key }}</span>
+                      <span
+                        v-if="varMeta(r.key)?.risky"
+                        class="px-1 py-0.5 rounded bg-[var(--pact-soft)] text-[var(--pact)] text-[10px] font-medium"
+                      >
+                        高危
+                      </span>
+                      <span
+                        v-if="!varMeta(r.key)"
+                        class="px-1 py-0.5 rounded bg-[var(--warn-soft)] text-[var(--warn)] text-[10px]"
+                      >
+                        自定义键
+                      </span>
+                      <span
+                        v-if="varsValidation.autoQuoteKeys.includes(r.key)"
+                        class="px-1 py-0.5 rounded bg-[var(--warn-soft)] text-[var(--warn)] text-[10px]"
+                      >
+                        将自动加双引号
+                      </span>
+                    </div>
+                    <div
+                      v-if="varMeta(r.key)?.hint"
+                      class="text-[10px] text-[var(--ink-3)] mt-0.5 leading-relaxed"
+                    >
+                      {{ varMeta(r.key)?.hint }}
+                    </div>
+                  </div>
+                  <button
+                    v-if="varsCanEdit"
+                    type="button"
+                    class="shrink-0 rounded-lg p-1 text-[var(--ink-3)] hover:text-[var(--pact)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
+                    :title="`删除 ${r.key}（可撤销）`"
+                    :aria-label="`删除 ${r.key}`"
+                    @click="removeVarRow(idx)"
+                  >
+                    <Trash2 class="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <input
+                  v-model="r.value"
+                  type="text"
+                  :disabled="!varsCanEdit"
+                  :placeholder="r.key === 'Password' && !varsCanEdit ? '（只读 / 已脱敏）' : '参数值'"
+                  class="w-full rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink)] focus:outline-none disabled:opacity-60"
+                  :class="r.key === 'Password' ? 'font-mono' : ''"
+                />
+              </div>
+              <div
+                v-if="!varsRows.length"
+                class="p-4 text-center text-[11px] text-[var(--ink-3)]"
+              >
+                当前没有任何参数条目，请通过下方「新增自定义参数」添加，或使用上方快捷预设。
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-if="varsDeleted.length"
+            class="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11px]"
+          >
+            <span class="text-[var(--ink-2)] truncate">
+              已删除 {{ varsDeleted.length }} 项（最近：{{ varsDeleted[varsDeleted.length - 1].row.key }}）
+            </span>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 text-[var(--accent-text)] hover:underline cursor-pointer shrink-0"
+              @click="undoRemoveVarRow"
+            >
+              <Undo2 class="w-3 h-3" />撤销删除
+            </button>
+          </div>
+
+          <!-- 新增自定义参数 -->
+          <div
+            v-if="varsCanEdit"
+            class="rounded-xl border border-dashed border-[var(--border)] p-2.5 space-y-2"
+          >
+            <div class="text-[11px] font-medium text-[var(--ink-2)] flex items-center gap-1">
+              <Plus class="w-3 h-3" />新增自定义参数
+            </div>
+            <div class="flex items-center gap-1.5">
+              <input
+                v-model="newVarKey"
+                type="text"
+                placeholder="变量名（如 CustomKey）"
+                class="surface-control flex-1 min-w-0 rounded-lg px-2.5 py-1.5 text-xs font-mono text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+                @keyup.enter="addCustomVar"
+              />
+              <input
+                v-model="newVarValue"
+                type="text"
+                placeholder="参数值"
+                class="surface-control flex-1 min-w-0 rounded-lg px-2.5 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+                @keyup.enter="addCustomVar"
+              />
+              <button
+                type="button"
+                class="btn-tactile inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent-text)] hover:text-white cursor-pointer shrink-0"
+                @click="addCustomVar"
+              >
+                <Plus class="w-3 h-3" />添加
+              </button>
+            </div>
+            <div v-if="newVarError" class="text-[11px] text-[var(--pact)]">{{ newVarError }}</div>
+            <div class="text-[10px] text-[var(--ink-3)] leading-relaxed">
+              键名规则：字母开头，仅字母/数字/下划线，最长 64 位；不限制白名单，未知键仅作温和提醒，保存前请确认拼写。
+            </div>
+          </div>
+
+          <!-- 前端实时防呆提醒区 -->
+          <div
+            v-if="
+              varsValidation.errors.length ||
+              varsValidation.autoQuoteKeys.length ||
+              varsValidation.unknownKeys.length ||
+              varsValidation.missingMapForFixedRotation
+            "
+            class="space-y-1.5"
+          >
+            <div
+              v-if="varsValidation.errors.length"
+              class="rounded-xl bg-[var(--pact-soft)] px-3 py-2 text-[11px] text-[var(--pact)] space-y-1"
+            >
+              <div class="font-medium flex items-center gap-1">
+                <AlertTriangle class="w-3.5 h-3.5" />校验未通过（修复后才能保存）
+              </div>
+              <ul class="list-disc pl-4 space-y-0.5">
+                <li v-for="(m, i) in varsValidation.errorMessages" :key="i">{{ m }}</li>
+              </ul>
+            </div>
+
+            <div
+              v-if="varsValidation.autoQuoteKeys.length"
+              class="rounded-xl bg-[var(--warn-soft)] px-3 py-2 text-[11px] text-[var(--ink)] flex items-start gap-2"
+            >
+              <AlertTriangle class="w-3.5 h-3.5 text-[var(--warn)] shrink-0 mt-0.5" />
+              <span>
+                含 <code>=</code> / 首尾空格 / 双引号的值保存时会自动套用外层双引号：
+                <code>{{ varsValidation.autoQuoteKeys.join(", ") }}</code>
+              </span>
+            </div>
+
+            <div
+              v-if="varsValidation.unknownKeys.length"
+              class="rounded-xl bg-[var(--bg-subtle)] px-3 py-2 text-[11px] text-[var(--ink-2)] flex items-start gap-2"
+            >
+              <AlertTriangle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>
+                以下自定义参数不在内置已知列表，请确认拼写无误后保存：
+                <code>{{ varsValidation.unknownKeys.join(", ") }}</code>
+              </span>
+            </div>
+
+            <div
+              v-if="varsValidation.missingMapForFixedRotation"
+              class="rounded-xl bg-[var(--pact-soft)] px-3 py-2.5 text-[11px] text-[var(--pact)] space-y-1.5"
+            >
+              <div class="flex items-start gap-2">
+                <AlertTriangle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>
+                  MapRotationType=0（关闭轮换）但未设置 Map，重启后房间初始地图可能为空。
+                </span>
+              </div>
+              <button
+                v-if="varsCanEdit"
+                type="button"
+                class="btn-tactile inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] cursor-pointer"
+                @click="fillCurrentMap"
+              >
+                <MapIcon class="w-3 h-3" />一键填入当前图
+              </button>
+            </div>
+          </div>
+
+          <!-- 保存成功结果 -->
+          <div
+            v-if="varsResult"
+            class="rounded-xl bg-[var(--ok-soft)] px-3 py-2.5 text-[11px] text-[var(--ink)] space-y-1"
+          >
+            <div class="font-medium text-[var(--ok)] flex items-center gap-1">
+              <CheckCircle2 class="w-3.5 h-3.5" />保存成功（{{
+                varsResult.appliedRcon ? "已尝试同步到当前局" : "下次重启房间生效"
+              }}）
+            </div>
+            <div>
+              备份文件：<span class="font-mono break-all">{{ varsResult.backup || "无" }}</span>
+            </div>
+            <div>
+              自动加双引号的键：<code>{{
+                varsResult.autoQuotedKeys.length ? varsResult.autoQuotedKeys.join(", ") : "无"
+              }}</code>
+            </div>
+            <div>
+              未知自定义键：<code>{{
+                varsResult.unknownKeys.length ? varsResult.unknownKeys.join(", ") : "无"
+              }}</code>
+            </div>
+            <div v-if="varsResult.appliedRcon">
+              RCON 同步结果：
+              <template v-if="varsResult.rconApplied.length">
+                <span
+                  v-for="item in varsResult.rconApplied"
+                  :key="item.key"
+                  :class="item.ok ? 'text-[var(--ok)]' : 'text-[var(--pact)]'"
+                >
+                  {{ item.key }}{{ item.ok ? " ✓" : " ✗" }}
+                  <template v-if="!item.ok && item.reply">（{{ item.reply }}）</template>；
+                </span>
+              </template>
+              <span v-else>无可同步项（无安全参数变化，或均为高危 / 未知键已跳过）</span>
+            </div>
+            <div v-else>未同步到当前局（下次重启生效）。</div>
+            <div v-if="varsResult.warnings.length">
+              服务端提醒：{{ varsResult.warnings.join("；") }}
+            </div>
+            <div v-if="varsResult.note">{{ varsResult.note }}</div>
+            <div class="text-[var(--ink-2)]">
+              修改前已自动留存快照，可在后台「配置快照」随时一键回滚。
+            </div>
+          </div>
+
+          <!-- 保存按钮区 -->
+          <div class="space-y-2 pt-2 border-t border-[var(--border)]">
+            <template v-if="varsCanEdit">
+              <button
+                type="button"
+                :disabled="!varsValidation.ok || !varsDirty || !!varsSaving"
+                class="btn-tactile w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-3 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer transition disabled:opacity-40 disabled:cursor-not-allowed"
+                @click="saveVariables(false)"
+              >
+                <Save class="w-3.5 h-3.5" />
+                {{ varsSaving === "save" ? "保存中..." : "仅保存永久配置（下次重启生效）" }}
+              </button>
+              <button
+                type="button"
+                :disabled="!varsValidation.ok || !varsDirty || !!varsSaving"
+                class="btn-tactile w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent)] px-3 py-2 text-xs font-semibold text-[var(--accent-text)] hover:text-white cursor-pointer transition disabled:opacity-40 disabled:cursor-not-allowed"
+                @click="saveVariables(true)"
+              >
+                <Zap class="w-3.5 h-3.5" />
+                {{ varsSaving === "save_rcon" ? "保存并同步中..." : "保存并同步到当前局 (RCON)" }}
+              </button>
+              <div class="text-[10px] text-[var(--ink-3)] leading-relaxed">
+                同步说明：仅已知安全参数通过 RCON <code>setsvar</code> 下发；高危参数
+                <code>MaxTeamSize</code> / <code>DeltaMaxTeamSize</code> 与未知自定义键不走 RCON，且绝不自动重启有人房间。
+              </div>
+              <div v-if="!varsDirty && varsValidation.ok" class="text-[10px] text-[var(--ink-3)]">
+                当前没有未保存的改动。
+              </div>
+              <div v-if="!varsResp.writable" class="text-[10px] text-[var(--warn)]">
+                当前文件不可写（只读/权限不足），保存可能失败，请检查服务器文件权限。
+              </div>
+            </template>
+            <div
+              v-else
+              class="rounded-xl bg-[var(--bg-subtle)] px-3 py-2 text-[11px] text-[var(--ink-2)]"
+            >
+              只读视图：需要「永久配置 (variables.ini)」权限（<code>config_edit</code>）才能修改并保存。
+            </div>
+          </div>
+        </template>
       </template>
 
       <!-- 3. 卡组保安 -->

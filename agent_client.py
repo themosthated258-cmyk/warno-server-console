@@ -223,6 +223,17 @@ class AgentClient(object):
             body["confirm_drop"] = True
         return self._post("/maps", body)
 
+    def get_variables(self, room):
+        """读取房间永久参数 variables.ini（只读）。"""
+        return self._get("/variables?container=" + quote(room))
+
+    def set_variables(self, room, entries, expected_sha256=None):
+        """受控写入 variables.ini（需要采集器 --allow-write）。"""
+        body = {"room": room, "entries": list(entries or [])}
+        if expected_sha256:
+            body["expected_sha256"] = str(expected_sha256)
+        return self._post("/variables", body)
+
     def bans(self, room):
         """读一个房间的封禁名单。"""
         return self._post("/bans", {"room": room})

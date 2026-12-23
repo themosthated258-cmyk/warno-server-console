@@ -1,0 +1,10 @@
+[Unit]
+Description=WARNO HTTPS cert check (Let's Encrypt IP shortlived EC-384)
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/warno-cert-check.sh
+TimeoutStartSec=15min

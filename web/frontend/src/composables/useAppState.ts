@@ -28,7 +28,7 @@ export interface ConfirmOptions {
 }
 
 export type NavTab = "rooms" | "players" | "maps" | "settings" | "guard" | "rcon" | "admin";
-export type LobbySideTab = "maps" | "settings" | "guard" | "rcon" | "bans";
+export type LobbySideTab = "maps" | "settings" | "variables" | "guard" | "rcon" | "bans";
 export type MobileLobbyPane = "lobby" | "panel";
 export type ThemeMode = "light" | "dark";
 
@@ -47,10 +47,11 @@ const PERM_LABELS_DEFAULT: Record<PermKey, string> = {
   guard: "卡组保安黑名单",
   deck_edit: "实时卡组编辑推送",
   rcon: "RCON 控制台指令",
+  config_edit: "永久配置 (variables.ini)",
 };
 
 const ROLE_DEFAULTS_FALLBACK: Record<RoleKey, PermKey[]> = {
-  superadmin: ["view", "moderate", "ban", "room_ops", "guard", "deck_edit", "rcon"],
+  superadmin: ["view", "moderate", "ban", "room_ops", "guard", "deck_edit", "rcon", "config_edit"],
   admin: ["view", "moderate", "ban", "room_ops", "guard", "deck_edit"],
   moderator: ["view", "moderate", "guard"],
   viewer: ["view"],

@@ -20,11 +20,14 @@ WARNO 日志代理（本地版）—— 单文件、零依赖
 
 import argparse
 import base64
+import hashlib
 import hmac
 import json
 import os
 import re
 import select
+import shlex
+import shutil
 import socket
 import struct
 import subprocess
@@ -35,7 +38,7 @@ from collections import OrderedDict, deque
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.4"   # 2026-12-13：BUG-042 地图轮换池改读 maps.ini + 写入前冲突/丢图保护；含 BUG-041/036/037/038
+VERSION = "0.2.7"   # 2026-12-24：永久参数 variables.ini 受控读写 + 快照/防呆校验
 # 打包时刻：用来确认服务器上跑的到底是不是最新这一份
 BUILD = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime())
 
@@ -363,6 +366,7 @@ class State:
             # 采集器晚启动时看不到那几行，之前就只能一直是 0）。
             "rotation_source": "log", "rotation_at": None,
             "maps_ini_ok": False, "maps_ini_error": "", "maps_ini_at": None,
+            "maps_file": "",
             "container_present": True,
             "container_running": True,
             "boot_count": 0, "last_event_at": None,
@@ -1220,27 +1224,188 @@ def roster_source_from_env(env):
 ROSTER_SOURCE = roster_source_from_env(os.environ)
 
 
-def rcon_config(container):
-    """从容器启动参数里取 RCON 端口和密码（只读 inspect，不改任何东西）。"""
+_RCON_PORT_KEYS = frozenset(("rcon_port", "rcon-port", "rconport"))
+_RCON_PASS_KEYS = frozenset(("rcon_password", "rcon-password", "rconpassword", "rcon_pass", "rcon-pass"))
+_RCON_ENV_PORT_KEYS = frozenset(("RCON_PORT", "WARNO_RCON_PORT"))
+_RCON_ENV_PASS_KEYS = frozenset(("RCON_PASSWORD", "WARNO_RCON_PASSWORD", "RCON_PASS", "WARNO_RCON_PASS"))
+_RCON_ENV_ARG_KEYS = frozenset(("GAME_PARAMS", "SERVER_ARGS", "EXTRA_ARGS", "WARNO_ARGS", "START_ARGS", "CMD_ARGS"))
+
+
+def _split_shell_tokens(text):
     try:
-        out = _run(["docker", "inspect", "--format",
-                    "{{json .Config.Cmd}}", container], timeout=20).stdout.strip()
-        args = json.loads(out)
+        return shlex.split(text, posix=True)
+    except Exception:
+        return text.split()
+
+
+def _extract_rcon_from_tokens(tokens):
+    """从参数列表提取 (port, password)。
+
+    兼容单/双横线、空格分隔与等号分隔、以及嵌套在 sh -c "..." 中的完整命令行：
+      -rcon_port 27015 / --rcon_port=27015 / -rcon_port=27015 / --rcon-port 27015
+      -rcon_password xxx / --rcon_password=xxx / -rcon_password=a=b
+    """
+    if not isinstance(tokens, (list, tuple)):
+        return None, None
+    flat = []
+    for raw in tokens:
+        if raw is None:
+            continue
+        s = str(raw)
+        if not s:
+            continue
+        # 若整条命令以单字符串传入（如 sh -c "... --rcon_port=27015 ..."），展开解析
+        if (" " in s or "\t" in s) and "rcon" in s.lower() and not s.startswith(("-rcon_password=", "--rcon_password=", "-rcon-password=", "--rcon-password=")):
+            flat.extend(_split_shell_tokens(s))
+        else:
+            flat.append(s)
+
+    port = pwd = None
+    i = 0
+    n = len(flat)
+    while i < n:
+        tok = flat[i]
+        if tok.startswith("-"):
+            stripped = tok.lstrip("-")
+            if "=" in stripped:
+                k, v = stripped.split("=", 1)
+                kl = k.lower()
+                if kl in _RCON_PORT_KEYS:
+                    v = v.strip()
+                    if v.isdigit():
+                        port = v
+                elif kl in _RCON_PASS_KEYS:
+                    pwd = v
+                i += 1
+                continue
+            kl = stripped.lower()
+            if kl in _RCON_PORT_KEYS and i + 1 < n:
+                v = flat[i + 1].strip()
+                if v.isdigit():
+                    port = v
+                i += 2
+                continue
+            if kl in _RCON_PASS_KEYS and i + 1 < n:
+                pwd = flat[i + 1]
+                i += 2
+                continue
+        i += 1
+    return port, pwd
+
+
+def _extract_rcon_from_env(env_list):
+    """从容器 .Config.Env 提取 RCON 端口与密码（支持独立环境变量及复合参数变量）。"""
+    if not isinstance(env_list, list):
+        return None, None
+    port = pwd = None
+    for item in env_list:
+        if not isinstance(item, str) or "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        ku = k.strip().upper()
+        if ku in _RCON_ENV_PORT_KEYS:
+            vs = v.strip()
+            if vs.isdigit():
+                port = vs
+        elif ku in _RCON_ENV_PASS_KEYS:
+            if v:
+                pwd = v
+        elif ku in _RCON_ENV_ARG_KEYS or ("rcon_port" in v.lower() or "rcon_password" in v.lower()):
+            ep, ew = _extract_rcon_from_tokens(_split_shell_tokens(v))
+            if ep:
+                port = ep
+            if ew is not None:
+                pwd = ew
+    return port, pwd
+
+
+def _resolve_rcon_endpoint(info, container_port):
+    """根据容器网络模式解析宿主机实际可连的 (host, port)。
+
+    - host 网络：直连 127.0.0.1:<container_port>
+    - bridge / 自定义网络：
+        1. 优先读取 .NetworkSettings.Ports["<container_port>/tcp"] 宿主机映射端口；
+        2. 未映射宿主机端口时，直连容器内网 IP（.NetworkSettings.IPAddress 或各 Networks IPAddress）；
+        3. 兜底返回 127.0.0.1:<container_port>。
+    """
+    hc = info.get("HostConfig") if isinstance(info.get("HostConfig"), dict) else {}
+    net_mode = str(hc.get("NetworkMode") or "").strip().lower()
+    if net_mode == "host":
+        return "127.0.0.1", str(container_port)
+
+    ns = info.get("NetworkSettings") if isinstance(info.get("NetworkSettings"), dict) else {}
+    ports = ns.get("Ports") if isinstance(ns.get("Ports"), dict) else {}
+    bindings = ports.get("%s/tcp" % container_port)
+    if isinstance(bindings, list):
+        for b in bindings:
+            if not isinstance(b, dict):
+                continue
+            hp = str(b.get("HostPort") or "").strip()
+            if hp.isdigit():
+                hi = str(b.get("HostIp") or "").strip()
+                if hi in ("", "0.0.0.0", "::", "[::]"):
+                    hi = "127.0.0.1"
+                return hi, hp
+
+    ip = str(ns.get("IPAddress") or "").strip()
+    if not ip and isinstance(ns.get("Networks"), dict):
+        for nd in ns["Networks"].values():
+            if isinstance(nd, dict):
+                cand = str(nd.get("IPAddress") or "").strip()
+                if cand:
+                    ip = cand
+                    break
+    if ip:
+        return ip, str(container_port)
+    return "127.0.0.1", str(container_port)
+
+
+def _parse_rcon_from_inspect(info):
+    """从单个 docker inspect 对象提取 (port, password, host)，未凑齐返回 None。"""
+    if not isinstance(info, dict):
+        return None
+    cfg = info.get("Config") if isinstance(info.get("Config"), dict) else {}
+    port = pwd = None
+
+    # 优先级从低到高：Env -> Entrypoint -> Args -> Cmd（后者覆盖前者）
+    p, w = _extract_rcon_from_env(cfg.get("Env"))
+    if p:
+        port = p
+    if w is not None:
+        pwd = w
+
+    for seq in (cfg.get("Entrypoint"), info.get("Args"), cfg.get("Cmd")):
+        if isinstance(seq, str):
+            seq = [seq]
+        p, w = _extract_rcon_from_tokens(seq)
+        if p:
+            port = p
+        if w is not None:
+            pwd = w
+
+    if port and pwd:
+        host, resolved_port = _resolve_rcon_endpoint(info, port)
+        return resolved_port, pwd, host
+    return None
+
+
+def rcon_config(container):
+    """从容器 inspect 信息里取 RCON 端口、密码与连接地址（只读 inspect，不改任何东西）。
+
+    返回 (port, password, host) 或 None。
+    """
+    try:
+        out = _run(["docker", "inspect", container], timeout=20).stdout.strip()
+        parsed = json.loads(out)
     except Exception:
         return None
-    if not isinstance(args, list):
+    if isinstance(parsed, list) and parsed:
+        info = parsed[0]
+    elif isinstance(parsed, dict):
+        info = parsed
+    else:
         return None
-    port = pwd = None
-    for i, a in enumerate(args):
-        if i + 1 >= len(args):
-            break
-        if a == "-rcon_port":
-            port = str(args[i + 1]).strip()
-        elif a == "-rcon_password":
-            pwd = str(args[i + 1])
-    if port and pwd:
-        return port, pwd
-    return None
+    return _parse_rcon_from_inspect(info)
 
 
 def _rcon_pack(pid, ptype, payload):
@@ -1280,10 +1445,10 @@ def _rcon_recv(sock, timeout):
             body[8:].rstrip(b"\x00").decode("utf-8", "replace"))
 
 
-def rcon_command(port, password, command, timeout=3.0):
+def rcon_command(port, password, command, timeout=3.0, host="127.0.0.1"):
     """连一次、认证、发一条命令、把结果收全。失败返回 None。"""
     try:
-        sock = socket.create_connection(("127.0.0.1", int(port)), timeout=timeout)
+        sock = socket.create_connection((host or "127.0.0.1", int(port)), timeout=timeout)
     except Exception:
         return None
     try:
@@ -1352,7 +1517,8 @@ class RconLink:
     采集器空闲 CPU 从 0.67% 涨到 2.67%。连接保持住，每条命令只剩一次收发。
     """
 
-    def __init__(self, port, password):
+    def __init__(self, port, password, host="127.0.0.1"):
+        self.host = host or "127.0.0.1"
         self.port = port
         self.password = password
         self.sock = None
@@ -1372,7 +1538,7 @@ class RconLink:
 
     def _connect(self):
         self.close()
-        s = socket.create_connection(("127.0.0.1", int(self.port)), timeout=3.0)
+        s = socket.create_connection((self.host, int(self.port)), timeout=3.0)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         s.sendall(_rcon_pack(1, RCON_AUTH, self.password))
         deadline = time.time() + 3.0
@@ -1430,7 +1596,8 @@ def rcon_poller(container, st):
         print("[agent] %s 没读到 RCON 配置，只能退回按日志数人（会漂）" % container,
               flush=True)
         return
-    link = RconLink(cfg[0], cfg[1])
+    host = cfg[2] if len(cfg) >= 3 else "127.0.0.1"
+    link = RconLink(cfg[0], cfg[1], host=host)
     st.rcon_link = link    # 保安回推复用这条常驻连接（T3）
     fails = 0
     while True:
@@ -1461,10 +1628,21 @@ def rcon_poller(container, st):
             time.sleep(3.0)
 
 
+_CONTROL_PLANE_PREFIXES = ("warno-web", "warno-agent", "warno-watchdog", "cloudflared")
+
+
+def _is_control_plane_container(name):
+    low = (name or "").strip().lower()
+    return any(low == p or low.startswith(p + "-") or low.startswith(p + "_") for p in _CONTROL_PLANE_PREFIXES)
+
+
 def discover_containers(image_filter):
-    """列出宿主机上所有 WARNO 容器（房间）。"""
+    """列出宿主机上所有 WARNO 容器（房间）。
+
+    同时匹配镜像名与容器名（自动排除控制面自身容器），兼容自建镜像名不含 warno 的情况。
+    """
     try:
-        out = subprocess.run(["docker", "ps", "--format", "{{.Names}}	{{.Image}}"],
+        out = subprocess.run(["docker", "ps", "--format", "{{.Names}}\t{{.Image}}"],
                              capture_output=True, text=True, timeout=20)
     except FileNotFoundError:
         print("[agent] 找不到 docker 命令", flush=True)
@@ -1472,13 +1650,16 @@ def discover_containers(image_filter):
     except Exception as e:
         print("[agent] 查询容器失败: %s" % e, flush=True)
         return []
+    flt = (image_filter or "").strip().lower()
     names = []
     for line in (out.stdout or "").splitlines():
-        parts = line.split("	")
-        if len(parts) >= 2 and image_filter.lower() in parts[1].lower():
-            names.append(parts[0].strip())
-        elif len(parts) == 1 and parts[0].strip() and not image_filter:
-            names.append(parts[0].strip())
+        parts = line.split("\t")
+        cname = parts[0].strip() if parts else ""
+        if not cname or _is_control_plane_container(cname):
+            continue
+        image = parts[1].strip() if len(parts) >= 2 else ""
+        if not flt or (flt in image.lower()) or (flt in cname.lower()):
+            names.append(cname)
     return names
 
 
@@ -1648,12 +1829,67 @@ def audit(action, detail):
             pass
 
 
+VALID_VARIABLE_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+
+# 已知 WARNO 服务端变量集合：仅用于提示（未知键允许写入，只记入 unknown_keys）。
+KNOWN_SERVER_VARS = (
+    "ServerName", "Password", "NbMaxPlayer", "NbMinPlayer", "MaxTeamSize",
+    "DeltaMaxTeamSize", "GameType", "CombatRule", "InitMoney", "IncomeRate",
+    "Upkeep", "TimeLimit", "ScoreLimit", "WarmupCountdown", "LoadingTimeMax",
+    "DeploiementTimeMax", "DebriefingTimeMax", "AllowObservers", "ObserverDelay",
+    "MapRotationType", "InverseSpawnPoints", "Map", "AutoFillAI", "NbIA",
+    "CoopVsAI", "DeltaTimeCheckAutoFillAI", "Private", "NeedPassword", "Seed",
+    "WithHost", "TickRate", "ModList", "ModTagList", "ServerTag",
+    "IsNetworkMode", "EnvironmentSettings", "GameMode", "DeploymentMode",
+    "MapSelection", "MustRandomizeStartingPoints", "DivisionTagFilter",
+    "PlayerMinLevel", "PlayerMaxLevel",
+)
+
+
+def unquote_variable_value(raw):
+    """去掉 variables.ini 值外层的一对双引号，并把 \\" 还原为 \"。
+
+    返回 (value, was_quoted)。
+    """
+    s = str(raw).strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1].replace('\\"', '"'), True
+    return s, False
+
+
+def _parse_variables_entries(text):
+    """按文件原有顺序解析 variables.ini 文本，返回 (entries, warnings)。"""
+    entries = []
+    index = {}
+    warnings = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s[0] in "#;" or "=" not in s:
+            continue
+        k, raw_v = s.split("=", 1)
+        k = k.strip()
+        if not k:
+            continue
+        if not VALID_VARIABLE_KEY.match(k):
+            warnings.append("忽略非法变量名行: %s" % k[:64])
+            continue
+        v, quoted = unquote_variable_value(raw_v)
+        if k in index:
+            entries[index[k]] = {"key": k, "value": v, "quoted": quoted}
+            warnings.append("variables.ini 存在重复键 %s，已采用最后一条的值" % k)
+        else:
+            index[k] = len(entries)
+            entries.append({"key": k, "value": v, "quoted": quoted})
+    return entries, warnings
+
+
 def read_variables_ini(container):
     """读 settings/variables.ini 成 dict（读不到就空 dict）。
 
     日志只在服务器启动时回放一遍 "Variable X set to ..."。采集器重启后如果
     还没等到那几行，ServerName 等字段就是空的 —— 界面于是显示"房间 6"。
     直接读落盘文件补上，顺带把 RCON 回显的方括号还原。
+    若值首尾被一对双引号包裹，自动去掉外层引号并还原 \\"（用于含 = 的 ServerName）。
     """
     d = settings_dir(container)
     if not d:
@@ -1662,19 +1898,12 @@ def read_variables_ini(container):
     try:
         with open(os.path.join(d, "variables.ini"), "r",
                   encoding="utf-8-sig", errors="replace") as f:
-            for line in f:
-                s = line.strip()
-                if not s or s[0] in "#;" or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                k, v = k.strip(), v.strip()
-                if k:
-                    out[k] = v
+            entries, _warnings = _parse_variables_entries(f.read())
+        for e in entries:
+            out[e["key"]] = e["value"]
     except Exception:
         return {}
     return out
-
-
 def load_settings_ini(st, only_missing=True):
     """把 variables.ini 的落盘值补进 st.server["settings"]（日志值优先）。"""
     ini = read_variables_ini(st.container)
@@ -1690,7 +1919,7 @@ def load_settings_ini(st, only_missing=True):
                     st.server["password_set"] = bool(v)
                 continue
             cur = settings.get(k)
-            # RCON 回显会给值包上方括号（"[Hanover 5 ...] - 10vs10 All Maps"），
+            # RCON 回显会给值包上方括号（"[示例房名] - 10vs10 All Maps"），
             # ini 里是去掉方括号的同一个值 → 以 ini 为准；只差方括号时才覆盖。
             if (isinstance(cur, str) and v and ("[" in cur or "]" in cur)
                     and cur != v and cur.replace("[", "").replace("]", "") == v):
@@ -1701,15 +1930,58 @@ def load_settings_ini(st, only_missing=True):
             settings[k] = v
 
 
+_SETTINGS_MARKER_FILES = ("variables.ini", "maps.txt", "maps.ini",
+                          "banned_clients.ini", "admins.ini")
+
+
+def _select_settings_dir_from_mounts(mounts):
+    """从 docker inspect 的 Mounts 列表解析宿主机 settings 目录。
+
+    匹配优先级：
+      1. 容器内目标精确为 /server/settings；
+      2. 容器内目标以 /settings 结尾（如 /warno/settings、/app/settings）；
+      3. 挂载源目录本身或其 settings 子目录包含 variables.ini / maps.ini / banned_clients.ini。
+    """
+    if not isinstance(mounts, list):
+        return None
+    # 1) 精确命中默认路径
+    for m in mounts:
+        if not isinstance(m, dict):
+            continue
+        dest = str(m.get("Destination") or "").rstrip("/")
+        src = m.get("Source")
+        if dest == "/server/settings" and src:
+            return src
+    # 2) 任意以 /settings 结尾的挂载点
+    for m in mounts:
+        if not isinstance(m, dict):
+            continue
+        dest = str(m.get("Destination") or "").rstrip("/").lower()
+        src = m.get("Source")
+        if dest.endswith("/settings") and src:
+            return src
+    # 3) 按目录内容探测（适配挂整个 /server 或挂 /config 等自定义镜像）
+    for m in mounts:
+        if not isinstance(m, dict):
+            continue
+        src = m.get("Source")
+        if not src or not os.path.isdir(src):
+            continue
+        if any(os.path.isfile(os.path.join(src, fn)) for fn in _SETTINGS_MARKER_FILES):
+            return src
+        sub = os.path.join(src, "settings")
+        if os.path.isdir(sub) and any(os.path.isfile(os.path.join(sub, fn)) for fn in _SETTINGS_MARKER_FILES):
+            return sub
+    return None
+
+
 def settings_dir(container):
     """这个容器的 settings 目录在宿主机上的真实路径。
     从挂载表里取，不猜路径 —— 别人把目录换到别处也能用。"""
     try:
         out = _run(["docker", "inspect", "--format", "{{json .Mounts}}", container],
                    timeout=20).stdout.strip()
-        for m in json.loads(out):
-            if m.get("Destination") == "/server/settings":
-                return m.get("Source")
+        return _select_settings_dir_from_mounts(json.loads(out))
     except Exception:
         pass
     return None
@@ -1732,45 +2004,83 @@ def write_text_atomic(path, text):
         return False, str(e)
 
 
+def _resolve_maps_file(container):
+    """定位地图池文件；返回 (path, filename, fmt) 或 (None, "", "")。
+
+    官方 eugensystems/warno:latest 实际读 settings/maps.txt（每行裸地图代号），
+    老环境/旧版可能仍是 maps.ini（map = CODE）。优先 maps.txt，其次兼容 maps.ini；
+    两者都不存在时默认落到 maps.txt（新建也写 maps.txt）。
+    """
+    d = settings_dir(container)
+    if not d:
+        return None, "", ""
+    txt = os.path.join(d, "maps.txt")
+    if os.path.exists(txt):
+        return txt, "maps.txt", "bare"
+    ini = os.path.join(d, "maps.ini")
+    if os.path.exists(ini):
+        return ini, "maps.ini", "kv"
+    return txt, "maps.txt", "bare"
+
+
+def _parse_maps_text(text):
+    """解析地图池文本；返回 (codes, detected_fmt)。
+
+    兼容两种格式：
+      * maps.txt：每行裸地图代号（如 _Hesse）；
+      * maps.ini：每行 map = _Hesse。
+    detected_fmt 为 "kv"（kv_cnt > 0 且 bare_cnt == 0）否则 "bare"。
+    """
+    codes = []
+    kv_cnt = 0
+    bare_cnt = 0
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s or s[0] in "#;":
+            continue
+        if "=" in s:
+            k, v = s.split("=", 1)
+            if k.strip().lower() == "map":
+                code = v.strip()
+                if code:
+                    kv_cnt += 1
+                    if code not in codes:
+                        codes.append(code)
+        else:
+            if VALID_MAP.match(s):
+                bare_cnt += 1
+                if s not in codes:
+                    codes.append(s)
+    detected_fmt = "kv" if (kv_cnt > 0 and bare_cnt == 0) else "bare"
+    return codes, detected_fmt
+
+
 def read_maps_ini(container):
-    """读 settings/maps.ini 成地图代号列表。
+    """读 settings/maps.txt（或旧 maps.ini）成地图代号列表。
 
     BUG-042：地图轮换表以前只靠日志里的 "Reading Map list" / "Adding map"
     重建，而服务器只在开服时回放一次；采集器晚启动、日志被轮转或重启过，
-    就会一直显示 0。maps.ini 是服务器自己读的落盘配置，才是真实来源。
+    就会一直显示 0。落盘配置才是真实来源。
 
     返回 (codes, error)。文件不存在也算 error（error 里说明原因），
     调用方据此决定是否保留日志推导出来的旧值。
     """
-    d = settings_dir(container)
-    if not d:
+    path, fname, _fmt = _resolve_maps_file(container)
+    if not path:
         return [], "找不到 settings 目录"
-    path = os.path.join(d, "maps.ini")
     if not os.path.exists(path):
-        return [], "maps.ini 不存在"
-    codes = []
+        return [], "%s 不存在" % fname
     try:
         with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
-            for line in f:
-                s = line.strip()
-                if not s or s[0] in "#;":
-                    continue
-                if "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                if k.strip().lower() != "map":
-                    continue
-                code = v.strip()
-                # 同一张图在 maps.ini 里重复出现没有意义，保留首次顺序即可
-                if code and code not in codes:
-                    codes.append(code)
+            text = f.read()
     except Exception as e:
         return [], str(e)
+    codes, _detected = _parse_maps_text(text)
     return codes, ""
 
 
 def load_maps_ini(st, only_missing=False):
-    """把 maps.ini 的真实轮换表读进 st.server["rotation"]（BUG-042）。
+    """把 maps.txt / maps.ini 的真实轮换表读进 st.server["rotation"]（BUG-042）。
 
     读不到时不动内存里的旧值（日志回放出来的只是近期增量，丢了更糟），
     只记录 maps_ini_ok/error 供前端提示。返回是否读取成功。
@@ -1782,11 +2092,16 @@ def load_maps_ini(st, only_missing=False):
             st.server["maps_ini_ok"] = False
             st.server["maps_ini_error"] = err
             return False
+        _path, fname, _fmt = _resolve_maps_file(st.container)
+        fname = fname or ""
         if only_missing and st.server.get("rotation"):
+            st.server["rotation_source"] = fname
+            st.server["maps_file"] = fname
             return True
         old = list(st.server.get("rotation") or [])
         st.server["rotation"] = list(codes)
-        st.server["rotation_source"] = "maps.ini"
+        st.server["rotation_source"] = fname
+        st.server["maps_file"] = fname
         st.server["maps_ini_ok"] = True
         st.server["maps_ini_error"] = ""
         st.server["maps_ini_at"] = now
@@ -2400,31 +2715,40 @@ def _clean_map_codes(codes):
 
 
 def op_maps(room, codes, states, expect=None, confirm_drop=False):
-    """整份替换 maps.ini。改完必须重启房间才生效。
+    """整份替换 maps.txt / maps.ini。改完必须重启房间才生效。
 
-    BUG-042：写入前先读现有 maps.ini，堵住"用界面里那份空/过期的池子
+    BUG-042：写入前先读现有地图池文件，堵住"用界面里那份空/过期的池子
     覆盖服务器配置"的路：
       * 文件存在但读不出来 → 直接拒绝写（不能拿读不懂的配置去覆盖）；
       * expect 是前端打开页面时看到的列表，和文件不一致 → conflict；
       * 新列表会丢掉现有地图且没显式确认 → would_drop，让用户二次确认。
     """
-    d = settings_dir(room)
-    if not d:
+    path, fname, _default_fmt = _resolve_maps_file(room)
+    if not path:
         return {"ok": False, "error": "找不到 settings 目录"}
     new_codes, err = _clean_map_codes(codes)
     if err:
         return {"ok": False, "error": err}
-    path = os.path.join(d, "maps.ini")
     exists = os.path.exists(path)
     current = []
+    write_fmt = "kv" if fname == "maps.ini" else "bare"
     if exists:
         current, read_err = read_maps_ini(room)
         if read_err:
             return {"ok": False, "code": "read_failed",
-                    "error": "现有 maps.ini 读取失败，为避免覆盖已拒绝写入：%s" % read_err}
+                    "maps_file": fname,
+                    "error": "现有 %s 读取失败，为避免覆盖已拒绝写入：%s" % (fname, read_err)}
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+                old_text = f.read()
+            _old_codes, detected = _parse_maps_text(old_text)
+            write_fmt = "kv" if (fname == "maps.ini" or detected == "kv") else "bare"
+        except Exception:
+            pass
     if expect is not None:
         if not isinstance(expect, list) or [str(x) for x in expect] != current:
             return {"ok": False, "code": "conflict",
+                    "maps_file": fname,
                     "error": "服务器上的轮换池已经变了，请刷新后再保存",
                     "current": current}
     dropped = [c for c in current if c not in new_codes]
@@ -2432,13 +2756,17 @@ def op_maps(room, codes, states, expect=None, confirm_drop=False):
     # 方不传 expect，保持原有的"整份替换"行为，免得升级采集器后旧客户端缩池失败。
     if dropped and not confirm_drop and expect is not None:
         return {"ok": False, "code": "would_drop",
+                "maps_file": fname,
                 "error": "新列表会移除现有 %d 张地图（%s），确认要覆盖请再次提交"
                          % (len(dropped), "、".join(dropped[:3])),
                 "current": current, "dropped": dropped}
-    text = "".join("map = %s%s" % (c, chr(10)) for c in new_codes)
+    if write_fmt == "kv":
+        text = "".join("map = %s%s" % (c, chr(10)) for c in new_codes)
+    else:
+        text = "".join("%s%s" % (c, chr(10)) for c in new_codes)
     ok, err = write_text_atomic(path, text)
     if not ok:
-        return {"ok": False, "error": err}
+        return {"ok": False, "maps_file": fname, "error": err}
     st = (states or {}).get(room)
     if st is not None:
         try:
@@ -2447,6 +2775,7 @@ def op_maps(room, codes, states, expect=None, confirm_drop=False):
             pass
     return {"ok": True, "error": "", "count": len(new_codes),
             "maps": new_codes, "previous": current, "dropped": dropped,
+            "maps_file": fname,
             "created": not exists, "backup": (path + ".bak") if exists else ""}
 
 
@@ -2509,6 +2838,211 @@ def op_vars(room, entries, states):
     ok, err = write_text_atomic(path, chr(10).join(out) + chr(10))
     return {"ok": ok, "error": err, "count": len(clean),
             "keys": sorted(clean.keys())}
+
+
+def _serialize_variable_value(raw):
+    """返回 (落盘文本, 是否自动加了外层双引号)。"""
+    v = str(raw)
+    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+        return v, False
+    if "=" in v or v != v.strip() or '"' in v:
+        return '"' + v.replace('"', '\\"') + '"', True
+    return v, False
+
+
+def render_variables_ini(entries):
+    """把 [(key, value), ...] 渲染成 variables.ini 文本，返回 (text, auto_quoted_keys)。"""
+    lines = []
+    auto_quoted = []
+    for k, v in entries:
+        rendered, quoted = _serialize_variable_value(v)
+        if quoted:
+            auto_quoted.append(k)
+        lines.append("%s = %s" % (k, rendered))
+    return (chr(10).join(lines) + chr(10) if lines else ""), auto_quoted
+
+
+def op_get_variables(room, states=None):
+    """读取 variables.ini 原始条目（只读，不要求 --allow-write）。"""
+    d = settings_dir(room)
+    path = os.path.join(d, "variables.ini") if d else ""
+    writable = bool(d) and os.access(d, os.W_OK)
+    if not d:
+        return {"ok": True, "exists": False, "entries": [], "sha256": "",
+                "writable": False, "path": "", "mtime": None, "warnings": []}
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return {"ok": True, "exists": False, "entries": [], "sha256": "",
+                "writable": writable, "path": path, "mtime": None, "warnings": []}
+    except Exception as e:
+        return {"ok": False, "error": "读取 variables.ini 失败: %s" % e,
+                "path": path, "exists": False, "entries": [], "sha256": "",
+                "writable": writable, "mtime": None, "warnings": []}
+    text = raw.decode("utf-8-sig", errors="replace")
+    entries, warnings = _parse_variables_entries(text)
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        mtime = None
+    return {
+        "ok": True,
+        "exists": True,
+        "entries": entries,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "writable": writable,
+        "path": path,
+        "mtime": mtime,
+        "warnings": warnings,
+    }
+
+
+def _cleanup_variable_backups(directory, keep_max=10):
+    """滚动保留最近 keep_max 份 variables.ini.bak-* 备份。"""
+    try:
+        names = sorted(
+            n for n in os.listdir(directory)
+            if n.startswith("variables.ini.bak-")
+            and os.path.isfile(os.path.join(directory, n))
+        )
+        for old in names[:-keep_max] if keep_max > 0 else names:
+            try:
+                os.remove(os.path.join(directory, old))
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def op_set_variables(room, entries, states, expected_sha256=None):
+    """受控写入 variables.ini：严格防呆校验 + 乐观锁 + 自动备份 + 原子落盘。"""
+    d = settings_dir(room)
+    if not d:
+        return {"ok": False, "error": "找不到 settings 目录"}
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("entries 必须是非空数组")
+    if len(entries) > 200:
+        raise ValueError("entries 最多 200 项")
+
+    clean_entries = []
+    seen = set()
+    known = set(KNOWN_SERVER_VARS)
+    unknown_keys = []
+    warnings = []
+
+    for idx, item in enumerate(entries):
+        if not isinstance(item, dict) or "key" not in item or "value" not in item:
+            raise ValueError("entries[%d] 必须是含 key 和 value 的对象" % idx)
+        k = item.get("key")
+        if not isinstance(k, str) or not VALID_VARIABLE_KEY.match(k):
+            raise ValueError("变量名不合法: %r" % (k,))
+        if k in seen:
+            raise ValueError("同一请求中出现重复变量名: %s" % k)
+        seen.add(k)
+        raw_v = item.get("value")
+        v = "" if raw_v is None else str(raw_v)
+        if ("\r" in v) or ("\n" in v) or ("\x00" in v):
+            raise ValueError("变量值不能包含换行或空字符: %s" % k)
+        if k == "ServerName" and ("[" in v or "]" in v):
+            raise ValueError("ServerName 不能包含方括号 [ 或 ]")
+        clean_entries.append((k, v))
+        if k not in known and k not in unknown_keys:
+            unknown_keys.append(k)
+
+    rendered, auto_quoted_keys = render_variables_ini(clean_entries)
+
+    # 防呆提示：关闭轮换但本次没设置非空 Map
+    val_map = dict(clean_entries)
+    if str(val_map.get("MapRotationType", "")).strip() == "0":
+        map_v = str(val_map.get("Map", "")).strip()
+        if not map_v or map_v in ('""',):
+            warnings.append("MapRotationType=0（关闭轮换）但未设置 Map，重启后房间初始地图可能为空")
+
+    path = os.path.join(d, "variables.ini")
+    try:
+        with open(path, "rb") as f:
+            old_raw = f.read()
+        exists = True
+        cur_sha = hashlib.sha256(old_raw).hexdigest()
+    except FileNotFoundError:
+        exists = False
+        old_raw = b""
+        cur_sha = ""
+    except Exception as e:
+        return {"ok": False, "error": "读取 variables.ini 失败: %s" % e}
+
+    exp = "" if expected_sha256 is None else str(expected_sha256).strip()
+    if exp and exp != cur_sha:
+        return {
+            "ok": False,
+            "code": "conflict",
+            "error": "variables.ini 已被其他操作修改，请刷新后重试",
+            "current_sha256": cur_sha,
+        }
+
+    bak_name = ""
+    if exists:
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        bak_name = "variables.ini.bak-%s" % ts
+        bak_path = os.path.join(d, bak_name)
+        n = 1
+        while os.path.exists(bak_path):
+            bak_name = "variables.ini.bak-%s-%d" % (ts, n)
+            bak_path = os.path.join(d, bak_name)
+            n += 1
+        try:
+            shutil.copy2(path, bak_path)
+        except Exception as e:
+            return {"ok": False, "error": "备份 variables.ini 失败: %s" % e}
+
+    ok, err = write_text_atomic(path, rendered)
+    if not ok:
+        return {"ok": False, "error": err or "写入 variables.ini 失败"}
+
+    if exists:
+        _cleanup_variable_backups(d, keep_max=10)
+
+    new_sha = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+
+    st = states.get(room) if isinstance(states, dict) else None
+    if st is not None:
+        try:
+            # 仅更新 ini_settings 并补全缺失项，不覆盖当前运行中对局的 RCON 实时值
+            load_settings_ini(st, only_missing=True)
+        except Exception:
+            pass
+
+    audit_detail = {
+        "from": "",
+        "room": room,
+        "count": len(clean_entries),
+        "keys": [k for k, _v in clean_entries],
+        "auto_quoted_keys": auto_quoted_keys,
+        "unknown_keys": unknown_keys,
+        "entries": {
+            k: ("<redacted>" if k.lower() == "password" else v)
+            for k, v in clean_entries
+        },
+    }
+    try:
+        audit("variables", audit_detail)
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "action": "variables",
+        "room": room,
+        "path": path,
+        "sha256": new_sha,
+        "count": len(clean_entries),
+        "auto_quoted_keys": auto_quoted_keys,
+        "unknown_keys": unknown_keys,
+        "warnings": warnings,
+        "backup": bak_name,
+        "note": "已写入 variables.ini，将在下次房间重启后持久生效",
+    }
 
 
 def op_bans(room):
@@ -2918,12 +3452,13 @@ class Handler(BaseHTTPRequestHandler):
                         "path": EMPTY_RESTART_PATH})
 
         elif path == "/maps":
-            # BUG-042：直接读服务器落盘的 maps.ini，网页端打开页面时拿到的是
+            # BUG-042：直接读服务器落盘的 maps.txt / maps.ini，网页端打开页面时拿到的是
             # 真实轮换池（不再依赖"采集器有没有赶上开服日志"）。
             name = want or next(iter(self.states), None)
             st = self.states.get(name)
             if not st:
                 return self._send({"ok": False, "error": "未知容器"}, 404)
+            _mpath, maps_fname, _mfmt = _resolve_maps_file(name)
             codes, err = read_maps_ini(name)
             if err:
                 # 读不到文件时退回内存值（日志推导），并明确告知来源
@@ -2932,10 +3467,22 @@ class Handler(BaseHTTPRequestHandler):
                     source = st.server.get("rotation_source") or "log"
                 return self._send({"ok": True, "container": name, "agent": VERSION,
                                    "maps": codes, "source": source,
+                                   "maps_file": maps_fname,
                                    "maps_ini_ok": False, "error": err})
             return self._send({"ok": True, "container": name, "agent": VERSION,
-                               "maps": codes, "source": "maps.ini",
+                               "maps": codes, "source": maps_fname,
+                               "maps_file": maps_fname,
                                "maps_ini_ok": True, "error": ""})
+
+        elif path == "/variables":
+            # 只读：读取 variables.ini 原始条目（不要求 --allow-write）
+            name = want or next(iter(self.states), None)
+            if not name or name not in self.states:
+                return self._send({"ok": False, "error": "未知容器"}, 404)
+            res = op_get_variables(name, self.states)
+            res.setdefault("container", name)
+            res.setdefault("agent", VERSION)
+            return self._send(res, 200 if res.get("ok") else 500)
 
         elif path == "/deckguard":
             # 全房卡组保安配置。内存即真相：POST 改完会同步落盘 + 更新 states。
@@ -3119,6 +3666,26 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/vars":
             return self._send({"ok": False, "error": "安全红线(BUG-022)：已禁用写入 variables.ini，请改用 RCON setsvar"}, 410)
 
+        # ---- 受控写入 variables.ini（需 --allow-write；独立权限 config_edit 在网页层控制） ----
+        if path == "/variables":
+            room = body.get("room")
+            if room is None:
+                room = body.get("container")
+            if not isinstance(room, str) or room not in states:
+                return self._send({"ok": False, "error": "room 未知"}, 400)
+            try:
+                res = op_set_variables(
+                    room, body.get("entries"), states,
+                    expected_sha256=body.get("expected_sha256"),
+                )
+            except (ValueError, TypeError) as e:
+                return self._send({"ok": False, "error": str(e)}, 400)
+            if res.get("ok"):
+                res.setdefault("source", "agent")
+            code = 200 if res.get("ok") else (
+                409 if res.get("code") == "conflict" else 400)
+            return self._send(res, code)
+
         # ---- 转发一条 RCON 命令 ----
         # 为什么要这个：程序本来是从客户端直连 RCON 的，一条命令要 3 个来回
         # （建连+认证+命令）。让采集器在服务器本地转发，只剩 1 个来回，
@@ -3144,13 +3711,13 @@ class Handler(BaseHTTPRequestHandler):
             cfg = rcon_config(room)
             if not cfg:
                 return self._send({"ok": False, "error":
-                                   "读不到这个容器的 RCON 端口（启动参数里没有 -rcon_port）"}, 400)
+                                   "读不到这个容器的 RCON 端口或口令（已检查 Cmd/Entrypoint/Args/Env 中的 rcon_port 与 rcon_password）"}, 400)
             try:
                 port, pw = cfg[0], cfg[1]
+                host = cfg[2] if len(cfg) >= 3 else "127.0.0.1"
             except Exception:
                 return self._send({"ok": False, "error": "RCON 配置格式不对"}, 500)
-            # 走 127.0.0.1，是服务器本地环回 —— 不经过公网，也就用不着开放 RCON 端口
-            reply = rcon_command(port, pw, cmd)
+            reply = rcon_command(port, pw, cmd, host=host)
             if reply is None:
                 return self._send({"ok": False, "error":
                                    "RCON 没响应（端口 %s 不通或口令不对）" % port}, 502)

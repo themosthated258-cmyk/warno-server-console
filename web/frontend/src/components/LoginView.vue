@@ -62,7 +62,7 @@ async function onSubmit() {
             v-model="username"
             type="text"
             autocomplete="username"
-            placeholder="例如 2779304136"
+            placeholder="例如 admin_01"
             class="surface-control w-full rounded-lg px-3.5 py-2.5 text-sm text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
           />
         </div>

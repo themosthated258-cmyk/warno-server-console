@@ -7,12 +7,12 @@
   2. 会话令牌 32 字节随机值（secrets.token_urlsafe），库里只存 SHA-256 哈希，支持随时吊销。
   3. 登录防爆破：按「IP + 账号」滑动窗口限流，连续失败超限自动锁定冷却。
   4. 现代风角色体系：
-     - superadmin（超级管理员）：默认 2779304136 / 273200529，拥有全部权限与账号管理权
+     - superadmin（超级管理员）：由安装器或 init_admin.py 初始化（账号名由机主自定），拥有全部权限与账号管理权
      - admin（管理员）
      - moderator（协管员）
      - viewer（观察员）
-  5. 7 项细粒度权限 + 房间级授权（["*"] 或指定房间列表）：
-     view / moderate / ban / room_ops / guard / deck_edit / rcon
+  5. 8 项细粒度权限 + 房间级授权（["*"] 或指定房间列表）：
+     view / moderate / ban / room_ops / guard / deck_edit / rcon / config_edit
   6. 全量操作审计（audit_logs）与 RCON 指令专表（rcon_history）：
      游戏房间密码（setsvar Password）按管理员要求保留明文便于核对，
      管理员登录密码与后台秘钥字段仍严格脱敏。
@@ -39,7 +39,7 @@ ROLE_LABELS = {
 
 VALID_ROLES = tuple(ROLE_LABELS.keys())
 
-# 7 项细粒度权限
+# 8 项细粒度权限
 ALL_PERMISSIONS = (
     "view",       # 查看面板、在线玩家、地图与卡组
     "moderate",   # 踢出、跳边、改名
@@ -48,6 +48,7 @@ ALL_PERMISSIONS = (
     "guard",      # 开关卡组保安、增删黑名单
     "deck_edit",  # 实时卡组编辑并推送
     "rcon",       # 实时 RCON 控制台发指令
+    "config_edit",  # 永久配置 variables.ini 读写
 )
 
 PERMISSION_LABELS = {
@@ -58,6 +59,7 @@ PERMISSION_LABELS = {
     "guard": "卡组保安黑名单",
     "deck_edit": "实时卡组编辑推送",
     "rcon": "RCON 控制台指令",
+    "config_edit": "永久配置 (variables.ini)",
 }
 
 # 创建子账号时的默认权限模板（创建时仍可逐项勾选微调）
@@ -1077,8 +1079,8 @@ class AuthDB(object):
             ).fetchall()
             return {r["room"]: r["value"] for r in rows if r["value"]}
 
-    # ---------------- 配置快照与一键回滚（仅 guard / rotation / users，绝不碰 variables.ini） ----------------
-    SNAPSHOT_SCOPES = frozenset({"guard", "rotation", "users"})
+    # ---------------- 配置快照与一键回滚（guard / rotation / users / variables） ----------------
+    SNAPSHOT_SCOPES = frozenset({"guard", "rotation", "users", "variables"})
 
     @staticmethod
     def _summarize_snapshot(scope, payload):
@@ -1095,6 +1097,10 @@ class AuthDB(object):
             us = payload.get("users") or []
             active = sum(1 for u in us if u.get("enabled", True))
             return "账号 %d 个（启用 %d）" % (len(us), active)
+        if scope == "variables":
+            entries = payload.get("entries") or []
+            cnt = len(entries) if isinstance(entries, (list, dict)) else 0
+            return "共 %d 项永久参数" % cnt
         return ""
 
     def save_snapshot(self, scope, payload, room="", label="", created_by="system",

@@ -1,0 +1,117 @@
+# WARNO 控制器 2.0 — 案例 C：Cloudflare Tunnel 回环 Nginx（127.0.0.1:8766）
+# 放到 /etc/nginx/conf.d/warno-cf.conf，替换所有 <YOUR_DOMAIN> 占位符。
+# 架构：浏览器 -> Cloudflare 边缘(HTTPS) -> cloudflared 隧道 -> 本机 Nginx(127.0.0.1:8766)
+#       -> warno-web(127.0.0.1:8765)。无需对公网开放 80/443/8765/8766。
+# 依赖：
+#   - web/install_web.sh 已安装且使用 TRUST_PROXY=nginx、SECURE_COOKIE=1
+#   - /opt/warno-web/web/static、/opt/warno-web/web/images 权限允许 www-data 直读
+
+limit_req_zone $binary_remote_addr zone=warno_login:10m rate=5r/m;
+
+server {
+    # 只监听回环：公网无法直连 8766，本机 cloudflared 通过 127.0.0.1 连入
+    listen 127.0.0.1:8766;
+    listen [::1]:8766;
+    server_name <YOUR_DOMAIN>;
+
+    access_log /var/log/nginx/warno-access.log;
+    error_log  /var/log/nginx/warno-error.log;
+
+    # 还原真实访客 IP：
+    # 只有本机 cloudflared（127.0.0.1 / ::1）能连到 8766，因此信任其对端传入的
+    # CF-Connecting-IP。若未来改为 Nginx 直接暴露公网并套 Cloudflare 代理（非本机隧道），
+    # 必须把 set_real_ip_from 改为 Cloudflare 官方 IP 段，避免客户端伪造该头。
+    set_real_ip_from 127.0.0.1;
+    set_real_ip_from ::1;
+    real_ip_header CF-Connecting-IP;
+    real_ip_recursive on;
+
+    # Cloudflare 边缘已终止 HTTPS；仍补上 HSTS 让浏览器记住 HTTPS
+    add_header Strict-Transport-Security "max-age=604800" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    client_max_body_size 64m;
+    root /opt/warno-web/web/static;
+    index index.html;
+
+    location ~ /\.(?!well-known) {
+        return 444;
+    }
+
+    # 磁盘零拷贝：图片（可作为独立卡图 CDN 域名 img.<YOUR_DOMAIN> 的回源）
+    location /images/ {
+        alias /opt/warno-web/web/images/;
+        access_log off;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header Access-Control-Allow-Origin "*" always;
+        add_header Timing-Allow-Origin "*" always;
+        try_files $uri =404;
+    }
+
+    # 磁盘零拷贝：前端构建资源
+    location /assets/ {
+        alias /opt/warno-web/web/static/assets/;
+        access_log off;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header Access-Control-Allow-Origin "*" always;
+        try_files $uri =404;
+    }
+
+    # 登录 / 改密限流（使用还原后的真实访客 IP 做限流键）
+    location ~ ^/api/auth/(login|change-password)$ {
+        limit_req zone=warno_login burst=5 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        # 若 warno-web 改为 TRUST_PROXY=cloudflare，可改为信任并转发 CF-Connecting-IP：
+        proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;
+        proxy_read_timeout 60s;
+    }
+
+    # SSE 长连接：关闭代理缓冲/缓存
+    location = /api/events {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+        gzip off;
+        chunked_transfer_encoding on;
+        proxy_read_timeout 24h;
+        proxy_send_timeout 24h;
+    }
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
+
+    # index.html 不做强缓存，API 与页面默认不被 Cloudflare 缓存
+    location = /index.html {
+        add_header Cache-Control "no-cache" always;
+        try_files $uri =404;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

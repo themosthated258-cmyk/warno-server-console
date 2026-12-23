@@ -1,0 +1,11 @@
+[Unit]
+Description=Run WARNO cert check every 12 hours
+
+[Timer]
+OnCalendar=*-*-* 00,12:15:00
+Persistent=true
+RandomizedDelaySec=300
+Unit=warno-cert-check.service
+
+[Install]
+WantedBy=timers.target

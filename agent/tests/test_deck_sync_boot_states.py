@@ -232,8 +232,8 @@ class TestBatchStatesBug038(unittest.TestCase):
             self.assertIn("online_players", c)
         self.assertIn("config", payload["deckguard"])
 
-    def test_agent_version_is_0_2_4(self):
-        self.assertEqual(ag.VERSION, "0.2.4")
+    def test_agent_version_is_0_2_7(self):
+        self.assertEqual(ag.VERSION, "0.2.7")
 
 
 if __name__ == "__main__":

@@ -13,7 +13,9 @@ import type {
   PermKey,
   RconHistoryItem,
   RoleKey,
+  RoomVariablesResponse,
   RoomRconItem,
+  SaveVariablesResponse,
   Snapshot,
   TrafficSnapshot,
   UnitBrief,
@@ -275,6 +277,29 @@ export const api = {
       { method: "POST", body: JSON.stringify({ key, value }) }
     ),
 
+  /** 读取服务器真实 variables.ini（只读；can_edit=false 时值/密码已脱敏） */
+  getRoomVariables: (room: string) =>
+    req<RoomVariablesResponse>(`/api/rooms/${encodeURIComponent(room)}/variables`),
+
+  /** 写入 variables.ini（需 config_edit）；带 expected_sha256 冲突时返回 409 */
+  saveRoomVariables: (
+    room: string,
+    entries: Array<{ key: string; value: string }>,
+    opts?: { expected_sha256?: string; also_apply_rcon?: boolean }
+  ) => {
+    const payload: {
+      entries: Array<{ key: string; value: string }>;
+      expected_sha256?: string;
+      also_apply_rcon?: boolean;
+    } = { entries };
+    if (opts && opts.expected_sha256 !== undefined) payload.expected_sha256 = opts.expected_sha256;
+    if (opts && opts.also_apply_rcon !== undefined) payload.also_apply_rcon = opts.also_apply_rcon;
+    return req<SaveVariablesResponse>(`/api/rooms/${encodeURIComponent(room)}/variables`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
   restartRoom: (room: string) =>
     req<{ ok: boolean; results?: Record<string, string> }>(
       `/api/rooms/${encodeURIComponent(room)}/restart`,
@@ -362,7 +387,11 @@ export const api = {
     if (params.limit) q.set("limit", String(params.limit));
     return req<{ ok: boolean; items: ConfigSnapshotItem[] }>(`/api/admin/snapshots?${q.toString()}`);
   },
-  createSnapshot: (payload: { scope: "guard" | "rotation" | "users"; room?: string; label?: string }) =>
+  createSnapshot: (payload: {
+    scope: "guard" | "rotation" | "users" | "variables";
+    room?: string;
+    label?: string;
+  }) =>
     req<{ ok: boolean; snapshot: ConfigSnapshotItem }>("/api/admin/snapshots", {
       method: "POST",
       body: JSON.stringify(payload),

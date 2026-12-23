@@ -1,0 +1,104 @@
+# ============================================================
+# WARNO 网页端 Nginx 无域名纯 IP 反向代理示例（80 端口最优解）
+#
+# 适用场景：没有域名，直接通过 http://<服务器IP>/ 访问控制台。
+# 优势：
+#   - warno-web 锁死在 127.0.0.1:8765（不直接暴露 Python 进程）；
+#   - /images/ 与 /assets/ 由 Nginx sendfile 磁盘零拷贝直出（秒开卡图）；
+#   - 内置登录防爆破限流、扫描器 444 丢弃、SSE 实时流零缓冲；
+#   - 日后绑定域名后执行 certbot --nginx 即可原地升级为 HTTPS + HTTP/2。
+#
+# 注意：纯 HTTP 模式下，warno-web.service 启动参数必须：
+#   使用 --trust-proxy nginx 且【去掉 --secure-cookie】！
+# ============================================================
+
+limit_req_zone $binary_remote_addr zone=warno_login:10m rate=10r/m;
+
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+
+    client_max_body_size 64m;
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+
+    root /opt/warno-web/web/static;
+    index index.html;
+
+    # 丢弃扫描器常见路径
+    location ~* \.(php|phtml|asp|aspx|jsp|cgi|env|sql|bak|old|swp|tar|gz|zip|rar)$ {
+        return 444;
+    }
+    location ~ /\.(?!well-known) {
+        return 444;
+    }
+
+    # 卡图磁盘零拷贝直出（长缓存）
+    location /images/ {
+        alias /opt/warno-web/web/images/;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header Access-Control-Allow-Origin "*" always;
+        access_log off;
+    }
+
+    # 前端构建资源磁盘直出
+    location /assets/ {
+        alias /opt/warno-web/web/static/assets/;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        access_log off;
+    }
+
+    # 登录与改密接口防爆破限流
+    location ~ ^/api/auth/(login|change-password)$ {
+        limit_req zone=warno_login burst=10 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+    }
+
+    # SSE 实时事件流：禁止缓冲与压缩
+    location = /api/events {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+        gzip off;
+        proxy_read_timeout 24h;
+        proxy_send_timeout 24h;
+        chunked_transfer_encoding on;
+    }
+
+    # 其余 API 请求反代到本机 warno_web
+    location /api/ {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
+
+    location = /index.html {
+        add_header Cache-Control "no-cache" always;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

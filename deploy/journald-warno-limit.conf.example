@@ -1,0 +1,6 @@
+# WARNO 服务器 journald 日志限额（放到 /etc/systemd/journald.conf.d/warno-limit.conf）
+# 生效：systemctl restart systemd-journald
+[Journal]
+SystemMaxUse=1G
+SystemMaxFileSize=64M
+MaxRetentionSec=30day
