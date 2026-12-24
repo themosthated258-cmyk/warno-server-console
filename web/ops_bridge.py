@@ -575,7 +575,8 @@ class DemoOpsBackend(BaseOpsBackend):
     def get_rotation(self, room):
         with self._lock:
             return {"ok": True, "room": room, "maps": list(self.rotations.get(room, [])),
-                    "source": "demo"}
+                    "source": "demo", "maps_file": "maps.txt", "maps_ini_ok": True,
+                    "warning": ""}
 
     def get_variables(self, room):
         with self._lock:
@@ -870,7 +871,8 @@ class AgentClientOpsBackend(BaseOpsBackend):
             if isinstance(res, dict) and res.get("ok"):
                 return {"ok": True, "room": str(room),
                         "maps": list(res.get("maps") or []),
-                        "source": str(res.get("source") or "maps.ini"),
+                        "source": str(res.get("source") or res.get("maps_file") or "maps.txt"),
+                        "maps_file": str(res.get("maps_file") or ""),
                         "maps_ini_ok": bool(res.get("maps_ini_ok", True)),
                         "warning": str(res.get("error") or "")}
             warn = str((res or {}).get("error") or "") if isinstance(res, dict) else ""
@@ -881,6 +883,7 @@ class AgentClientOpsBackend(BaseOpsBackend):
         srv = (detail.get("server") or {}) if isinstance(detail, dict) else {}
         return {"ok": True, "room": str(room), "maps": list(srv.get("rotation") or []),
                 "source": str(srv.get("rotation_source") or "log"),
+                "maps_file": str(srv.get("maps_file") or ""),
                 "maps_ini_ok": bool(srv.get("maps_ini_ok", False)),
                 "warning": warn}
 

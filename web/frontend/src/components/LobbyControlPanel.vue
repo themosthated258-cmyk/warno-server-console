@@ -28,7 +28,17 @@ import UnitThumb from "./UnitThumb.vue";
 import { formatMapTitle, parseMapMeta, type MapSizeFilter } from "../utils/mapMeta";
 import { formatRemainingDays } from "../utils/banTime";
 import { matchesFuzzyQuery } from "../utils/playerSearch";
-import { droppedMaps, normalizeRotation, sameRotation } from "../utils/rotationPool";
+import {
+  canSaveRotationFile,
+  droppedMaps,
+  formatRotationRefreshToast,
+  isFileRotationSource,
+  isRotationMissingFileError,
+  normalizeRotation,
+  resolveRotationFileName,
+  rotationExpectForSave,
+  sameRotation,
+} from "../utils/rotationPool";
 import {
   KNOWN_SERVER_VARS,
   VARIABLE_KEY_RE,
@@ -130,12 +140,50 @@ async function switchNow(code: string) {
 }
 
 // BUG-042：rotationPool 是编辑草稿，rotationBaseline 是打开页面时
-// 服务器 maps.ini 的真实值。保存时把 baseline 当 expect 发给后端，
+// 服务器 maps.txt / maps.ini 的真实值。保存时把 baseline 当 expect 发给后端，
 // 服务器值变了就 409，防止旧页面覆盖别人的修改。
 const rotationBaseline = ref<string[]>([]);
 const rotationDirty = ref(false);
 const rotationStale = ref(false);
-const rotationSource = computed(() => currentRoom.value?.rotation_source || "log");
+const refreshedRotationMeta = ref<{
+  roomId: string;
+  source?: string;
+  mapsFile?: string;
+  mapsIniOk?: boolean;
+  error?: string;
+} | null>(null);
+
+const refreshedMetaForRoom = computed(() => {
+  const meta = refreshedRotationMeta.value;
+  const rid = currentRoom.value?.id;
+  return meta && rid && meta.roomId === rid ? meta : null;
+});
+
+const rotationSource = computed(
+  () => refreshedMetaForRoom.value?.source || currentRoom.value?.rotation_source || "log"
+);
+
+const rotationFileName = computed(() =>
+  resolveRotationFileName(
+    rotationSource.value,
+    refreshedMetaForRoom.value?.mapsFile || currentRoom.value?.maps_file
+  )
+);
+
+const effectiveMapsIniOk = computed(
+  () => refreshedMetaForRoom.value?.mapsIniOk ?? currentRoom.value?.maps_ini_ok
+);
+const effectiveMapsIniError = computed(
+  () => refreshedMetaForRoom.value?.error ?? currentRoom.value?.maps_ini_error
+);
+const rotationCanSave = computed(() =>
+  canSaveRotationFile(effectiveMapsIniOk.value, effectiveMapsIniError.value)
+);
+const rotationMissingFile = computed(
+  () =>
+    effectiveMapsIniOk.value === false &&
+    isRotationMissingFileError(effectiveMapsIniError.value)
+);
 
 function applyServerRotation(force = false) {
   const server = normalizeRotation(currentRoom.value?.rotation);
@@ -153,7 +201,7 @@ function applyServerRotation(force = false) {
   rotationStale.value = false;
 }
 
-/** 强制重新读服务器真实 maps.ini（打开页面时快照可能来自旧采集器） */
+/** 强制重新读服务器真实 maps.txt / maps.ini（打开页面时快照可能来自旧采集器） */
 async function refreshRotation(showToast = false) {
   const r = currentRoom.value;
   if (!r) return;
@@ -165,13 +213,22 @@ async function refreshRotation(showToast = false) {
     rotationBaseline.value = server.slice();
     rotationDirty.value = false;
     rotationStale.value = false;
+    refreshedRotationMeta.value = {
+      roomId: r.id,
+      source: res.source,
+      mapsFile: res.maps_file,
+      mapsIniOk: res.maps_ini_ok,
+      error: res.warning || "",
+    };
     if (showToast) {
-      toast(
-        res.source === "maps.ini"
-          ? `已重新读取服务器 maps.ini（${server.length} 张）`
-          : `已刷新轮换池（${server.length} 张，${res.warning || "采集器未返回 maps.ini"}）`,
-        res.maps_ini_ok === false ? "info" : "success"
-      );
+      const notice = formatRotationRefreshToast({
+        count: server.length,
+        source: res.source,
+        mapsFile: res.maps_file,
+        mapsIniOk: res.maps_ini_ok,
+        warning: res.warning,
+      });
+      toast(notice.message, notice.kind);
     }
   } catch (e: any) {
     if (showToast) toast(e?.message || "读取服务器轮换池失败", "error");
@@ -210,7 +267,12 @@ async function saveRotation() {
   mapBusy.value = "save-rot";
   try {
     const res = await api.setRotation(r.id, rotationPool.value, {
-      expect: rotationBaseline.value.slice(),
+      expect: rotationExpectForSave({
+        source: rotationSource.value,
+        mapsIniOk: effectiveMapsIniOk.value,
+        mapsIniError: effectiveMapsIniError.value,
+        baseline: rotationBaseline.value,
+      }),
       confirmDrop: dropped.length > 0,
     });
     const saved = normalizeRotation(res.maps || rotationPool.value);
@@ -218,7 +280,19 @@ async function saveRotation() {
     rotationBaseline.value = saved.slice();
     rotationDirty.value = false;
     rotationStale.value = false;
-    toast(`已保存 ${res.count} 张轮换地图（${res.note || "重启房间后生效"}）`, "success");
+    const savedFile = res.maps_file || rotationFileName.value;
+    refreshedRotationMeta.value = {
+      roomId: r.id,
+      source: rotationSource.value === "demo" ? "demo" : savedFile,
+      mapsFile: savedFile,
+      mapsIniOk: true,
+      error: "",
+    };
+    const createdNote = res.created ? "（已新建）" : "";
+    toast(
+      `已保存 ${res.count} 张轮换地图到 ${savedFile}${createdNote}（${res.note || "重启房间后生效"}）`,
+      "success"
+    );
   } catch (e: any) {
     const details = e instanceof ApiError ? (e.details as any) : null;
     if (details && details.code === "conflict") {
@@ -1116,6 +1190,7 @@ watch(
 watch(
   () => currentRoom.value?.id,
   (c) => {
+    refreshedRotationMeta.value = null;
     resetRoomLocalDrafts(c);
     resetVariablesState();
     if (c) void loadRoomVariables({ silent: true });
@@ -1293,7 +1368,7 @@ onMounted(async () => {
                 type="button"
                 :disabled="mapBusy === 'rot-refresh'"
                 class="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] px-2 py-1 text-[11px] text-[var(--ink-2)] cursor-pointer disabled:opacity-50"
-                title="重新读取服务器真实 maps.ini"
+                :title="`重新读取服务器真实 ${rotationFileName}`"
                 @click="refreshRotation(true)"
               >
                 <RefreshCw class="w-3 h-3" :class="mapBusy === 'rot-refresh' ? 'animate-spin' : ''" />刷新
@@ -1301,19 +1376,21 @@ onMounted(async () => {
               <button
                 v-if="can('room_ops', currentRoom.id) && rotationPool.length"
                 type="button"
-                :disabled="mapBusy === 'save-rot' || (currentRoom.maps_ini_ok === false && Boolean(currentRoom.maps_ini_error))"
+                :disabled="mapBusy === 'save-rot' || !rotationCanSave"
                 class="inline-flex items-center gap-1 rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)] px-2.5 py-1 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
                 @click="saveRotation"
               >
-                <Save class="w-3 h-3" />写入 maps.ini
+                <Save class="w-3 h-3" />{{ rotationMissingFile ? '创建并写入' : '写入' }} {{ rotationFileName }}
               </button>
             </div>
           </div>
           <div class="text-[10px] leading-snug text-[var(--ink-3)]">
-            <template v-if="rotationSource === 'maps.ini'">已读取服务器真实 maps.ini</template>
-            <template v-else>当前为旧采集器按日志推导的列表，升级采集器后读取真实 maps.ini</template>
-            <span v-if="currentRoom.maps_ini_ok === false && currentRoom.maps_ini_error">
-              （{{ currentRoom.maps_ini_error }}）
+            <template v-if="isFileRotationSource(rotationSource) && effectiveMapsIniOk !== false">已读取服务器真实 {{ rotationFileName }}</template>
+            <template v-else-if="rotationSource === 'demo'">演示模式轮换池（内存模拟，不写盘）</template>
+            <template v-else-if="rotationMissingFile">服务器尚未创建 {{ rotationFileName }}，编辑后点击保存将自动创建</template>
+            <template v-else>当前为旧采集器按日志推导的列表，升级采集器后读取真实 maps.txt</template>
+            <span v-if="effectiveMapsIniOk === false && effectiveMapsIniError && !rotationMissingFile">
+              （{{ effectiveMapsIniError }}）
             </span>
           </div>
           <div

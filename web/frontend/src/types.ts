@@ -91,11 +91,13 @@ export interface Room {
   boot_count?: number;
   /** BUG-042：服务器真实 maps.ini 里的地图轮换池（采集器解析后下发） */
   rotation?: string[];
-  /** rotation 的来源：maps.ini = 直接读落盘文件；log = 旧采集器按日志推导 */
+  /** rotation 的来源：maps.txt / maps.ini = 直接读落盘文件；demo = 演示模式；log = 旧采集器按日志推导 */
   rotation_source?: string;
   rotation_at?: number | null;
   maps_ini_ok?: boolean;
   maps_ini_error?: string;
+  /** 实际读取/写入的轮换池文件名（maps.txt / maps.ini） */
+  maps_file?: string;
 }
 
 export interface SiteStatus {

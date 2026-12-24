@@ -30,6 +30,7 @@ class TestPublicRoomRotation(unittest.TestCase):
                 "rotation_at": 123.5,
                 "maps_ini_ok": True,
                 "maps_ini_error": "",
+                "maps_file": "maps.ini",
             },
         }
         room = W.public_room(raw, "VPS1")
@@ -38,6 +39,7 @@ class TestPublicRoomRotation(unittest.TestCase):
         self.assertEqual(room["rotation_at"], 123.5)
         self.assertTrue(room["maps_ini_ok"])
         self.assertEqual(room["maps_ini_error"], "")
+        self.assertEqual(room["maps_file"], "maps.ini")
 
     def test_missing_rotation_defaults_to_empty_log_source(self):
         room = W.public_room({"container": "x", "server": {}}, "VPS1")
@@ -65,6 +67,8 @@ class TestDemoRotation(unittest.TestCase):
         res = self.ops.get_rotation("VPS1/a")
         self.assertTrue(res["ok"])
         self.assertEqual(res["maps"], [])
+        self.assertEqual(res["maps_file"], "maps.txt")
+        self.assertTrue(res["maps_ini_ok"])
 
     def test_grow_with_matching_expect(self):
         res = self.ops.set_rotation("VPS1/a", ["_Hesse"], expect=[])
@@ -117,7 +121,7 @@ class _FakeClient(object):
         if self._maps_error:
             raise self._maps_error
         return {"ok": True, "maps": list(self._maps), "source": "maps.ini",
-                "maps_ini_ok": True, "error": ""}
+                "maps_file": "maps.ini", "maps_ini_ok": True, "error": ""}
 
     def room(self, room, full=False):
         return self._room
@@ -141,6 +145,7 @@ class TestAgentBackendRotation(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["maps"], ["_Hesse"])
         self.assertEqual(res["source"], "maps.ini")
+        self.assertEqual(res["maps_file"], "maps.ini")
         self.assertTrue(res["maps_ini_ok"])
 
     def test_get_rotation_falls_back_for_old_agent(self):
@@ -148,13 +153,15 @@ class TestAgentBackendRotation(unittest.TestCase):
             maps_error=AgentError("HTTP 404"),
             room={"server": {"rotation": ["_FromLog"],
                              "rotation_source": "log",
+                             "maps_file": "maps.txt",
                              "maps_ini_ok": False,
-                             "maps_ini_error": "maps.ini 不存在"}},
+                             "maps_ini_error": "maps.txt 不存在"}},
         )
         res = self.backend(client).get_rotation("VPS1/a")
         self.assertTrue(res["ok"])
         self.assertEqual(res["maps"], ["_FromLog"])
         self.assertEqual(res["source"], "log")
+        self.assertEqual(res["maps_file"], "maps.txt")
         self.assertFalse(res["maps_ini_ok"])
         self.assertIn("404", res["warning"])
 

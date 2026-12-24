@@ -176,6 +176,10 @@ def _project_room(room):
         out["password_set"] = pw_set
     elif ("password_set" in room) or raw_plain:
         out["password_set"] = pw_set
+    server = room.get("server")
+    if not isinstance(server, dict):
+        server = room
+    out["maps_file"] = str(server.get("maps_file") or "")
     return out
 
 
@@ -264,6 +268,7 @@ def public_room(raw, site, site_name=None):
         "rotation_at": server.get("rotation_at"),
         "maps_ini_ok": bool(server.get("maps_ini_ok")),
         "maps_ini_error": str(server.get("maps_ini_error") or ""),
+        "maps_file": str(server.get("maps_file") or ""),
     }
 
 
@@ -2997,6 +3002,11 @@ class DemoSource(object):
                 "source": "log",
                 "checked_at": time.time(), "updated_at": time.time(),
                 "players": r_players,
+                "rotation": list(self.ops.rotations.get(rm_name, [])) if self.ops else [],
+                "rotation_source": "demo",
+                "maps_file": "maps.txt",
+                "maps_ini_ok": True,
+                "maps_ini_error": "",
             })
         if self.ops is not None:
             self.ops.set_room_players("warno-server2", raw_players[:4])

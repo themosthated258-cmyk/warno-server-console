@@ -243,13 +243,14 @@ export const api = {
       { method: "POST", body: JSON.stringify({ map }) }
     ),
 
-  /** BUG-042：直接读服务器真实 maps.ini，打开页面/冲突后刷新都用它 */
+  /** BUG-042：直接读服务器真实 maps.txt / maps.ini，打开页面/冲突后刷新都用它 */
   getRotation: (room: string) =>
     req<{
       ok: boolean;
       room: string;
       maps: string[];
       source?: string;
+      maps_file?: string;
       maps_ini_ok?: boolean;
       warning?: string;
     }>(`/api/rooms/${encodeURIComponent(room)}/rotation`),
@@ -267,6 +268,8 @@ export const api = {
       ok: boolean;
       count: number;
       maps?: string[];
+      maps_file?: string;
+      created?: boolean;
       dropped?: string[];
       note?: string;
       code?: string;
