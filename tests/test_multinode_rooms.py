@@ -247,6 +247,7 @@ class TestBootCountClearsPassword(unittest.TestCase):
         self.assertEqual(store.get_room_passwords().get(rid), "222")
         store.apply({"VPS1": [room(2)]})   # 重启了
         self.assertIsNone(store.get_room_passwords().get(rid))
+        self.assertIsNone(store.get_room_passwords().get("warno-server1"))
         evs, _ = store.events_after(0)
         self.assertTrue(any(e["kind"] == "room_password" and e.get("password") == "" for e in evs))
 
@@ -268,6 +269,193 @@ class TestBootCountClearsPassword(unittest.TestCase):
         snap = store.snapshot()
         self.assertEqual(len(snap["sites"]["VPS1"]), 1)
         self.assertEqual(len(snap["sites"]["VPS3"]), 1)
+
+
+def _plain_state_room(site, container, password_plain=None, boot=1, include_plain=True):
+    rid = "%s/%s" % (site, container)
+    room = {
+        "id": rid, "site": site, "container": container,
+        "name": "%s %s" % (site, container), "map": "_3x3_Airport_10vs10_CONQ",
+        "phase": "等待玩家", "phase_key": "lobby", "running": True, "log_ok": True,
+        "players_max": 20, "players_online": 0, "source": "log",
+        "checked_at": 1.0, "updated_at": 1.0, "players": [],
+        "settings": {"ServerName": "Room", "Password": "已设置" if include_plain and password_plain else ""},
+        "password_set": bool(include_plain and password_plain),
+        "boot_count": boot,
+    }
+    if include_plain:
+        room["password_plain"] = "" if password_plain is None else password_plain
+    return room
+
+
+class TestPasswordPlainSyncAndCanonicalKeys(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        from web import auth_db as A
+        self.db = A.AuthDB(os.path.join(self.tmp.name, "web.db"))
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_legacy_bare_key_migrates_to_canonical_site_container(self):
+        """多节点历史裸容器名可唯一映射时迁移到 site/container 并清理旧 key。"""
+        self.db.set_room_kv("warno-server5", "Password", "LegacyPw")
+        self.db.set_room_kv("warno-server1", "Password", "AmbigPw")
+        store = W.Store(rich_events=True, auth_db=self.db)
+        store.apply({
+            "VPS1": [
+                _plain_state_room("VPS1", "warno-server1", None, include_plain=False),
+                _plain_state_room("VPS1", "warno-server5", None, include_plain=False),
+            ],
+            "VPS3": [
+                _plain_state_room("VPS3", "warno-server1", None, include_plain=False),
+            ],
+        })
+        pws = store.get_room_passwords()
+        self.assertEqual(pws.get("VPS1/warno-server5"), "LegacyPw")
+        self.assertNotIn("warno-server5", pws)
+        # 同名容器在两个节点都存在：无法唯一映射，保持原样不误迁移
+        self.assertEqual(pws.get("warno-server1"), "AmbigPw")
+        db_map = self.db.get_all_room_kv("Password")
+        self.assertEqual(db_map.get("VPS1/warno-server5"), "LegacyPw")
+        self.assertNotIn("warno-server5", db_map)
+        self.assertEqual(db_map.get("warno-server1"), "AmbigPw")
+
+    def test_canonical_key_not_overwritten_by_legacy_bare_key(self):
+        self.db.set_room_kv("VPS1/warno-server5", "Password", "CanonPw")
+        self.db.set_room_kv("warno-server5", "Password", "StaleBare")
+        store = W.Store(rich_events=True, auth_db=self.db)
+        store.apply({
+            "VPS1": [_plain_state_room("VPS1", "warno-server5", None, include_plain=False)],
+            "VPS3": [_plain_state_room("VPS3", "warno-server1", None, include_plain=False)],
+        })
+        pws = store.get_room_passwords()
+        self.assertEqual(pws.get("VPS1/warno-server5"), "CanonPw")
+        self.assertNotIn("warno-server5", pws)
+        db_map = self.db.get_all_room_kv("Password")
+        self.assertEqual(db_map.get("VPS1/warno-server5"), "CanonPw")
+        self.assertNotIn("warno-server5", db_map)
+
+    def test_single_node_canonical_key_preserves_site_container(self):
+        store = W.Store(rich_events=True, auth_db=self.db)
+        store.apply({"VPS1": [_plain_state_room("VPS1", "warno-server1", None, include_plain=False)]})
+        self.assertEqual(store.canonical_room_key("VPS1/warno-server1"), "VPS1/warno-server1")
+        self.assertEqual(store.canonical_room_key("warno-server1"), "warno-server1")
+        store.set_room_password("VPS1/warno-server1", "SinglePw")
+        pws = store.get_room_passwords()
+        self.assertEqual(pws.get("VPS1/warno-server1"), "SinglePw")
+        self.assertNotIn("warno-server1", pws)
+
+    def test_multinode_startup_race_preserves_canonical_and_defers_ambiguous_bare(self):
+        """多节点启动时 VPS1 先于 VPS3 上报：绝不剥离 VPS1/xxx，也不误迁移重名裸键。"""
+        self.db.set_room_kv("VPS1/warno-server1", "Password", "Vps1Pw")
+        self.db.set_room_kv("warno-server5", "Password", "Bare5Pw")
+        self.db.set_room_kv("warno-server2", "Password", "Ambig2Pw")
+        store = W.Store(rich_events=True, auth_db=self.db, expected_sites=["VPS1", "VPS3"])
+        for rm, pw in self.db.get_all_room_kv("Password").items():
+            store.set_room_password(rm, pw)
+        # 仅 VPS1 先回报：VPS1/warno-server1 绝不降级，裸键暂不迁移
+        store.apply_site("VPS1", [
+            _plain_state_room("VPS1", "warno-server1", None, include_plain=False),
+            _plain_state_room("VPS1", "warno-server2", None, include_plain=False),
+            _plain_state_room("VPS1", "warno-server5", None, include_plain=False),
+        ])
+        pws_mid = store.get_room_passwords()
+        self.assertEqual(pws_mid.get("VPS1/warno-server1"), "Vps1Pw")
+        self.assertEqual(pws_mid.get("warno-server2"), "Ambig2Pw")
+        self.assertEqual(pws_mid.get("warno-server5"), "Bare5Pw")
+        # VPS3 回报后全站点就位：唯一的 warno-server5 迁到 VPS1/warno-server5，重名的 warno-server2 保持不动
+        store.apply_site("VPS3", [
+            _plain_state_room("VPS3", "warno-server1", None, include_plain=False),
+            _plain_state_room("VPS3", "warno-server2", None, include_plain=False),
+        ])
+        pws = store.get_room_passwords()
+        self.assertEqual(pws.get("VPS1/warno-server1"), "Vps1Pw")
+        self.assertEqual(pws.get("VPS1/warno-server5"), "Bare5Pw")
+        self.assertNotIn("warno-server5", pws)
+        self.assertEqual(pws.get("warno-server2"), "Ambig2Pw")
+
+    def test_apply_syncs_password_plain_to_store_db_and_sse(self):
+        store = W.Store(rich_events=True, auth_db=self.db)
+        store.apply({"VPS1": [_plain_state_room("VPS1", "warno-server1", "Plain#1")]})
+        self.assertEqual(store.get_room_passwords().get("VPS1/warno-server1"), "Plain#1")
+        self.assertEqual(self.db.get_all_room_kv("Password").get("VPS1/warno-server1"), "Plain#1")
+        evs, _ = store.events_after(0)
+        self.assertTrue(any(
+            e["kind"] == "room_password" and e.get("password") == "Plain#1" for e in evs
+        ))
+        # 公开快照绝不带 password_plain 明文，仅给 password_set 与占位
+        snap_text = json.dumps(store.snapshot(), ensure_ascii=False)
+        self.assertNotIn("Plain#1", snap_text)
+        self.assertNotIn("password_plain", snap_text)
+        snap_room = store.snapshot()["sites"]["VPS1"][0]
+        self.assertTrue(snap_room["password_set"])
+        self.assertEqual(snap_room["settings"]["Password"], "已设置")
+
+        # 相同值重复上报不重复广播
+        seq_before = store.seq
+        store.apply({"VPS1": [_plain_state_room("VPS1", "warno-server1", "Plain#1")]})
+        self.assertEqual(store.seq, seq_before)
+
+        # 采集器上报新密码：三通道同步并推送新事件
+        self.db.set_room_kv("VPS1/warno-server1", "Password", "OldBroken")
+        store.apply({"VPS1": [_plain_state_room("VPS1", "warno-server1", "Plain#2")]})
+        self.assertEqual(store.get_room_passwords().get("VPS1/warno-server1"), "Plain#2")
+        self.assertEqual(self.db.get_all_room_kv("Password").get("VPS1/warno-server1"), "Plain#2")
+        evs, _ = store.events_after(seq_before)
+        self.assertTrue(any(
+            e["kind"] == "room_password" and e.get("password") == "Plain#2" for e in evs
+        ))
+
+        # 上报空密码：清空内存、SQLite 并广播清空事件
+        store.apply({"VPS1": [_plain_state_room("VPS1", "warno-server1", "")]})
+        self.assertIsNone(store.get_room_passwords().get("VPS1/warno-server1"))
+        self.assertNotIn("VPS1/warno-server1", self.db.get_all_room_kv("Password"))
+        evs, _ = store.events_after(seq_before)
+        self.assertTrue(any(
+            e["kind"] == "room_password" and e.get("password") == "" for e in evs
+        ))
+
+    def test_boot_restart_syncs_with_latest_password_plain(self):
+        store = W.Store(rich_events=True, auth_db=self.db)
+        store.apply({"VPS1": [_plain_state_room("VPS1", "warno-server1", "RuntimePw", boot=1)]})
+        self.assertEqual(store.get_room_passwords().get("VPS1/warno-server1"), "RuntimePw")
+        # 重启后变量文件带默认密码：保留并同步默认密码，而不是无脑清空
+        store.apply({"VPS1": [_plain_state_room("VPS1", "warno-server1", "IniDefaultPw", boot=2)]})
+        self.assertEqual(store.get_room_passwords().get("VPS1/warno-server1"), "IniDefaultPw")
+        self.assertEqual(self.db.get_all_room_kv("Password").get("VPS1/warno-server1"), "IniDefaultPw")
+        # 重启后无默认密码：清空
+        store.apply({"VPS1": [_plain_state_room("VPS1", "warno-server1", "", boot=3)]})
+        self.assertIsNone(store.get_room_passwords().get("VPS1/warno-server1"))
+        self.assertNotIn("VPS1/warno-server1", self.db.get_all_room_kv("Password"))
+
+    def test_clear_password_after_boot_accepts_password_plain(self):
+        store = W.Store(rich_events=True, auth_db=self.db)
+        store.apply({"VPS1": [_plain_state_room("VPS1", "warno-server1", "OldPw", boot=1)]})
+        store.clear_password_after_boot("VPS1", "warno-server1", "DefaultPw")
+        self.assertEqual(store.get_room_passwords().get("VPS1/warno-server1"), "DefaultPw")
+        store.clear_password_after_boot("VPS1", "warno-server1", "")
+        self.assertIsNone(store.get_room_passwords().get("VPS1/warno-server1"))
+
+    def test_events_filtered_by_allowed_rooms_for_all_roles(self):
+        store = W.Store(rich_events=True, auth_db=self.db)
+        store.apply({
+            "VPS1": [
+                _plain_state_room("VPS1", "warno-server1", "P1"),
+                _plain_state_room("VPS1", "warno-server2", "P2"),
+            ],
+            "VPS3": [_plain_state_room("VPS3", "warno-server1", "P3")],
+        })
+        evs, complete, _seq = store.events_after_with_seq(
+            0, allowed_rooms=["VPS1/warno-server1"]
+        )
+        self.assertTrue(complete)
+        pw_evs = [e for e in evs if e["kind"] == "room_password"]
+        self.assertTrue(pw_evs)
+        self.assertTrue(all(e.get("room_id") == "VPS1/warno-server1" for e in pw_evs))
+        pws = store.get_room_passwords(allowed_rooms=["VPS1/warno-server1"])
+        self.assertEqual(pws, {"VPS1/warno-server1": "P1"})
 
 
 if __name__ == "__main__":

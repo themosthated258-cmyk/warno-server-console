@@ -24,6 +24,7 @@ import { useAppState } from "../composables/useAppState";
 import type { Player } from "../types";
 import { formatMapTitle } from "../utils/mapMeta";
 import { matchesFuzzyQuery } from "../utils/playerSearch";
+import { lookupRoomPassword } from "../utils/roomPassword";
 
 const emit = defineEmits<{
   (e: "open-deck", payload: { room: string; player: Player }): void;
@@ -75,6 +76,9 @@ const renameTarget = ref<Player | null>(null);
 const renameVal = ref("");
 
 const dataVersion = computed(() => state.value.data_version || "v1");
+const currentRoomPassword = computed(() =>
+  can("view") ? lookupRoomPassword(roomPasswords.value, currentRoom.value) : ""
+);
 
 const divNameMap = computed(() => {
   const m: Record<number, string> = {};
@@ -572,14 +576,14 @@ onUnmounted(() => {
               {{ currentRoom.phase || "大厅" }}
             </span>
             <button
-              v-if="roomPasswords[currentRoom.id]"
+              v-if="currentRoomPassword"
               type="button"
               class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--warn-soft)] text-[var(--warn)] text-xs font-mono font-medium cursor-pointer hover:opacity-85 transition"
               title="点击复制当前房间密码"
-              @click="copyRoomPassword(roomPasswords[currentRoom.id])"
+              @click="copyRoomPassword(currentRoomPassword)"
             >
               <Lock class="w-3 h-3" />
-              房密：{{ roomPasswords[currentRoom.id] }}
+              房密：{{ currentRoomPassword }}
             </button>
           </div>
           <div class="text-xs text-[var(--ink-2)]">

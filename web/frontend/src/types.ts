@@ -130,6 +130,7 @@ export interface Ev {
   to?: string;
   reason?: string;
   snapshot?: Snapshot;
+  room_passwords?: Record<string, string>;
   room_data?: Room;
   running?: boolean;
   log_ok?: boolean;

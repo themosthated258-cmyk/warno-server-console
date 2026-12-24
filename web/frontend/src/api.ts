@@ -98,7 +98,13 @@ export const api = {
     }>("/api/hello"),
 
   poll: (since: number) =>
-    req<{ ok: boolean; events?: any[]; snapshot?: Snapshot; last_seq: number }>(
+    req<{
+      ok: boolean;
+      events?: any[];
+      snapshot?: Snapshot;
+      last_seq: number;
+      room_passwords?: Record<string, string>;
+    }>(
       `/api/poll?since=${encodeURIComponent(String(since))}`
     ),
 

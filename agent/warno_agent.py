@@ -362,6 +362,8 @@ class State:
             "time_left_unlimited": None,
             "players_count": 0, "session_id": None, "public_addr": None,
             "version": None, "settings": {}, "rotation": [], "password_set": False,
+            # 跨通道密码同步：房间当前明文密码（仅作状态字段上报，绝不进事件/审计日志）
+            "password_plain": "",
             # BUG-042：rotation 以服务器落盘的 maps.ini 为准（日志只在开服回放，
             # 采集器晚启动时看不到那几行，之前就只能一直是 0）。
             "rotation_source": "log", "rotation_at": None,
@@ -541,6 +543,7 @@ class State:
                 "public_addr": s["public_addr"],
                 "session_id": s["session_id"],
                 "password_set": s["password_set"],
+                "password_plain": s.get("password_plain", ""),
                 "container_present": s["container_present"],
                 "last_event_at": s["last_event_at"],
                 "warning_count": len(self.rejected),
@@ -574,6 +577,18 @@ class State:
             if full:
                 out["players"] = list(self.players.values())
             return out
+
+
+def _normalize_password_plain(value, strip_brackets=False):
+    """规整明文密码：去首尾空白，空值/空引号/RCON 外层 [] 都还原为空或纯文本。"""
+    s = "" if value is None else str(value).strip()
+    if s in ('""', "''"):
+        return ""
+    if strip_brackets and len(s) >= 2 and s.startswith("[") and s.endswith("]"):
+        s = s[1:-1].strip()
+        if s in ('""', "''"):
+            return ""
+    return s
 
 
 def parse_line(st, line, ts=None):
@@ -779,8 +794,10 @@ def parse_line(st, line, ts=None):
                             and val.replace("[", "").replace("]", "") == ini_val):
                         val = ini_val
                     if key == "Password":
-                        s["settings"]["Password"] = "已设置" if val else ""
-                        s["password_set"] = bool(val)
+                        plain = _normalize_password_plain(val, strip_brackets=True)
+                        s["settings"]["Password"] = "已设置" if plain else ""
+                        s["password_set"] = bool(plain)
+                        s["password_plain"] = plain
                         matched_kind = kind
                         break
                     st.accept(key, val)
@@ -828,6 +845,7 @@ def parse_line(st, line, ts=None):
                 # 这里把重启前 RCON setsvar 改过的残留值彻底清掉并立刻重读 ini。
                 st.server["settings"] = {}
                 st.server["password_set"] = False
+                st.server["password_plain"] = ""
                 load_settings_ini(st, only_missing=False)
                 load_maps_ini(st, only_missing=False)   # BUG-042：开服即对齐 maps.ini
                 st.emit("boot", "服务器正在启动")
@@ -1845,6 +1863,42 @@ KNOWN_SERVER_VARS = (
     "PlayerMinLevel", "PlayerMaxLevel",
 )
 
+# Eugen 服务端 5 条硬下限：variables.ini 里出现这些键时，低于/高于范围会被
+# 游戏服直接拒绝（invalid value），因此采集器写入前必须硬拦截。
+EUGEN_HARD_LIMITS = {
+    "LoadingTimeMax": (60, None),
+    "WarmupCountdown": (10, None),
+    "DeploiementTimeMax": (10, None),
+    "IncomeRate": (0, 5),
+    "DeltaTimeCheckAutoFillAI": (10, None),
+}
+
+
+def eugen_hard_limit_text(key):
+    """返回某个硬下限键的中文允许范围描述；非受控键返回 ""。"""
+    bounds = EUGEN_HARD_LIMITS.get(key)
+    if not bounds:
+        return ""
+    lo, hi = bounds
+    if hi is not None:
+        return "在 %d..%d 之间（含 %d 和 %d）" % (lo, hi, lo, hi)
+    return ">= %d" % lo
+
+
+def check_eugen_hard_limit(key, raw):
+    """校验 Eugen 硬下限：合法或非受控键返回 ""，否则返回明确中文报错。"""
+    if key not in EUGEN_HARD_LIMITS:
+        return ""
+    s = "" if raw is None else str(raw).strip()
+    allowed = eugen_hard_limit_text(key)
+    if re.fullmatch(r"[+-]?\d+", s) is None:
+        return "%s = %s 不合法：必须是整数且允许范围 %s" % (key, s, allowed)
+    val = int(s)
+    lo, hi = EUGEN_HARD_LIMITS[key]
+    if val < lo or (hi is not None and val > hi):
+        return "%s = %d 不合法：必须是整数且允许范围 %s" % (key, val, allowed)
+    return ""
+
 
 def unquote_variable_value(raw):
     """去掉 variables.ini 值外层的一对双引号，并把 \\" 还原为 \"。
@@ -1914,9 +1968,15 @@ def load_settings_ini(st, only_missing=True):
         settings = st.server["settings"]
         for k, v in ini.items():
             if k == "Password":
-                if not only_missing or not settings.get("Password"):
-                    settings["Password"] = "已设置" if v else ""
-                    st.server["password_set"] = bool(v)
+                plain = _normalize_password_plain(v)
+                # only_missing=False（容器启动/重启重载）始终以 ini 为准；
+                # only_missing=True（运行中编辑 variables.ini 后补齐缺失项）绝不覆盖实时 RCON 房密。
+                if not only_missing or (
+                    "Password" not in settings and not st.server.get("password_plain")
+                ):
+                    settings["Password"] = "已设置" if plain else ""
+                    st.server["password_set"] = bool(plain)
+                    st.server["password_plain"] = plain
                 continue
             cur = settings.get(k)
             # RCON 回显会给值包上方括号（"[示例房名] - 10vs10 All Maps"），
@@ -1987,20 +2047,79 @@ def settings_dir(container):
     return None
 
 
+def _cleanup_file_backups(path, keep_max=10):
+    """滚动保留某个文件最近 keep_max 份 .bak-YYYYMMDD-HHMMSS 备份。"""
+    d = os.path.dirname(path) or "."
+    prefix = os.path.basename(path) + ".bak-"
+    try:
+        names = sorted(
+            n for n in os.listdir(d)
+            if n.startswith(prefix) and os.path.isfile(os.path.join(d, n))
+        )
+        for old in names[:-keep_max] if keep_max > 0 else names:
+            try:
+                os.remove(os.path.join(d, old))
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _cleanup_variable_backups(directory, keep_max=10):
+    """滚动保留最近 keep_max 份 variables.ini.bak-* 备份（兼容旧调用）。"""
+    _cleanup_file_backups(os.path.join(directory, "variables.ini"), keep_max)
+
+
+def _backup_timestamp_rolling(path, keep_max=10):
+    """覆写前创建 .bak-YYYYMMDD-HHMMSS 时间戳备份，并滚动保留最近 keep_max 份。
+
+    文件不存在返回 ""；复制失败抛异常，由调用方决定是否拒绝写入。
+    """
+    if not os.path.exists(path):
+        return ""
+    d = os.path.dirname(path) or "."
+    base = os.path.basename(path)
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    bak_name = "%s.bak-%s" % (base, ts)
+    bak_path = os.path.join(d, bak_name)
+    n = 1
+    while os.path.exists(bak_path):
+        bak_name = "%s.bak-%s-%d" % (base, ts, n)
+        bak_path = os.path.join(d, bak_name)
+        n += 1
+    shutil.copy2(path, bak_path)
+    _cleanup_file_backups(path, keep_max)
+    return bak_name
+
+
+def _backup_before_write(path, keep_max=10):
+    """写盘前备份包装：成功或文件不存在返回 ""，失败返回中文错误串。"""
+    try:
+        _backup_timestamp_rolling(path, keep_max=keep_max)
+        return ""
+    except Exception as e:
+        return "备份 %s 失败: %s" % (os.path.basename(path), e)
+
+
 def write_text_atomic(path, text):
-    """先备份成 .bak，再原子替换。"""
+    """先备份成 .bak，再原子替换。临时文件名按进程+线程隔离，异常时清理。"""
+    tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
     try:
         if os.path.exists(path):
             with open(path, "rb") as f:
                 old = f.read()
             with open(path + ".bak", "wb") as f:
                 f.write(old)
-        tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline=chr(10)) as f:
             f.write(text)
         os.replace(tmp, path)
         return True, ""
     except Exception as e:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
         return False, str(e)
 
 
@@ -2516,6 +2635,10 @@ def op_ban(rooms, ids, hours, states):
         bans, _exp, _clp = _clean_ban_entries(bans, now)
         for i in ids:
             bans[i] = str(end)
+        bak_err = _backup_before_write(path)
+        if bak_err:
+            results[room] = bak_err
+            continue
         ok, err = write_text_atomic(path, render_ban_file(bans, comments))
         results[room] = "ok" if ok else ("写入失败: " + err)
         if ok and room in states:
@@ -2600,6 +2723,10 @@ def op_ban_sync(rooms, add_ids=None, hours=24, remove_ids=None, states=None, mer
             if room in read_errors:
                 continue
             path = os.path.join(settings_dir(room), "banned_clients.ini")
+            bak_err = _backup_before_write(path)
+            if bak_err:
+                results[room] = bak_err
+                continue
             ok, err = write_text_atomic(path, payload)
             results[room] = "ok" if ok else ("写入失败: " + err)
             if ok and room in states:
@@ -2620,6 +2747,10 @@ def op_ban_sync(rooms, add_ids=None, hours=24, remove_ids=None, states=None, mer
                 cur.pop(pid, None)
             seen_pids.update(cur.keys())
             path = os.path.join(settings_dir(room), "banned_clients.ini")
+            bak_err = _backup_before_write(path)
+            if bak_err:
+                results[room] = bak_err
+                continue
             ok, err = write_text_atomic(path, render_ban_file(cur))
             results[room] = "ok" if ok else ("写入失败: " + err)
             if ok and room in states:
@@ -2664,6 +2795,10 @@ def op_unban(rooms, ids, states):
                 hit += 1
         if not hit:
             results[room] = "名单里没有这几个 ID"
+            continue
+        bak_err = _backup_before_write(path)
+        if bak_err:
+            results[room] = bak_err
             continue
         ok, err = write_text_atomic(path, render_ban_file(bans, comments))
         results[room] = "ok（删了 %d 条）" % hit if ok else ("写入失败: " + err)
@@ -2764,6 +2899,9 @@ def op_maps(room, codes, states, expect=None, confirm_drop=False):
         text = "".join("map = %s%s" % (c, chr(10)) for c in new_codes)
     else:
         text = "".join("%s%s" % (c, chr(10)) for c in new_codes)
+    bak_err = _backup_before_write(path)
+    if bak_err:
+        return {"ok": False, "maps_file": fname, "error": bak_err}
     ok, err = write_text_atomic(path, text)
     if not ok:
         return {"ok": False, "maps_file": fname, "error": err}
@@ -2811,6 +2949,10 @@ def op_vars(room, entries, states):
         if ("\n" in v) or ("\r" in v):
             return {"ok": False, "error": "值里不能有换行: %s" % k}
         clean[k] = v.strip()
+    for k, v in clean.items():
+        limit_err = check_eugen_hard_limit(k, v)
+        if limit_err:
+            return {"ok": False, "error": limit_err}
 
     path = os.path.join(d, "variables.ini")
     try:
@@ -2835,6 +2977,9 @@ def op_vars(room, entries, states):
     for k, v in clean.items():
         if k not in done:
             out.append("%s = %s" % (k, v))
+    bak_err = _backup_before_write(path)
+    if bak_err:
+        return {"ok": False, "error": bak_err}
     ok, err = write_text_atomic(path, chr(10).join(out) + chr(10))
     return {"ok": ok, "error": err, "count": len(clean),
             "keys": sorted(clean.keys())}
@@ -2898,23 +3043,6 @@ def op_get_variables(room, states=None):
     }
 
 
-def _cleanup_variable_backups(directory, keep_max=10):
-    """滚动保留最近 keep_max 份 variables.ini.bak-* 备份。"""
-    try:
-        names = sorted(
-            n for n in os.listdir(directory)
-            if n.startswith("variables.ini.bak-")
-            and os.path.isfile(os.path.join(directory, n))
-        )
-        for old in names[:-keep_max] if keep_max > 0 else names:
-            try:
-                os.remove(os.path.join(directory, old))
-            except OSError:
-                pass
-    except OSError:
-        pass
-
-
 def op_set_variables(room, entries, states, expected_sha256=None):
     """受控写入 variables.ini：严格防呆校验 + 乐观锁 + 自动备份 + 原子落盘。"""
     d = settings_dir(room)
@@ -2946,6 +3074,9 @@ def op_set_variables(room, entries, states, expected_sha256=None):
             raise ValueError("变量值不能包含换行或空字符: %s" % k)
         if k == "ServerName" and ("[" in v or "]" in v):
             raise ValueError("ServerName 不能包含方括号 [ 或 ]")
+        limit_err = check_eugen_hard_limit(k, v)
+        if limit_err:
+            raise ValueError(limit_err)
         clean_entries.append((k, v))
         if k not in known and k not in unknown_keys:
             unknown_keys.append(k)
@@ -2983,16 +3114,8 @@ def op_set_variables(room, entries, states, expected_sha256=None):
 
     bak_name = ""
     if exists:
-        ts = time.strftime("%Y%m%d-%H%M%S")
-        bak_name = "variables.ini.bak-%s" % ts
-        bak_path = os.path.join(d, bak_name)
-        n = 1
-        while os.path.exists(bak_path):
-            bak_name = "variables.ini.bak-%s-%d" % (ts, n)
-            bak_path = os.path.join(d, bak_name)
-            n += 1
         try:
-            shutil.copy2(path, bak_path)
+            bak_name = _backup_timestamp_rolling(path, keep_max=10)
         except Exception as e:
             return {"ok": False, "error": "备份 variables.ini 失败: %s" % e}
 
@@ -3308,6 +3431,7 @@ def op_restart(rooms, states):
                     with st.lock:
                         st.server["settings"] = {}
                         st.server["password_set"] = False
+                        st.server["password_plain"] = ""
                     load_settings_ini(st, only_missing=False)
                     load_maps_ini(st, only_missing=False)   # BUG-042：重启后地图池同样对齐
                 except Exception:

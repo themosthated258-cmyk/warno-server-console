@@ -38,6 +38,17 @@ KNOWN_SERVER_VARS = (
     "PlayerMinLevel", "PlayerMaxLevel",
 )
 
+# Eugen 服务端硬下限 / 硬范围：命中这些键时必须是整数且落在允许范围内。
+EUGEN_HARD_LIMITS = (
+    ("LoadingTimeMax", 60, None, ">= 60"),
+    ("WarmupCountdown", 10, None, ">= 10"),
+    ("DeploiementTimeMax", 10, None, ">= 10"),
+    ("IncomeRate", 0, 5, "0..5"),
+    ("DeltaTimeCheckAutoFillAI", 10, None, ">= 10"),
+)
+
+_STRICT_INT_RE = re.compile(r"^[+-]?\d+$")
+
 
 def serialize_variable_value(raw):
     """返回 (落盘文本, 是否自动加外层双引号)。"""
@@ -103,10 +114,26 @@ def validate_variable_entries(entries):
     _, auto_quoted = render_variables_text([(e["key"], e["value"]) for e in clean])
     warnings = []
     kv = {e["key"]: e["value"] for e in clean}
+    # Eugen 5 条硬下限硬拦截：非法值直接拒绝，避免整房参数失效或服务器异常
+    for key, min_v, max_v, desc in EUGEN_HARD_LIMITS:
+        if key not in kv:
+            continue
+        raw_int = str(kv[key]).strip()
+        if not _STRICT_INT_RE.match(raw_int):
+            raise ValueError("%s 必须是整数且允许范围 %s（收到: %r）" % (key, desc, kv[key]))
+        iv = int(raw_int)
+        if (min_v is not None and iv < min_v) or (max_v is not None and iv > max_v):
+            raise ValueError("%s 超出允许范围 %s（收到: %s）" % (key, desc, kv[key]))
     if str(kv.get("MapRotationType", "")).strip() == "0":
         mv = str(kv.get("Map", "")).strip()
         if not mv or mv == '""':
             warnings.append("MapRotationType=0（关闭轮换）但未设置 Map，重启后房间初始地图可能为空")
+    if (str(kv.get("InverseSpawnPoints", "")).strip() == "1"
+            and str(kv.get("MustRandomizeStartingPoints", "")).strip() == "1"):
+        warnings.append(
+            "InverseSpawnPoints = 1 与 MustRandomizeStartingPoints = 1 同时设置："
+            "InverseSpawnPoints = 1 会跳过每局随机出生点，建议设 InverseSpawnPoints = 0"
+        )
     return clean, auto_quoted, unknown, warnings
 
 
@@ -395,12 +422,12 @@ class DemoOpsBackend(BaseOpsBackend):
                 {"key": "NbMaxPlayer", "value": "20"},
                 {"key": "NbMinPlayer", "value": "2"},
                 {"key": "GameType", "value": "0"},
-                {"key": "CombatRule", "value": "0"},
+                {"key": "CombatRule", "value": "2"},
                 {"key": "InitMoney", "value": "2500"},
                 {"key": "AutoFillAI", "value": "1"},
                 {"key": "AllowObservers", "value": "1"},
                 {"key": "MapRotationType", "value": "1"},
-                {"key": "Map", "value": "_Hesse"},
+                {"key": "Map", "value": "_3x3_Airport_10vs10_CONQ"},
             ]
         return self._demo_variables[room]
 

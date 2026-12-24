@@ -102,6 +102,40 @@ class TestPublicRoom(unittest.TestCase):
         for secret in ("47.54.41.213", "FhJzBpBNFEBnNURgAEvq", "secret-pw", '"ip"', '"deck"', "steam64"):
             self.assertNotIn(secret, text)
 
+    def test_password_plain_is_projected_to_mask_only(self):
+        """password_plain 绝不出现在公开输出中，只保留 password_set 与「已设置」占位。"""
+        raw = _room(players=[_player("1", "alice")])
+        raw["server"]["password_set"] = True
+        raw["server"]["password_plain"] = "PlainSecret#1"
+        room = W.public_room(raw, "site1", "VPS1")
+        text = json.dumps(room, ensure_ascii=False)
+        self.assertNotIn("PlainSecret#1", text)
+        self.assertNotIn("password_plain", text)
+        self.assertTrue(room["password_set"])
+        self.assertEqual(room["settings"]["Password"], "已设置")
+
+        raw2 = _room(players=[])
+        raw2["server"]["password_set"] = False
+        raw2["server"]["password_plain"] = ""
+        raw2["server"]["settings"]["Password"] = ""
+        room2 = W.public_room(raw2, "site1", "VPS1")
+        self.assertFalse(room2["password_set"])
+        self.assertEqual(room2["settings"]["Password"], "")
+
+    def test_project_room_strips_nested_password_plain(self):
+        room = W._project_room({
+            "container": "warno-server1",
+            "password_plain": "DeepSecret#1",
+            "password_set": True,
+            "settings": {"ServerName": "R", "Password": "DeepSecret#1", "password_plain": "DeepSecret#1"},
+            "server": {"password_plain": "DeepSecret#1"},
+        })
+        text = json.dumps(room, ensure_ascii=False)
+        self.assertNotIn("DeepSecret#1", text)
+        self.assertNotIn("password_plain", text)
+        self.assertEqual(room["settings"]["Password"], "已设置")
+        self.assertEqual(room["settings"]["ServerName"], "R")
+
     def test_keeps_what_the_page_needs(self):
         raw = _room(players=[_player("1", "alice")])
         room = W.public_room(raw, "site1", "VPS1")

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   KNOWN_SERVER_VARS,
+  VARIABLE_PRESETS,
   applyVariablePreset,
   stripOuterQuotes,
   validateVariableEntriesDraft,
@@ -95,6 +96,54 @@ describe("validateVariableEntriesDraft 基础校验", () => {
     const v2 = validateVariableEntriesDraft([{ key: "ServerName", value: "Room]X" }], KNOWN);
     expect(v2.ok).toBe(false);
   });
+
+  it("Eugen 5 条硬下限/范围：非整数或越界阻断保存", () => {
+    const cases: Array<[string, string]> = [
+      ["LoadingTimeMax", "59"],
+      ["LoadingTimeMax", "abc"],
+      ["LoadingTimeMax", "60.5"],
+      ["WarmupCountdown", "9"],
+      ["WarmupCountdown", "ten"],
+      ["DeploiementTimeMax", "9"],
+      ["IncomeRate", "-1"],
+      ["IncomeRate", "6"],
+      ["IncomeRate", "2.5"],
+      ["DeltaTimeCheckAutoFillAI", "9"],
+      ["DeltaTimeCheckAutoFillAI", ""],
+    ];
+    for (const [key, value] of cases) {
+      const v = validateVariableEntriesDraft([{ key, value }], KNOWN);
+      expect(v.ok).toBe(false);
+      expect(v.errorMessages.some((m) => m.includes(key))).toBe(true);
+    }
+    const nonInt = validateVariableEntriesDraft([{ key: "LoadingTimeMax", value: "abc" }], KNOWN);
+    expect(nonInt.errorMessages.some((m) => m.includes("必须是整数"))).toBe(true);
+    const outOfRange = validateVariableEntriesDraft([{ key: "IncomeRate", value: "6" }], KNOWN);
+    expect(outOfRange.errorMessages.some((m) => m.includes("超出允许范围"))).toBe(true);
+  });
+
+  it("Eugen 5 条硬下限/范围：边界值合法通过", () => {
+    const v = validateVariableEntriesDraft(
+      [
+        { key: "LoadingTimeMax", value: "60" },
+        { key: "WarmupCountdown", value: "10" },
+        { key: "DeploiementTimeMax", value: "10" },
+        { key: "IncomeRate", value: "0" },
+        { key: "DeltaTimeCheckAutoFillAI", value: "10" },
+      ],
+      KNOWN
+    );
+    expect(v.ok).toBe(true);
+    expect(v.errors).toEqual([]);
+    const v2 = validateVariableEntriesDraft(
+      [
+        { key: "IncomeRate", value: "5" },
+        { key: "LoadingTimeMax", value: " +120 " },
+      ],
+      KNOWN
+    );
+    expect(v2.ok).toBe(true);
+  });
 });
 
 describe("validateVariableEntriesDraft 防呆提示", () => {
@@ -182,9 +231,42 @@ describe("validateVariableEntriesDraft 防呆提示", () => {
     expect(v.missingMapForFixedRotation).toBe(false);
     expect(v.warnings).toEqual([]);
   });
+
+  it("InverseSpawnPoints=1 与 MustRandomizeStartingPoints=1 同时设置时非阻塞告警", () => {
+    const v = validateVariableEntriesDraft(
+      [
+        { key: "InverseSpawnPoints", value: "1" },
+        { key: "MustRandomizeStartingPoints", value: "1" },
+      ],
+      KNOWN
+    );
+    expect(v.ok).toBe(true);
+    expect(v.errors).toEqual([]);
+    expect(v.warnings.some((w) => w.includes("会跳过每局随机出生点"))).toBe(true);
+    expect(v.warnings.some((w) => w.includes("建议设 InverseSpawnPoints = 0"))).toBe(true);
+  });
+
+  it("InverseSpawnPoints=0 或未开启随机出生点时不产生冲突告警", () => {
+    const ok1 = validateVariableEntriesDraft(
+      [
+        { key: "InverseSpawnPoints", value: "0" },
+        { key: "MustRandomizeStartingPoints", value: "1" },
+      ],
+      KNOWN
+    );
+    expect(ok1.warnings).toEqual([]);
+    const ok2 = validateVariableEntriesDraft(
+      [
+        { key: "InverseSpawnPoints", value: "1" },
+        { key: "MustRandomizeStartingPoints", value: "0" },
+      ],
+      KNOWN
+    );
+    expect(ok2.warnings).toEqual([]);
+  });
 });
 
-describe("applyVariablePreset 内置 4 个快捷预设", () => {
+describe("applyVariablePreset 内置 5 个快捷预设", () => {
   it("no_ai 设置 AutoFillAI=0 NbIA=0 CoopVsAI=0 并保留其他键", () => {
     const res = applyVariablePreset(
       [
@@ -281,7 +363,14 @@ describe("applyVariablePreset 内置 4 个快捷预设", () => {
     expect(res.notice).toContain("未获取到当前地图");
   });
 
-  it("std_10v10 完整写入 14 项征服标准并保留其他键", () => {
+  it("std_10v10 预设说明明确标注 0.75x 低收入", () => {
+    const preset = VARIABLE_PRESETS.find((p) => p.key === "std_10v10");
+    expect(preset).toBeTruthy();
+    expect(preset?.description).toContain("0.75x 低收入");
+    expect(preset?.entries.find((e) => e.key === "IncomeRate")?.value).toBe("2");
+  });
+
+  it("std_10v10 完整写入 17 项征服标准并保留其他键", () => {
     const res = applyVariablePreset(
       [
         { key: "ServerName", value: "Room" },
@@ -304,14 +393,38 @@ describe("applyVariablePreset 内置 4 个快捷预设", () => {
       ScoreLimit: "2500",
       IncomeRate: "2",
       Upkeep: "0",
+      LoadingTimeMax: "120",
       AutoFillAI: "0",
       NbIA: "0",
       CoopVsAI: "0",
+      InverseSpawnPoints: "0",
+      MustRandomizeStartingPoints: "1",
     });
-    expect(res.entries).toHaveLength(15);
+    expect(res.entries).toHaveLength(18);
     expect(res.updatedKeys).toEqual(["NbMaxPlayer"]);
-    expect(res.addedKeys).toHaveLength(13);
+    expect(res.addedKeys).toHaveLength(16);
     expect(res.notice).toContain("10v10 征服标准");
+  });
+
+  it("random_spawn 设置 InverseSpawnPoints=0 与 MustRandomizeStartingPoints=1", () => {
+    const preset = VARIABLE_PRESETS.find((p) => p.key === "random_spawn");
+    expect(preset?.label).toBe("每局随机出生点");
+    expect(preset?.description).toContain("动态种子");
+    const res = applyVariablePreset(
+      [
+        { key: "ServerName", value: "Room" },
+        { key: "InverseSpawnPoints", value: "1" },
+      ],
+      "random_spawn"
+    );
+    expect(res.entries).toEqual([
+      { key: "ServerName", value: "Room" },
+      { key: "InverseSpawnPoints", value: "0" },
+      { key: "MustRandomizeStartingPoints", value: "1" },
+    ]);
+    expect(res.updatedKeys).toEqual(["InverseSpawnPoints"]);
+    expect(res.addedKeys).toEqual(["MustRandomizeStartingPoints"]);
+    expect(res.notice).toContain("每局随机出生点");
   });
 
   it("套用预设不修改传入的原数组", () => {

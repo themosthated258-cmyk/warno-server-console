@@ -351,6 +351,199 @@ def _mask_variables_entries(raw_ini):
     return entries
 
 
+EUGEN_MAX_BAN_TS = 2147483647
+
+
+def _read_text_safe(path):
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            return f.read()
+    except Exception:
+        return ""
+
+
+def _diag(level, code, reason, fix_hint=""):
+    return {"level": level, "code": code, "reason": reason,
+            "message": reason, "fix_hint": fix_hint}
+
+
+def _raw_ini_pairs(text):
+    """按原始顺序解析 INI 文本为 [(key, raw_value)]（保留引号信息）。"""
+    out = []
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s or s[0] in "#;" or "=" not in s:
+            continue
+        k, raw = s.split("=", 1)
+        k = k.strip()
+        if k:
+            out.append((k, raw.strip()))
+    return out
+
+
+def _ini_flag(ini, key):
+    val = ini.get(key) if isinstance(ini, dict) else None
+    s = "" if val is None else str(val).strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    return s
+
+
+def diagnose_container(container, ini=None, sdir=None, bans_path=""):
+    """--full 模式的常见配置误区诊断，返回 [{level, code, reason, message, fix_hint}]。"""
+    diags = []
+    if ini is None:
+        try:
+            ini = _read_settings_ini(container) or {}
+        except Exception:
+            ini = {}
+    if not isinstance(ini, dict):
+        ini = {}
+    if sdir is None:
+        try:
+            sdir = ag.settings_dir(container) or ""
+        except Exception:
+            sdir = ""
+    sdir = str(sdir or "")
+    raw_vars = _read_text_safe(os.path.join(sdir, "variables.ini")) if sdir else ""
+    raw_pairs = _raw_ini_pairs(raw_vars)
+
+    # 1) Eugen 5 条硬下限
+    checker = getattr(ag, "check_eugen_hard_limit", None)
+    if callable(checker):
+        for key in ("LoadingTimeMax", "WarmupCountdown", "DeploiementTimeMax",
+                    "IncomeRate", "DeltaTimeCheckAutoFillAI"):
+            if key not in ini:
+                continue
+            err = checker(key, ini.get(key))
+            if err:
+                diags.append(_diag(
+                    LEVEL_CRITICAL, "eugen_hard_limit",
+                    "variables.ini 违反 Eugen 硬下限：%s；服务端启动时会直接拒绝 (invalid value)" % err,
+                    "按允许范围修正 %s 后再重启房间" % key))
+
+    # 2) ServerName 含方括号 / 未加引号的等号
+    server_name = ini.get("ServerName")
+    raw_server = None
+    for k, v in raw_pairs:
+        if k == "ServerName":
+            raw_server = v
+            break
+    if server_name is None and raw_server is not None:
+        try:
+            server_name, _q = ag.unquote_variable_value(raw_server)
+        except Exception:
+            server_name = raw_server
+    name_s = "" if server_name is None else str(server_name)
+    if "[" in name_s or "]" in name_s:
+        diags.append(_diag(
+            LEVEL_WARN, "servername_bracket",
+            "ServerName 包含方括号 [ 或 ]，可能与引擎/配置解析冲突",
+            "去掉 ServerName 中的 [ 和 ]"))
+    if raw_server is not None:
+        raw_s = raw_server.strip()
+        quoted = len(raw_s) >= 2 and raw_s[0] == '"' and raw_s[-1] == '"'
+        if "=" in raw_s and not quoted:
+            diags.append(_diag(
+                LEVEL_WARN, "servername_unquoted_equals",
+                "ServerName 含未加引号的 '='，INI 解析会截断房名",
+                '用英文双引号包裹整个房名：ServerName = "你的房名"'))
+    elif "=" in name_s:
+        # 没有原始文件文本可判断引号时，按未加引号处理，避免漏报
+        diags.append(_diag(
+            LEVEL_WARN, "servername_unquoted_equals",
+            "ServerName 含 '=' 且未能确认已加引号，INI 解析可能截断房名",
+            '用英文双引号包裹整个房名：ServerName = "你的房名"'))
+
+    # 3) login.ini 的值被引号包裹
+    if sdir:
+        login_path = os.path.join(sdir, "login.ini")
+        if os.path.isfile(login_path):
+            login_text = _read_text_safe(login_path)
+            for lineno, line in enumerate(login_text.splitlines(), 1):
+                s = line.strip()
+                if not s or s[0] in "#;" or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                k = k.strip()
+                if k.lower() not in ("login", "dedicated_key"):
+                    continue
+                val = v.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                    diags.append(_diag(
+                        LEVEL_CRITICAL, "login_quoted",
+                        "login.ini 的 %s 值被引号包裹（第 %d 行），服务端会把引号当凭据字符导致登录失败"
+                        % (k, lineno),
+                        "去掉引号，写成 %s = 原始值" % k))
+
+        # 4) 只有旧教程 maps.ini（含 Map =）而缺官方 maps.txt
+        maps_ini = os.path.join(sdir, "maps.ini")
+        maps_txt = os.path.join(sdir, "maps.txt")
+        if os.path.isfile(maps_ini) and not os.path.isfile(maps_txt):
+            mt = _read_text_safe(maps_ini)
+            if re.search(r"(?im)^\s*map\s*=", mt):
+                diags.append(_diag(
+                    LEVEL_WARN, "legacy_maps_ini",
+                    "仅存在旧教程格式的 maps.ini（含 Map =），缺少官方 maps.txt；游戏二进制只认 maps.txt 裸地图代码",
+                    "在网页/采集器保存一次地图轮换池会自动生成 maps.txt，或手动改写成 maps.txt"))
+
+    # 5) banned_clients.ini 的 BUG-015 风险
+    if not bans_path and sdir:
+        bans_path = os.path.join(sdir, "banned_clients.ini")
+    if bans_path and os.path.isfile(bans_path):
+        bt = _read_text_safe(bans_path)
+        comment_lines = []
+        bad_ts = []
+        max_ts = int(getattr(ag, "MAX_BAN_TS", EUGEN_MAX_BAN_TS))
+        for lineno, line in enumerate(bt.splitlines(), 1):
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith("#"):
+                comment_lines.append(str(lineno))
+                continue
+            if s.startswith(";") or (s.startswith("[") and s.endswith("]")):
+                continue
+            if "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            try:
+                ts = int(float(v.strip()))
+            except Exception:
+                continue
+            if ts > max_ts:
+                bad_ts.append("%s=%s" % (k.strip(), v.strip()))
+        if comment_lines:
+            diags.append(_diag(
+                LEVEL_CRITICAL, "banned_comment",
+                "banned_clients.ini 含 # 注释行（第 %s 行），服务端会直接 Fatal error（BUG-015）"
+                % ", ".join(comment_lines[:5]),
+                "删除所有 # 注释行，只保留 [bans] 与 ID = 时间戳"))
+        if bad_ts:
+            diags.append(_diag(
+                LEVEL_CRITICAL, "banned_ts_overflow",
+                "banned_clients.ini 存在超过 int32 上限 2147483647 的时间戳（%s），BUG-015 会溢出被当成已过期"
+                % ", ".join(bad_ts[:3]),
+                "把时间戳钳制到 <= 2147483647 后重新写入"))
+
+    # 6) InverseSpawnPoints = 1 的误区 / 与随机出生点冲突
+    inv = _ini_flag(ini, "InverseSpawnPoints")
+    rnd = _ini_flag(ini, "MustRandomizeStartingPoints")
+    if inv == "1":
+        if rnd == "1":
+            diags.append(_diag(
+                LEVEL_WARN, "inverse_spawn_conflict",
+                "InverseSpawnPoints = 1 与 MustRandomizeStartingPoints = 1 冲突：InverseSpawnPoints=1 会跳过每局随机出生点",
+                "需要每局随机时把 InverseSpawnPoints 改为 0，或移除该键"))
+        else:
+            diags.append(_diag(
+                LEVEL_WARN, "inverse_spawn_fixed",
+                "InverseSpawnPoints = 1：每局固定反转阵营/出生点，不会自动轮换",
+                "若想每局随机轮换，请改为 InverseSpawnPoints = 0 并配合 MustRandomizeStartingPoints = 1"))
+
+    return diags
+
+
 def probe_rcon(container):
     """只做一次只读 RCON 连通测试；返回 (rcon_dict, rcon_port)。"""
     try:
@@ -440,6 +633,13 @@ def probe_container(name, ufw_text=None, full=False):
         server_name = ""
     variables_entries = _mask_variables_entries(ini)
     maps_preview = maps_codes[:20]
+    diagnostics = []
+    if full:
+        try:
+            diagnostics = diagnose_container(name, ini=ini, sdir=sdir or "",
+                                             bans_path=bans_path)
+        except Exception:
+            diagnostics = []
 
     return {
         "container": name,
@@ -462,6 +662,7 @@ def probe_container(name, ufw_text=None, full=False):
         "admins_path": admins_path,
         "variables_entries": variables_entries,
         "server_name": server_name,
+        "diagnostics": diagnostics,
     }
 
 
@@ -550,6 +751,17 @@ def format_report(result, full=False):
                         r.get("maps_file") or "(无)", r.get("maps_count", 0),
                         r.get("bans_count", 0), r.get("server_name") or "(空)"))
         if full:
+            diags = r.get("diagnostics") or []
+            if diags:
+                lines.append("  诊断检查: %d 项" % len(diags))
+                for d in diags:
+                    lines.append("    %s %s"
+                                 % (_level_label(d.get("level", LEVEL_OK)),
+                                    d.get("reason") or d.get("message", "")))
+                    if d.get("fix_hint"):
+                        lines.append("      修复建议: %s" % d.get("fix_hint"))
+            else:
+                lines.append("  诊断检查: 未发现常见配置误区")
             ve = r.get("variables_entries") or []
             if ve:
                 lines.append("  永久参数 variables.ini (%d 项):" % len(ve))

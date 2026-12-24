@@ -62,7 +62,7 @@ export const GAME_FIELDS: GameFieldSpec[] = [
   { var: "TimeLimit", label: "对局时长限制 (秒)", kind: "int", lo: 0, hi: 86400, hint: "0 表示无限制，默认 1200", defaultVal: 1200 },
   { var: "ScoreLimit", label: "胜利目标分数", kind: "int", lo: 0, hi: 100000, hint: "默认 2000", defaultVal: 2000 },
   { var: "WarmupCountdown", label: "开局倒计时 (秒)", kind: "int", lo: 10, hi: 600, hint: "至少 10 秒", defaultVal: 10 },
-  { var: "LoadingTimeMax", label: "最大加载时间 (秒)", kind: "int", lo: 60, hi: 3600, hint: "至少 60 秒（低于 60 会被服务器钳位）", defaultVal: 120 },
+  { var: "LoadingTimeMax", label: "最大加载时间 (秒)", kind: "int", lo: 60, hi: 3600, hint: "至少 60 秒；低于 60 秒会被服务器直接拒绝（invalid value）并保持原值或默认 120 秒", defaultVal: 120 },
   { var: "DeploiementTimeMax", label: "部署阶段时间 (秒)", kind: "int", lo: 10, hi: 3600, hint: "至少 10 秒", defaultVal: 90 },
   { var: "DebriefingTimeMax", label: "结算阶段时间 (秒)", kind: "int", lo: 0, hi: 3600, hint: "结算最大停留时长", defaultVal: 60 },
   {
@@ -94,10 +94,21 @@ export const GAME_FIELDS: GameFieldSpec[] = [
     label: "交换出生点",
     kind: "enum",
     options: [
-      [0, "0 - 不交换"],
-      [1, "1 - 交换"],
+      [0, "0 - 地图默认阵营出生点"],
+      [1, "1 - 永久固定反转"],
     ],
-    hint: "",
+    hint: "0 = 地图默认阵营出生点；1 = 永久固定反转（不会每局自动轮换，且会跳过 MustRandomizeStartingPoints 随机出生点）",
+    defaultVal: 0,
+  },
+  {
+    var: "MustRandomizeStartingPoints",
+    label: "每局随机出生点",
+    kind: "enum",
+    options: [
+      [0, "0 - 关闭"],
+      [1, "1 - 开启（每局随机）"],
+    ],
+    hint: "必须配合 InverseSpawnPoints = 0 生效；若 InverseSpawnPoints = 1，服务端会直接跳过每局随机出生点",
     defaultVal: 0,
   },
 ];

@@ -38,6 +38,7 @@ import {
   validateVariableEntriesDraft,
   type VariablePresetKey,
 } from "../utils/variablesIni";
+import { lookupRoomPassword, resolveRoomPasswordState } from "../utils/roomPassword";
 
 const {
   state,
@@ -685,13 +686,34 @@ function resetRoomLocalDrafts(container?: string) {
   for (const f of GAME_FIELDS) {
     values[f.var] = f.defaultVal;
   }
-  values.Password = container ? roomPasswords.value[container] || "" : "";
+  values.Password = container
+    ? lookupRoomPassword(roomPasswords.value, {
+        id: container,
+        container: currentRoom.value?.container,
+      })
+    : "";
 }
 
 // BUG-037：把参数输入框回填成房间真实值（variables.ini + RCON 实时值）。
 // 正在编辑（刚点过应用/刚改过）的字段不覆盖，避免打断输入。
 const editingVar = ref("");
 const liveSettings = computed(() => currentRoom.value?.settings || {});
+
+const roomPasswordState = computed(() => {
+  const rm = currentRoom.value;
+  return resolveRoomPasswordState({
+    plainPassword: rm ? lookupRoomPassword(roomPasswords.value, rm) : "",
+    passwordSet: !!rm?.password_set,
+    canRoomOps: !!rm?.id && can("room_ops", rm.id),
+    canViewPlain: can("view"),
+  });
+});
+
+function onFieldBlur(varName: string) {
+  if (editingVar.value === varName && busyVar.value !== varName) {
+    editingVar.value = "";
+  }
+}
 
 function backfillFromRoomSettings(force = false) {
   const s = liveSettings.value as Record<string, unknown>;
@@ -763,7 +785,6 @@ const EXTRA_VAR_META: Record<string, VarMeta> = {
   GameMode: { label: "游戏模式标识", hint: "较底层模式标识，通常无需手动修改" },
   DeploymentMode: { label: "部署模式", hint: "较底层部署模式标识，通常无需手动修改" },
   MapSelection: { label: "地图选择", hint: "地图选择相关配置" },
-  MustRandomizeStartingPoints: { label: "随机出生点", hint: "1=强制随机出生点，0=不随机" },
   DivisionTagFilter: { label: "师级标签过滤", hint: "按师标签过滤可用单位" },
   PlayerMinLevel: { label: "最低玩家等级", hint: "允许加入的最低玩家等级" },
   PlayerMaxLevel: { label: "最高玩家等级", hint: "允许加入的最高玩家等级" },
@@ -813,6 +834,15 @@ const varsValidation = computed(() =>
   validateVariableEntriesDraft(
     varsRows.value.map((r) => ({ key: r.key, value: r.value })),
     knownVarsList.value
+  )
+);
+const extraValidationWarnings = computed(() =>
+  varsValidation.value.warnings.filter(
+    (w) =>
+      !(
+        varsValidation.value.missingMapForFixedRotation &&
+        w.includes("MapRotationType=0")
+      )
   )
 );
 const activeMapCode = computed(() => {
@@ -1041,7 +1071,9 @@ function differsFromPermanent(varName: string): boolean {
   if (!entry) return false;
   if (varName === "Password") {
     if (resp.masked) return false;
-    const livePw = currentRoom.value?.id ? roomPasswords.value[currentRoom.value.id] || "" : "";
+    const livePw = currentRoom.value
+      ? lookupRoomPassword(roomPasswords.value, currentRoom.value)
+      : "";
     return stripOuterQuotes(entry.value).trim() !== livePw.trim();
   }
   const s = liveSettings.value as Record<string, unknown>;
@@ -1073,7 +1105,9 @@ watch(
       for (const f of GAME_FIELDS) {
         values[f.var] = f.defaultVal;
       }
-      values.Password = "";
+      if (editingVar.value !== "Password") {
+        values.Password = "";
+      }
       backfillFromRoomSettings(true);
     }
   }
@@ -1092,8 +1126,10 @@ watch(
 );
 
 watch(
-  () => (currentRoom.value?.id ? roomPasswords.value[currentRoom.value.id] || "" : ""),
+  () =>
+    currentRoom.value ? lookupRoomPassword(roomPasswords.value, currentRoom.value) : "",
   (pw) => {
+    if (editingVar.value === "Password") return;
     values.Password = pw;
   }
 );
@@ -1393,6 +1429,8 @@ onMounted(async () => {
                 :placeholder="f.var === 'Password' ? '明文输入房密，留空清除' : '输入文本'"
                 class="flex-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink)] focus:outline-none"
                 :class="f.var === 'Password' ? 'font-mono' : ''"
+                @focus="f.var === 'Password' ? (editingVar = 'Password') : undefined"
+                @blur="f.var === 'Password' ? onFieldBlur('Password') : undefined"
               />
               <button
                 v-if="can('room_ops', currentRoom.id)"
@@ -1405,27 +1443,41 @@ onMounted(async () => {
               </button>
             </div>
             <div v-if="f.var === 'Password'" class="flex items-center justify-between gap-2 text-[11px] pt-0.5">
-              <span v-if="roomPasswords[currentRoom.id]" class="font-mono text-[var(--warn)] truncate">
-                当前房密：{{ roomPasswords[currentRoom.id] }}
-              </span>
-              <span v-else class="text-[var(--ink-3)]">当前未设置房密</span>
-              <div v-if="roomPasswords[currentRoom.id]" class="flex items-center gap-1.5 shrink-0">
+              <template v-if="roomPasswordState.state === 'plain'">
+                <span class="font-mono text-[var(--warn)] truncate">
+                  当前房密：{{ roomPasswordState.plainText }}
+                </span>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button
+                    v-if="roomPasswordState.canCopy"
+                    type="button"
+                    class="text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+                    @click="copyCurrentPw(roomPasswordState.plainText)"
+                  >
+                    复制
+                  </button>
+                  <button
+                    v-if="roomPasswordState.canClear"
+                    type="button"
+                    class="text-[var(--pact)] hover:opacity-80 cursor-pointer"
+                    @click="clearRoomPassword"
+                  >
+                    清除
+                  </button>
+                </div>
+              </template>
+              <template v-else-if="roomPasswordState.state === 'set_hidden'">
+                <span class="text-[var(--warn)]">当前已设房密（明文不可见）</span>
                 <button
+                  v-if="roomPasswordState.canClear"
                   type="button"
-                  class="text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
-                  @click="copyCurrentPw(roomPasswords[currentRoom.id])"
-                >
-                  复制
-                </button>
-                <button
-                  v-if="can('room_ops', currentRoom.id)"
-                  type="button"
-                  class="text-[var(--pact)] hover:opacity-80 cursor-pointer"
+                  class="text-[var(--pact)] hover:opacity-80 cursor-pointer shrink-0"
                   @click="clearRoomPassword"
                 >
-                  清空
+                  清除
                 </button>
-              </div>
+              </template>
+              <span v-else class="text-[var(--ink-3)]">当前未设置房密</span>
             </div>
           </div>
         </div>
@@ -1729,7 +1781,8 @@ onMounted(async () => {
               varsValidation.errors.length ||
               varsValidation.autoQuoteKeys.length ||
               varsValidation.unknownKeys.length ||
-              varsValidation.missingMapForFixedRotation
+              varsValidation.missingMapForFixedRotation ||
+              varsValidation.warnings.length
             "
             class="space-y-1.5"
           >
@@ -1785,6 +1838,18 @@ onMounted(async () => {
               >
                 <MapIcon class="w-3 h-3" />一键填入当前图
               </button>
+            </div>
+
+            <div
+              v-if="extraValidationWarnings.length"
+              class="rounded-xl bg-[var(--warn-soft)] px-3 py-2 text-[11px] text-[var(--ink)] space-y-1"
+            >
+              <div class="font-medium flex items-center gap-1">
+                <AlertTriangle class="w-3.5 h-3.5 text-[var(--warn)]" />提醒（不阻止保存）
+              </div>
+              <ul class="list-disc pl-4 space-y-0.5">
+                <li v-for="(w, i) in extraValidationWarnings" :key="i">{{ w }}</li>
+              </ul>
             </div>
           </div>
 

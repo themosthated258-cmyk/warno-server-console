@@ -4,6 +4,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -174,6 +175,153 @@ class TestProbeContainer(unittest.TestCase):
             rep = P.probe_container("warno-2")
         self.assertFalse(rep["rcon"]["configured"])
         self.assertEqual(rep["rcon_public_exposure"]["level"], "OK")
+
+
+class TestFullDiagnostics(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.sdir = self.tmp.name
+
+    def _write(self, name, text):
+        with open(os.path.join(self.sdir, name), "w",
+                  encoding="utf-8", newline="") as f:
+            f.write(text)
+
+    def _diags(self):
+        with mock.patch.object(P.ag, "settings_dir", return_value=self.sdir):
+            return P.diagnose_container("warno-1")
+
+    def test_eugen_hard_limits_critical(self):
+        self._write(
+            "variables.ini",
+            "LoadingTimeMax = 59\n"
+            "WarmupCountdown = 9\n"
+            "DeploiementTimeMax = 9\n"
+            "IncomeRate = 6\n"
+            "DeltaTimeCheckAutoFillAI = 9\n"
+        )
+        diags = self._diags()
+        crit = [d for d in diags if d["code"] == "eugen_hard_limit"]
+        self.assertEqual(len(crit), 5)
+        for d in crit:
+            self.assertEqual(d["level"], "CRITICAL")
+            self.assertIn("invalid value", d["reason"])
+        joined = "\n".join(d["reason"] for d in crit)
+        for key in ("LoadingTimeMax", "WarmupCountdown", "DeploiementTimeMax",
+                    "IncomeRate", "DeltaTimeCheckAutoFillAI"):
+            self.assertIn(key, joined)
+
+    def test_eugen_hard_limits_non_int_and_valid_boundaries(self):
+        self._write("variables.ini", "IncomeRate = abc\n")
+        diags = self._diags()
+        self.assertTrue(any(d["level"] == "CRITICAL"
+                            and d["code"] == "eugen_hard_limit"
+                            and "整数" in d["reason"] for d in diags))
+        self._write(
+            "variables.ini",
+            "LoadingTimeMax = 60\n"
+            "WarmupCountdown = 10\n"
+            "DeploiementTimeMax = 10\n"
+            "IncomeRate = 5\n"
+            "DeltaTimeCheckAutoFillAI = 10\n"
+        )
+        diags = self._diags()
+        self.assertFalse(any(d["code"] == "eugen_hard_limit" for d in diags))
+
+    def test_servername_brackets_and_unquoted_equals(self):
+        self._write("variables.ini", 'ServerName = Room [1]\n')
+        diags = self._diags()
+        self.assertTrue(any(d["level"] == "WARN"
+                            and d["code"] == "servername_bracket" for d in diags))
+        self._write("variables.ini", "ServerName = My = Room\n")
+        diags = self._diags()
+        self.assertTrue(any(d["level"] == "WARN"
+                            and d["code"] == "servername_unquoted_equals"
+                            for d in diags))
+        # 正确加引号的等号不告警
+        self._write("variables.ini", 'ServerName = "My = Room"\n')
+        diags = self._diags()
+        self.assertFalse(any(d["code"].startswith("servername_") for d in diags))
+
+    def test_login_ini_quoted_values_critical(self):
+        self._write("login.ini",
+                    'login = "xxx"\ndedicated_key = "yyy"\n')
+        diags = self._diags()
+        crit = [d for d in diags if d["code"] == "login_quoted"]
+        self.assertEqual(len(crit), 2)
+        for d in crit:
+            self.assertEqual(d["level"], "CRITICAL")
+            self.assertIn("引号", d["reason"])
+        self._write("login.ini", "login = xxx\ndedicated_key = yyy\n")
+        self.assertFalse(any(d["code"] == "login_quoted" for d in self._diags()))
+
+    def test_legacy_maps_ini_without_maps_txt_warn(self):
+        self._write("maps.ini", "map = _Hesse\n")
+        diags = self._diags()
+        self.assertTrue(any(d["level"] == "WARN"
+                            and d["code"] == "legacy_maps_ini"
+                            and "maps.txt" in d["reason"] for d in diags))
+        self._write("maps.txt", "_Hesse\n")
+        self.assertFalse(any(d["code"] == "legacy_maps_ini" for d in self._diags()))
+
+    def test_banned_clients_comment_and_overflow_critical(self):
+        self._write("banned_clients.ini",
+                    "# old comment\n[bans]\n1 = 4070905200\n")
+        diags = self._diags()
+        by_code = {d["code"]: d for d in diags}
+        self.assertEqual(by_code["banned_comment"]["level"], "CRITICAL")
+        self.assertIn("BUG-015", by_code["banned_comment"]["reason"])
+        self.assertEqual(by_code["banned_ts_overflow"]["level"], "CRITICAL")
+        self.assertIn("2147483647", by_code["banned_ts_overflow"]["reason"])
+
+    def test_inverse_spawn_points_warn_and_conflict(self):
+        self._write("variables.ini", "InverseSpawnPoints = 1\n")
+        diags = self._diags()
+        fixed = [d for d in diags if d["code"] == "inverse_spawn_fixed"]
+        self.assertEqual(len(fixed), 1)
+        self.assertEqual(fixed[0]["level"], "WARN")
+        self.assertIn("固定反转", fixed[0]["reason"])
+
+        self._write("variables.ini",
+                    "InverseSpawnPoints = 1\n"
+                    "MustRandomizeStartingPoints = 1\n")
+        diags = self._diags()
+        conflict = [d for d in diags if d["code"] == "inverse_spawn_conflict"]
+        self.assertEqual(len(conflict), 1)
+        self.assertEqual(conflict[0]["level"], "WARN")
+        self.assertIn("跳过", conflict[0]["reason"])
+
+        self._write("variables.ini",
+                    "InverseSpawnPoints = 0\n"
+                    "MustRandomizeStartingPoints = 1\n")
+        self.assertFalse(any(d["code"].startswith("inverse_spawn_")
+                             for d in self._diags()))
+
+    def test_probe_container_full_includes_diagnostics(self):
+        self._write("variables.ini", "LoadingTimeMax = 30\n")
+        with mock.patch.object(P, "docker_inspect",
+                               return_value=make_inspect("bridge", BIND_LOOPBACK)), \
+                mock.patch.object(P, "docker_log_readable", return_value=True), \
+                mock.patch.object(P.ag, "rcon_config", return_value=None), \
+                mock.patch.object(P.ag, "settings_dir", return_value=self.sdir):
+            rep_full = P.probe_container("warno-1", full=True)
+            rep_plain = P.probe_container("warno-1", full=False)
+        self.assertTrue(any(d["level"] == "CRITICAL"
+                            for d in rep_full["diagnostics"]))
+        self.assertEqual(rep_plain["diagnostics"], [])
+        report = {
+            "probe_version": P.PROBE_VERSION,
+            "agent_version": "test",
+            "generated_at": "now",
+            "image_filter": "x",
+            "summary": {"containers": 1, "critical": 0, "warn": 0, "ok": 1},
+            "containers": [rep_full],
+        }
+        out = P.format_report(report, full=True)
+        self.assertIn("诊断检查", out)
+        self.assertIn("invalid value", out)
+        self.assertIn("[CRITICAL]", out)
 
 
 class TestJsonOutput(unittest.TestCase):

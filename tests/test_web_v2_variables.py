@@ -18,6 +18,7 @@ if ROOT not in sys.path:
 
 from web import auth_db as A
 from web import ops_bridge as O
+from web import rcon_policy as R
 from web import traffic as T
 from web import warno_web as W
 import agent_client
@@ -282,6 +283,119 @@ class TestWebV2Variables(unittest.TestCase):
         # 审计日志中仍不泄露 Password 明文
         audit = self.db.query_audit(action="variables_save", room="warno-server1", limit=10)
         self.assertNotIn("Pw#12345", json.dumps(audit, ensure_ascii=False))
+        # RCON 成功生效后联动同步 store / SQLite / SSE
+        self.assertEqual(self.store.get_room_passwords().get("warno-server1"), "Pw#12345")
+        self.assertEqual(self.db.get_all_room_kv("Password").get("warno-server1"), "Pw#12345")
+        evs, _ = self.store.events_after(0)
+        self.assertTrue(any(
+            e.get("kind") == "room_password" and e.get("password") == "Pw#12345"
+            for e in evs
+        ))
+
+    def test_post_variables_password_rcon_failure_does_not_sync(self):
+        owner = self._super()
+        orig = self.ops.apply_setting
+
+        def fail_pw(room, key, value):
+            if str(key or "").lower() == "password":
+                return {"ok": False, "command": "setsvar Password [x]",
+                        "reply": "boom", "persisted": False}
+            return orig(room, key, value)
+
+        self.ops.apply_setting = fail_pw
+        st, obj = owner.req("POST", "/api/rooms/warno-server1/variables", {
+            "entries": [{"key": "Password", "value": "NoSyncPw#1"}],
+            "also_apply_rcon": True,
+        })
+        self.assertEqual(st, 200, obj)
+        self.assertEqual(obj["rcon_applied"][0]["ok"], False)
+        self.assertNotEqual(self.store.get_room_passwords().get("warno-server1"), "NoSyncPw#1")
+        self.assertNotIn("NoSyncPw#1", self.db.get_all_room_kv("Password").values())
+
+    def test_setting_and_rcon_audit_password_redaction(self):
+        owner = self._super()
+        st, obj = owner.req("POST", "/api/rooms/warno-server1/setting",
+                            {"key": "Password", "value": "AuditSecret#1"})
+        self.assertEqual(st, 200, obj)
+        st, obj = owner.req("POST", "/api/rooms/warno-server1/setting",
+                            {"key": "password", "value": ""})
+        self.assertEqual(st, 200, obj)
+        st, obj = owner.req("POST", "/api/rooms/warno-server1/rcon",
+                            {"command": "setsvar Password RconSecret#2"})
+        self.assertEqual(st, 200, obj)
+        st, obj = owner.req("POST", "/api/rooms/warno-server1/rcon",
+                            {"command": "setsvar PASSWORD lowerSecret#3"})
+        self.assertEqual(st, 200, obj)
+
+        setting_rows = self.db.query_audit(action="room_setting", room="warno-server1", limit=10)
+        self.assertTrue(setting_rows)
+        raw_setting = json.dumps(setting_rows, ensure_ascii=False)
+        self.assertNotIn("AuditSecret#1", raw_setting)
+        by_target = {}
+        for row in setting_rows:
+            by_target[row["target"]] = row
+        self.assertEqual(by_target["Password"]["detail"]["value"], "<redacted>")
+        self.assertNotIn("AuditSecret#1", by_target["Password"]["detail"]["command"])
+        self.assertIn("<redacted>", by_target["Password"]["detail"]["command"])
+        self.assertEqual(by_target["password"]["detail"]["value"], "<cleared>")
+
+        rcon_rows = self.db.query_audit(action="rcon", room="warno-server1", limit=10)
+        self.assertTrue(rcon_rows)
+        raw_rcon = json.dumps(rcon_rows, ensure_ascii=False)
+        self.assertNotIn("RconSecret#2", raw_rcon)
+        self.assertNotIn("lowerSecret#3", raw_rcon)
+        cmds = [r["detail"].get("command") for r in rcon_rows]
+        self.assertIn("setsvar Password <redacted>", cmds)
+        self.assertIn("setsvar PASSWORD <redacted>", cmds)
+
+    def test_variables_hard_limits_and_conflict_warning_over_http(self):
+        owner = self._super()
+        st, obj = owner.req("POST", "/api/rooms/warno-server1/variables", {
+            "entries": [{"key": "LoadingTimeMax", "value": "59"}],
+        })
+        self.assertEqual(st, 400, obj)
+        self.assertIn("LoadingTimeMax", obj["error"])
+        self.assertIn("60", obj["error"])
+
+        st, obj = owner.req("POST", "/api/rooms/warno-server1/variables", {
+            "entries": [
+                {"key": "ServerName", "value": "Valid Room"},
+                {"key": "LoadingTimeMax", "value": "60"},
+                {"key": "WarmupCountdown", "value": "10"},
+                {"key": "DeploiementTimeMax", "value": "10"},
+                {"key": "IncomeRate", "value": "5"},
+                {"key": "DeltaTimeCheckAutoFillAI", "value": "10"},
+                {"key": "InverseSpawnPoints", "value": "0"},
+                {"key": "MustRandomizeStartingPoints", "value": "1"},
+            ],
+        })
+        self.assertEqual(st, 200, obj)
+        self.assertFalse(any("跳过每局随机出生点" in w for w in obj.get("warnings") or []))
+
+        st, obj = owner.req("POST", "/api/rooms/warno-server1/variables", {
+            "entries": [
+                {"key": "InverseSpawnPoints", "value": "1"},
+                {"key": "MustRandomizeStartingPoints", "value": "1"},
+            ],
+        })
+        self.assertEqual(st, 200, obj)
+        warns = obj.get("warnings") or []
+        self.assertTrue(any(
+            "InverseSpawnPoints = 1" in w and "MustRandomizeStartingPoints = 1" in w
+            and "跳过" in w for w in warns
+        ), warns)
+
+    def test_safe_rcon_keys_and_rcon_policy_heads(self):
+        self.assertIn("MustRandomizeStartingPoints", W.SAFE_RCON_VARIABLE_KEYS)
+        self.assertEqual(set(R.ALLOWED_RCON_HEADS), {
+            "display_all_clients", "kick", "ban", "unban", "setsvar", "setpvar",
+        })
+        self.assertNotIn("launch", R.ALLOWED_RCON_HEADS)
+        self.assertNotIn("cancel_launch", R.ALLOWED_RCON_HEADS)
+        ok, _ = R.validate_rcon_command("launch")
+        self.assertFalse(ok)
+        ok, _ = R.validate_rcon_command("cancel_launch")
+        self.assertFalse(ok)
 
 
 class TestAgentClientBackendVariables(unittest.TestCase):
@@ -309,6 +423,48 @@ class TestAgentClientBackendVariables(unittest.TestCase):
         self.assertEqual(res["current_sha256"], "abc")
         self.assertEqual(fc.calls[0][0], "warno-server1")
         self.assertEqual(fc.calls[0][2], "0" * 64)
+
+
+class TestOpsBridgeVariableValidation(unittest.TestCase):
+    def test_eugen_hard_limits_hard_reject(self):
+        cases = [
+            ("LoadingTimeMax", ["abc", "59", "60.5", ""], ["60", "120"]),
+            ("WarmupCountdown", ["x", "9", ""], ["10", "30"]),
+            ("DeploiementTimeMax", ["x", "9"], ["10", "20"]),
+            ("IncomeRate", ["-1", "6", "2.5", "abc"], ["0", "3", "5"]),
+            ("DeltaTimeCheckAutoFillAI", ["x", "9", ""], ["10", "100"]),
+        ]
+        for key, bad_values, good_values in cases:
+            for bad in bad_values:
+                with self.assertRaises(ValueError, msg="%s=%r 应被硬拦截" % (key, bad)) as cm:
+                    O.validate_variable_entries([{"key": key, "value": bad}])
+                self.assertIn(key, str(cm.exception))
+            for good in good_values:
+                clean, _auto, _unknown, _warnings = O.validate_variable_entries(
+                    [{"key": key, "value": good}]
+                )
+                self.assertEqual(clean[0]["value"], good)
+
+    def test_inverse_spawn_points_conflict_warning(self):
+        _clean, _auto, _unknown, warns = O.validate_variable_entries([
+            {"key": "InverseSpawnPoints", "value": "1"},
+            {"key": "MustRandomizeStartingPoints", "value": "1"},
+        ])
+        self.assertTrue(any(
+            "InverseSpawnPoints = 1" in w and "MustRandomizeStartingPoints = 1" in w
+            and "跳过" in w for w in warns
+        ), warns)
+        _clean, _auto, _unknown, ok_warns = O.validate_variable_entries([
+            {"key": "InverseSpawnPoints", "value": "0"},
+            {"key": "MustRandomizeStartingPoints", "value": "1"},
+        ])
+        self.assertFalse(any("跳过每局随机出生点" in w for w in ok_warns))
+
+    def test_demo_default_combat_rule_and_map(self):
+        ops = O.DemoOpsBackend()
+        vmap = {e["key"]: e["value"] for e in ops._demo_vars_for("warno-server1")}
+        self.assertEqual(vmap.get("CombatRule"), "2")
+        self.assertEqual(vmap.get("Map"), "_3x3_Airport_10vs10_CONQ")
 
 
 if __name__ == "__main__":

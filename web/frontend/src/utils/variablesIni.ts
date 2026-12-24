@@ -4,6 +4,22 @@ import type { VariableEntry } from "../types";
 export const VARIABLE_KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 export const VARIABLE_MAX_ENTRIES = 200;
 
+/** Eugen 服务端 5 条硬下限 / 硬范围（与 agent/warno_agent.py & web/ops_bridge.py 一致） */
+export const EUGEN_HARD_LIMITS: Array<{
+  key: string;
+  min: number;
+  max: number | null;
+  desc: string;
+}> = [
+  { key: "LoadingTimeMax", min: 60, max: null, desc: ">= 60" },
+  { key: "WarmupCountdown", min: 10, max: null, desc: ">= 10" },
+  { key: "DeploiementTimeMax", min: 10, max: null, desc: ">= 10" },
+  { key: "IncomeRate", min: 0, max: 5, desc: "0..5" },
+  { key: "DeltaTimeCheckAutoFillAI", min: 10, max: null, desc: ">= 10" },
+];
+
+const STRICT_INT_RE = /^[+-]?\d+$/;
+
 /** 后端 KNOWN_SERVER_VARS 的前端兜底副本（接口返回 known_vars 时优先用接口值） */
 export const KNOWN_SERVER_VARS: string[] = [
   "ServerName",
@@ -179,6 +195,29 @@ export function validateVariableEntriesDraft(
       });
     }
 
+    const hardLimit = EUGEN_HARD_LIMITS.find((l) => l.key === rawKey);
+    if (hardLimit) {
+      const trimmed = rawVal.trim();
+      if (!STRICT_INT_RE.test(trimmed)) {
+        errors.push({
+          index: idx,
+          key: rawKey,
+          field: "value",
+          message: `${hardLimit.key} 必须是整数且允许范围 ${hardLimit.desc}（收到: ${rawVal}）`,
+        });
+      } else {
+        const iv = Number(trimmed);
+        if (iv < hardLimit.min || (hardLimit.max != null && iv > hardLimit.max)) {
+          errors.push({
+            index: idx,
+            key: rawKey,
+            field: "value",
+            message: `${hardLimit.key} 超出允许范围 ${hardLimit.desc}（收到: ${rawVal}）`,
+          });
+        }
+      }
+    }
+
     if (rawKey && willAutoQuoteValue(rawVal) && !autoQuoteKeys.includes(rawKey)) {
       autoQuoteKeys.push(rawKey);
     }
@@ -195,6 +234,14 @@ export function validateVariableEntriesDraft(
       warnings.push("MapRotationType=0（关闭轮换）但未设置 Map，重启后房间初始地图可能为空");
     }
   }
+  if (
+    String(kv.get("InverseSpawnPoints") ?? "").trim() === "1" &&
+    String(kv.get("MustRandomizeStartingPoints") ?? "").trim() === "1"
+  ) {
+    warnings.push(
+      "InverseSpawnPoints = 1 与 MustRandomizeStartingPoints = 1 同时设置：InverseSpawnPoints = 1 会跳过每局随机出生点，建议设 InverseSpawnPoints = 0"
+    );
+  }
 
   return {
     ok: errors.length === 0,
@@ -208,7 +255,7 @@ export function validateVariableEntriesDraft(
   };
 }
 
-export type VariablePresetKey = "no_ai" | "lock_current_map" | "seq_rotation" | "std_10v10";
+export type VariablePresetKey = "no_ai" | "lock_current_map" | "seq_rotation" | "std_10v10" | "random_spawn";
 
 export interface VariablePresetDef {
   key: VariablePresetKey;
@@ -247,7 +294,7 @@ export const VARIABLE_PRESETS: VariablePresetDef[] = [
   {
     key: "std_10v10",
     label: "10v10 征服标准",
-    description: "20 人征服标准规则",
+    description: "20 人征服标准规则（IncomeRate=2，0.75x 低收入）",
     entries: [
       { key: "NbMaxPlayer", value: "20" },
       { key: "NbMinPlayer", value: "20" },
@@ -260,9 +307,22 @@ export const VARIABLE_PRESETS: VariablePresetDef[] = [
       { key: "ScoreLimit", value: "2500" },
       { key: "IncomeRate", value: "2" },
       { key: "Upkeep", value: "0" },
+      { key: "LoadingTimeMax", value: "120" },
       { key: "AutoFillAI", value: "0" },
       { key: "NbIA", value: "0" },
       { key: "CoopVsAI", value: "0" },
+      { key: "InverseSpawnPoints", value: "0" },
+      { key: "MustRandomizeStartingPoints", value: "1" },
+    ],
+  },
+  {
+    key: "random_spawn",
+    label: "每局随机出生点",
+    description:
+      "InverseSpawnPoints=0 + MustRandomizeStartingPoints=1，配合服务端动态种子实现每局随机红蓝出生点",
+    entries: [
+      { key: "InverseSpawnPoints", value: "0" },
+      { key: "MustRandomizeStartingPoints", value: "1" },
     ],
   },
 ];

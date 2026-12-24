@@ -1,6 +1,10 @@
 import { computed, reactive, ref } from "vue";
 import { api, setUnauthorizedHandler } from "../api";
 import { allRooms, applyEvent, fromSnapshot, onlineTotal, type State } from "../model";
+import {
+  applyRoomPasswordUpdate,
+  normalizeRoomPasswords,
+} from "../utils/roomPassword";
 import type {
   DivisionSummary,
   Ev,
@@ -251,7 +255,7 @@ async function fetchSnapshot() {
   const res = await api.hello();
   serverVersion.value = res.version || "0.2.0";
   maps.value = res.maps || {};
-  roomPasswords.value = res.room_passwords || {};
+  roomPasswords.value = normalizeRoomPasswords(res.room_passwords);
   imageBaseUrl.value = (res as any).image_base_url || "";
   state.value = { ...fromSnapshot(res.snapshot), log: state.value.log };
   if (!selectedRoomId.value) {
@@ -261,12 +265,12 @@ async function fetchSnapshot() {
   lastHeartbeatAt.value = Date.now();
 }
 
-function setLocalRoomPassword(room: string, pw: string) {
-  const next = { ...roomPasswords.value };
-  const clean = (pw || "").trim();
-  if (clean) next[room] = clean;
-  else delete next[room];
-  roomPasswords.value = next;
+function setLocalRoomPassword(room: string, pw: string, container?: string) {
+  roomPasswords.value = applyRoomPasswordUpdate(roomPasswords.value, {
+    roomKey: room,
+    container,
+    password: pw,
+  });
 }
 
 function appendRoomRconLog(item: RoomRconItem) {
@@ -324,8 +328,15 @@ function resetSessionState() {
 }
 
 function applyEventSideEffects(ev: Ev) {
-  if (ev.kind === "room_password" && ev.room) {
-    setLocalRoomPassword(ev.room, ev.password || "");
+  if (ev.kind === "snapshot" && ev.room_passwords !== undefined) {
+    roomPasswords.value = normalizeRoomPasswords(ev.room_passwords);
+  }
+  if (ev.kind === "room_password" && (ev.room_id || ev.room)) {
+    setLocalRoomPassword(
+      ev.room_id || ev.room || "",
+      ev.password || "",
+      ev.room_id ? ev.room : undefined
+    );
   }
   if (ev.kind === "rcon_log") {
     appendRoomRconLog({
@@ -375,6 +386,9 @@ function startPollingFallback() {
       lastHeartbeatAt.value = Date.now();
       if (res.snapshot) {
         state.value = { ...fromSnapshot(res.snapshot), log: state.value.log };
+        if (res.room_passwords !== undefined) {
+          roomPasswords.value = normalizeRoomPasswords(res.room_passwords);
+        }
       } else if (Array.isArray(res.events)) {
         for (const ev of res.events) {
           if (!ev) continue;

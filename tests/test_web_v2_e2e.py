@@ -1056,6 +1056,67 @@ class TestWebV2EndToEnd(unittest.TestCase):
         finally:
             self.httpd.RequestHandlerClass.ops = self.ops
 
+    def test_poll_snapshot_room_passwords_and_role_visibility(self):
+        self.store.set_room_password("warno-server1", "P1")
+        self.store.set_room_password("warno-server2", "P2")
+        users = [
+            ("b1_v", "viewer", ["warno-server1"], "Viewer#1"),
+            ("b1_m", "moderator", ["warno-server1"], "Moder#12"),
+            ("b1_a", "admin", ["warno-server1", "warno-server2"], "Admin#123"),
+        ]
+        for username, role, allowed, pw in users:
+            self.db.create_user(username, pw, role=role, allowed_rooms=allowed)
+
+        clients = {}
+        for username, role, allowed, pw in users:
+            c = _Client(self.port)
+            st, _, _ = c.req("POST", "/api/auth/login",
+                             {"username": username, "password": pw})
+            self.assertEqual(st, 200, username)
+            clients[username] = c
+        owner = _Client(self.port)
+        st, _, _ = owner.req("POST", "/api/auth/login",
+                             {"username": "2779304136", "password": "OwnerSecret#1"})
+        self.assertEqual(st, 200)
+        anon = _Client(self.port)
+        self.assertEqual(anon.req("GET", "/api/hello")[0], 401)
+        self.assertEqual(anon.req("GET", "/api/poll?since=999999")[0], 401)
+
+        expect = {
+            "b1_v": {"warno-server1": "P1"},
+            "b1_m": {"warno-server1": "P1"},
+            "b1_a": {"warno-server1": "P1", "warno-server2": "P2"},
+        }
+        for uname, expected in expect.items():
+            st, _, hello = clients[uname].req("GET", "/api/hello")
+            self.assertEqual(st, 200)
+            self.assertEqual(hello.get("room_passwords"), expected, uname)
+            st, _, poll = clients[uname].req("GET", "/api/poll?since=999999")
+            self.assertEqual(st, 200)
+            self.assertIn("snapshot", poll)
+            self.assertEqual(poll.get("room_passwords"), expected, uname)
+        st, _, hello_owner = owner.req("GET", "/api/hello")
+        self.assertEqual(st, 200)
+        self.assertEqual(hello_owner.get("room_passwords"),
+                         {"warno-server1": "P1", "warno-server2": "P2"})
+
+        # 房密变更 SSE 事件：所有已登录角色按 allowed_rooms 过滤可见
+        st, _, _ = owner.req("POST", "/api/rooms/warno-server1/setting",
+                             {"key": "Password", "value": "P1New"})
+        self.assertEqual(st, 200)
+        st, _, _ = owner.req("POST", "/api/rooms/warno-server2/setting",
+                             {"key": "Password", "value": "P2New"})
+        self.assertEqual(st, 200)
+        st, _, vpoll = clients["b1_v"].req("GET", "/api/poll?since=0")
+        self.assertEqual(st, 200)
+        pw_events = [e for e in vpoll.get("events") or [] if e.get("kind") == "room_password"]
+        self.assertTrue(any(
+            e.get("password") == "P1New" and
+            (e.get("room_id") == "VPS1/warno-server1" or e.get("room") == "warno-server1")
+            for e in pw_events
+        ), pw_events)
+        self.assertFalse(any(e.get("password") == "P2New" for e in pw_events))
+
 
 if __name__ == "__main__":
     unittest.main()

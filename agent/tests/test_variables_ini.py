@@ -224,6 +224,67 @@ class TestVariablesIni(unittest.TestCase):
                       if n.startswith("variables.ini.bak-"))
         self.assertEqual(len(baks), 10)
 
+    def test_eugen_hard_limits_reject_non_int_and_out_of_range(self):
+        self._write("ServerName = Old\n")
+        bad_cases = [
+            ("LoadingTimeMax", "59"),
+            ("LoadingTimeMax", "abc"),
+            ("WarmupCountdown", "9"),
+            ("DeploiementTimeMax", "9"),
+            ("IncomeRate", "-1"),
+            ("IncomeRate", "6"),
+            ("IncomeRate", "2.5"),
+            ("DeltaTimeCheckAutoFillAI", "9"),
+        ]
+        for key, val in bad_cases:
+            with self.subTest(key=key, val=val):
+                code, obj = self._req("POST", "/variables", {
+                    "room": "warno-server1",
+                    "entries": [{"key": key, "value": val}],
+                })
+                self.assertEqual(code, 400, obj)
+                self.assertFalse(obj["ok"])
+                self.assertIn(key, obj["error"])
+                self.assertIn("整数", obj["error"])
+        with open(self.ini_path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "ServerName = Old\n")
+
+    def test_eugen_hard_limits_accept_boundaries(self):
+        self._write("ServerName = Old\n")
+        for income in ("0", "5"):
+            with self.subTest(income=income):
+                res = A.op_set_variables(
+                    "warno-server1",
+                    [
+                        {"key": "LoadingTimeMax", "value": "60"},
+                        {"key": "WarmupCountdown", "value": "10"},
+                        {"key": "DeploiementTimeMax", "value": "10"},
+                        {"key": "IncomeRate", "value": income},
+                        {"key": "DeltaTimeCheckAutoFillAI", "value": "10"},
+                    ],
+                    QuietHandler.states,
+                )
+                self.assertTrue(res["ok"], res)
+
+    def test_eugen_hard_limit_error_mentions_range(self):
+        with self.assertRaises(ValueError) as ctx:
+            A.op_set_variables(
+                "warno-server1",
+                [{"key": "LoadingTimeMax", "value": "30"}],
+                QuietHandler.states,
+            )
+        self.assertIn("LoadingTimeMax", str(ctx.exception))
+        self.assertIn("60", str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx2:
+            A.op_set_variables(
+                "warno-server1",
+                [{"key": "IncomeRate", "value": "6"}],
+                QuietHandler.states,
+            )
+        self.assertIn("IncomeRate", str(ctx2.exception))
+        self.assertIn("0", str(ctx2.exception))
+        self.assertIn("5", str(ctx2.exception))
+
     def test_post_vars_still_410_bug022(self):
         code, obj = self._req("POST", "/vars", {"room": "warno-server1", "entries": {"A": "b"}})
         self.assertEqual(code, 410)

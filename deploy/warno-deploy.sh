@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# WARNO 通用一键开服脚本 v0.4.1（Debian / Ubuntu，含 NAT 云主机）
+# WARNO 通用一键开服脚本 v0.4.2（Debian / Ubuntu，含 NAT 云主机）
 #
 # 子命令：
 #   check     只读体检（红绿灯报告）
@@ -26,10 +26,12 @@
 #   9. v0.4.1 防呆：ServerName 含 = 或双引号时自动套双引号并转义内部引号；
 #      新建 variables.ini 显式关闭 AI（AutoFillAI/NbIA/CoopVsAI=0）；
 #      支持 LOCK_MAP（新建房间固定单图：MapRotationType=0 + Map= + 单行 maps.txt）。
+#  10. v0.4.2：新建 variables.ini 默认加入 LoadingTimeMax = 120、
+#      InverseSpawnPoints = 0、MustRandomizeStartingPoints = 1（已有文件绝不覆盖）。
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="0.4.1"
+VERSION="0.4.2"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 IMAGE="${IMAGE:-eugensystems/warno:latest}"
@@ -90,7 +92,7 @@ die()  { err "$*"; exit 1; }
 
 usage() {
   cat <<'EOF'
-WARNO 通用一键开服脚本 v0.4.1
+WARNO 通用一键开服脚本 v0.4.2
 
 用法：
   sudo bash deploy/warno-deploy.sh [子命令] [--dry-run] [--yes]
@@ -584,9 +586,9 @@ seed_room_settings() {
     local vars_content server_name_value
     server_name_value="$(quote_ini_value "$room_name")"
     if [ -n "$LOCK_MAP" ]; then
-      printf -v vars_content 'ServerName = %s\nNbMaxPlayer = 20\nMaxTeamSize = 10\nNbMinPlayer = 1\nGameType = 0\nAutoFillAI = 0\nNbIA = 0\nCoopVsAI = 0\nMapRotationType = 0\nMap = %s\n' "$server_name_value" "$LOCK_MAP"
+      printf -v vars_content 'ServerName = %s\nNbMaxPlayer = 20\nMaxTeamSize = 10\nNbMinPlayer = 1\nGameType = 0\nAutoFillAI = 0\nNbIA = 0\nCoopVsAI = 0\nMapRotationType = 0\nMap = %s\nLoadingTimeMax = 120\nInverseSpawnPoints = 0\nMustRandomizeStartingPoints = 1\n' "$server_name_value" "$LOCK_MAP"
     else
-      printf -v vars_content 'ServerName = %s\nNbMaxPlayer = 20\nMaxTeamSize = 10\nNbMinPlayer = 1\nGameType = 0\nAutoFillAI = 0\nNbIA = 0\nCoopVsAI = 0\nMapRotationType = 1\n' "$server_name_value"
+      printf -v vars_content 'ServerName = %s\nNbMaxPlayer = 20\nMaxTeamSize = 10\nNbMinPlayer = 1\nGameType = 0\nAutoFillAI = 0\nNbIA = 0\nCoopVsAI = 0\nMapRotationType = 1\nLoadingTimeMax = 120\nInverseSpawnPoints = 0\nMustRandomizeStartingPoints = 1\n' "$server_name_value"
     fi
     write_file_if_missing "$vars" "$vars_content" 644 || true
   fi

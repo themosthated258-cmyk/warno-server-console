@@ -64,8 +64,22 @@ SAFE_RCON_VARIABLE_KEYS = frozenset({
     "InitMoney", "IncomeRate", "Upkeep", "TimeLimit", "ScoreLimit",
     "WarmupCountdown", "LoadingTimeMax", "DeploiementTimeMax",
     "DebriefingTimeMax", "AllowObservers", "ObserverDelay",
-    "MapRotationType", "InverseSpawnPoints", "Password",
+    "MapRotationType", "InverseSpawnPoints", "MustRandomizeStartingPoints", "Password",
 })
+
+_RCON_PASSWORD_CMD_RE = re.compile(r"(?i)^(\s*setsvar\s+password)(?:\s+(.+?))?\s*$")
+
+
+def _redact_rcon_password_command(cmd):
+    """审计日志脱敏：把 setsvar Password ... 的密码值替换为 <redacted>。"""
+    s = str(cmd or "")
+    m = _RCON_PASSWORD_CMD_RE.match(s)
+    if not m:
+        return s
+    head = m.group(1).strip()
+    if m.group(2) and m.group(2).strip():
+        return "%s <redacted>" % head
+    return head
 
 
 def _mask_variable_entries_for_audit(entries):
@@ -113,6 +127,58 @@ def _agent_version_warning(agent_version):
     return ""
 
 
+def _strip_password_plain_deep(obj):
+    if isinstance(obj, dict):
+        return {
+            k: _strip_password_plain_deep(v)
+            for k, v in obj.items()
+            if str(k) != "password_plain"
+        }
+    if isinstance(obj, list):
+        return [_strip_password_plain_deep(x) for x in obj]
+    return obj
+
+
+def _extract_password_plain(room):
+    """从房间状态中提取 (是否包含 password_plain 字段, 明文值)。"""
+    if not isinstance(room, dict):
+        return False, ""
+    if "password_plain" in room:
+        v = room.get("password_plain")
+        return True, "" if v is None else str(v).strip()
+    srv = room.get("server")
+    if isinstance(srv, dict) and "password_plain" in srv:
+        v = srv.get("password_plain")
+        return True, "" if v is None else str(v).strip()
+    return False, ""
+
+
+def _project_room(room):
+    """公开输出投影：剥离 password_plain，仅保留 password_set 与脱敏 Password 占位。"""
+    if not isinstance(room, dict):
+        return room
+    raw_plain = str(room.get("password_plain") or "").strip()
+    out = _strip_password_plain_deep(room)
+    settings = out.get("settings")
+    pw_set = bool(out.get("password_set")) or bool(raw_plain)
+    if isinstance(settings, dict):
+        for pk in ("Password", "password"):
+            if str(settings.get(pk) or "").strip() not in ("", "已设置"):
+                pw_set = True
+                break
+        safe = {}
+        for k, v in settings.items():
+            if str(k).strip().lower() in ("password", "password_plain"):
+                continue
+            safe[str(k)] = v
+        safe["Password"] = "已设置" if pw_set else ""
+        out["settings"] = safe
+        out["password_set"] = pw_set
+    elif ("password_set" in room) or raw_plain:
+        out["password_set"] = pw_set
+    return out
+
+
 def public_room(raw, site, site_name=None):
     """把采集器的房间详情整理成给浏览器看的那一份。
 
@@ -153,12 +219,19 @@ def public_room(raw, site, site_name=None):
             "hits": p.get("hits"),
         })
     # BUG-037：把房间实时参数（variables.ini + RCON 实时值）下发给前端，
-    # 房密一律不外泄明文，只给一个布尔 password_set。
+    # 房密一律不外泄明文，只给布尔 password_set 与「已设置」占位。
+    password_plain = str(server.get("password_plain") or raw.get("password_plain") or "").strip()
+    password_set = (
+        bool(server.get("password_set"))
+        or bool(password_plain)
+        or bool(str(settings.get("Password") or "").strip())
+    )
     safe_settings = {}
     for k, v in (settings or {}).items():
-        if str(k).strip().lower() == "password":
+        if str(k).strip().lower() in ("password", "password_plain"):
             continue
         safe_settings[str(k)] = v
+    safe_settings["Password"] = "已设置" if password_set else ""
     # BUG-042：把服务器真实 maps.ini 轮换池下发给前端。之前前端自己维护
     # 一份永远从 [] 开始的 rotationPool，界面上永远显示 0 张。
     rotation = []
@@ -184,7 +257,7 @@ def public_room(raw, site, site_name=None):
         "updated_at": time.time(),
         "players": players,
         "settings": safe_settings,
-        "password_set": bool(server.get("password_set")),
+        "password_set": password_set,
         "boot_count": _int(server.get("boot_count"), 0),
         "rotation": rotation,
         "rotation_source": str(server.get("rotation_source") or "log"),
@@ -219,30 +292,159 @@ def _allow_room(room_name, allowed_rooms):
 class Store(object):
     """保存最新一份房间数据，以及带序号的变更记录。线程安全。"""
 
-    def __init__(self, ring_size=RING_SIZE, rich_events=False, auth_db=None):
+    def __init__(self, ring_size=RING_SIZE, rich_events=False, auth_db=None, expected_sites=None):
         self.ring_size = ring_size
         self.rich_events = bool(rich_events)
         self.auth_db = auth_db
+        self.expected_sites = {str(s) for s in expected_sites if s} if expected_sites else None
         self.events = deque(maxlen=ring_size)
         self.seq = 0
         self.sites = {}        # 服务器名 -> {容器名: 房间}
         self.status = {}       # 服务器名 -> 取数情况
         self.updated_at = None
         self.data_version = "v1"
-        self.room_passwords = {}  # 容器名 -> 明文房间密码（仅认证会话可见）
+        self.room_passwords = {}  # room_id -> 明文房间密码（仅认证会话可见）
         self.original_names = {}  # pid -> 首次见到的原始昵称
         self.steam_ids = {}       # pid -> Steam64
         self.rcon_recent = {}     # 房间 -> deque(maxlen=120)，最近原始 RCON 指令
         self._rcon_seq = 0
+        self._sites_sig = None
         self.cond = threading.Condition()
+
+    def _sites_ready_for_bare_migration_locked(self, sites_map):
+        if not self.expected_sites:
+            return True
+        return self.expected_sites.issubset(set(sites_map.keys()))
+
+    def _canonical_room_key_locked(self, room, sites_map=None):
+        """把 room key 规范化为 canonical room_id（始终优先保留 site/container）。
+
+        - 显式带 site/ 的键绝不降级成裸容器名（避免多节点启动竞态下把 VPS1/xxx 剥成 xxx）。
+        - 裸容器名仅在所有预期站点均已就位且能唯一映射到单个 site/container 时升级。
+        """
+        rm = str(room or "").strip()
+        if not rm:
+            return ""
+        if "/" in rm:
+            return rm
+        sites_map = self.sites if sites_map is None else sites_map
+        if len(sites_map) > 1 and self._sites_ready_for_bare_migration_locked(sites_map):
+            cands = [
+                "%s/%s" % (s, rm)
+                for s, rooms in sites_map.items()
+                if rm in rooms
+            ]
+            if len(cands) == 1:
+                return cands[0]
+        return rm
+
+    def canonical_room_key(self, room):
+        with self.cond:
+            return self._canonical_room_key_locked(room)
+
+    def _room_password_candidate_keys_locked(self, site, container, sites_map=None):
+        sites_map = self.sites if sites_map is None else sites_map
+        rid = "%s/%s" % (site, container)
+        canonical = self._canonical_room_key_locked(rid, sites_map)
+        keys = []
+        for k in (canonical, rid, str(container)):
+            if k and k not in keys:
+                keys.append(k)
+        return canonical, keys
+
+    def _write_room_password_locked(self, canonical, password):
+        pw = "" if password is None else str(password).strip()
+        if pw:
+            self.room_passwords[canonical] = pw
+        else:
+            self.room_passwords.pop(canonical, None)
+        if self.auth_db is not None:
+            try:
+                self.auth_db.set_room_kv(canonical, "Password", pw)
+            except Exception:
+                pass
+
+    def _sync_room_password_locked(self, site, container, password_plain, sites_map=None):
+        """同步某房间最新明文密码，返回 (changed, canonical_key, password)。"""
+        pw = "" if password_plain is None else str(password_plain).strip()
+        canonical, keys = self._room_password_candidate_keys_locked(
+            site, container, sites_map=sites_map
+        )
+        cur_pw = ""
+        found_keys = []
+        for k in keys:
+            if k in self.room_passwords:
+                if not found_keys:
+                    cur_pw = str(self.room_passwords.get(k) or "")
+                found_keys.append(k)
+        key_changed = False
+        if pw:
+            if canonical not in self.room_passwords:
+                key_changed = True
+            if any(k != canonical for k in found_keys):
+                key_changed = True
+        elif found_keys:
+            key_changed = True
+        value_changed = (cur_pw != pw)
+        if not value_changed and not key_changed:
+            return False, canonical, pw
+        for k in keys:
+            if k == canonical:
+                continue
+            if k in self.room_passwords:
+                self.room_passwords.pop(k, None)
+                if self.auth_db is not None:
+                    try:
+                        self.auth_db.set_room_kv(k, "Password", "")
+                    except Exception:
+                        pass
+        self._write_room_password_locked(canonical, pw)
+        return True, canonical, pw
+
+    def _migrate_legacy_room_keys_locked(self, sites_map=None, scan_db=False):
+        """把可唯一映射的历史裸容器名 key 迁移到 canonical key 并清理旧 key。"""
+        sites_map = self.sites if sites_map is None else sites_map
+        if not sites_map or not self._sites_ready_for_bare_migration_locked(sites_map):
+            return
+        if scan_db and self.auth_db is not None:
+            try:
+                db_map = self.auth_db.get_all_room_kv("Password") or {}
+            except Exception:
+                db_map = {}
+            for k, v in db_map.items():
+                if v and k not in self.room_passwords:
+                    self.room_passwords[k] = v
+        for old_key in list(self.room_passwords.keys()):
+            new_key = self._canonical_room_key_locked(old_key, sites_map)
+            if not new_key or new_key == old_key:
+                continue
+            old_val = self.room_passwords.get(old_key)
+            if old_val and new_key not in self.room_passwords:
+                self.room_passwords[new_key] = old_val
+                if self.auth_db is not None:
+                    try:
+                        self.auth_db.set_room_kv(new_key, "Password", old_val)
+                    except Exception:
+                        pass
+            self.room_passwords.pop(old_key, None)
+            if self.auth_db is not None:
+                try:
+                    self.auth_db.set_room_kv(old_key, "Password", "")
+                except Exception:
+                    pass
+
+    def migrate_legacy_room_keys(self, sites_map=None, scan_db=True):
+        with self.cond:
+            self._migrate_legacy_room_keys_locked(sites_map, scan_db=scan_db)
 
     def set_room_password(self, room, password):
         with self.cond:
+            rm = self._canonical_room_key_locked(room)
             pw = "" if password is None else str(password).strip()
             if pw:
-                self.room_passwords[str(room)] = pw
+                self.room_passwords[rm] = pw
             else:
-                self.room_passwords.pop(str(room), None)
+                self.room_passwords.pop(rm, None)
 
     def get_room_passwords(self, allowed_rooms=None):
         with self.cond:
@@ -297,22 +499,15 @@ class Store(object):
                 self.cond.notify_all()
             return item
 
-    def clear_password_after_boot(self, site, container):
-        """BUG-037：检测到房间重启（boot_count 增长）后，网页侧房密缓存必须清掉。
-
-        游戏服重启后一律按 variables.ini 重新初始化，RCON 改过的房密不再有效。
-        """
-        rid = "%s/%s" % (site, container)
-        if rid not in self.room_passwords:
-            return
-        self.set_room_password(rid, "")
-        if self.auth_db is not None:
-            try:
-                self.auth_db.set_room_kv(rid, "Password", "")
-            except Exception:
-                pass
-        if self.rich_events:
-            self.emit_custom("room_password", room=rid, password="")
+    def clear_password_after_boot(self, site, container, password_plain=None):
+        """重启后与采集器最新上报的 password_plain 同步（无默认密码则清空）。"""
+        with self.cond:
+            changed, canonical, pw = self._sync_room_password_locked(
+                site, container, "" if password_plain is None else password_plain
+            )
+        if changed and self.rich_events:
+            self.emit_custom("room_password", room=canonical, password=pw)
+        return changed
 
     def apply_site(self, site, rooms, st_obj=None):
         """只刷新一个站点的房间（独立轮询线程用），其他站点原样保留。"""
@@ -394,6 +589,15 @@ class Store(object):
                 self.events.append(event)
                 out.append(event)
 
+            new_sig = tuple(sorted(
+                (s, tuple(sorted(rooms.keys()))) for s, rooms in new.items()
+            ))
+            if new_sig != getattr(self, "_sites_sig", None):
+                self._sites_sig = new_sig
+                self._migrate_legacy_room_keys_locked(
+                    new, scan_db=(self.auth_db is not None)
+                )
+
             for site in sorted(set(self.sites) | set(new)):
                 old_rooms = self.sites.get(site, {})
                 new_rooms = new.get(site, {})
@@ -403,7 +607,22 @@ class Store(object):
                     for container in sorted(new_rooms):
                         if container not in old_rooms:
                             emit("room_upsert", site=site, room=container,
-                                 room_data=new_rooms[container])
+                                 room_data=_project_room(new_rooms[container]))
+
+                # 首次收到/动态新增的房间：若带 password_plain 也同步房密
+                for container in sorted(new_rooms):
+                    if container in old_rooms:
+                        continue
+                    cur = new_rooms[container]
+                    has_plain, plain_val = _extract_password_plain(cur)
+                    if not has_plain:
+                        continue
+                    changed, pkey, ppw = self._sync_room_password_locked(
+                        site, container, plain_val, sites_map=new
+                    )
+                    if changed:
+                        emit("room_password", site=site, room=container,
+                             password=ppw)
 
                 for container in sorted(old_rooms):
                     old = old_rooms[container]
@@ -417,9 +636,27 @@ class Store(object):
                         continue
                     if old["map"] != cur["map"]:
                         emit("map", site=site, room=container, frm=old["map"], to=cur["map"])
-                    # BUG-037：外部/看门狗重启也会让游戏服按 variables.ini 重置参数
-                    if _int(old.get("boot_count"), 0) < _int(cur.get("boot_count"), 0):
-                        self.clear_password_after_boot(site, container)
+                    # 采集器上报的 password_plain 全通道同步；重启后按最新上报值同步
+                    boot_grew = (
+                        _int(old.get("boot_count"), 0) < _int(cur.get("boot_count"), 0)
+                    )
+                    has_plain, plain_val = _extract_password_plain(cur)
+                    if boot_grew:
+                        changed, pkey, ppw = self._sync_room_password_locked(
+                            site, container,
+                            plain_val if has_plain else "",
+                            sites_map=new,
+                        )
+                        if changed:
+                            emit("room_password", site=site, room=container,
+                                 password=ppw)
+                    elif has_plain:
+                        changed, pkey, ppw = self._sync_room_password_locked(
+                            site, container, plain_val, sites_map=new
+                        )
+                        if changed:
+                            emit("room_password", site=site, room=container,
+                                 password=ppw)
                     if old["phase"] != cur["phase"]:
                         emit("phase", site=site, room=container, frm=old["phase"], to=cur["phase"])
                     if self.rich_events and (
@@ -470,7 +707,7 @@ class Store(object):
             filtered_sites = {}
             for name, rooms in self.sites.items():
                 filtered_sites[name] = [
-                    rooms[c] for c in sorted(rooms)
+                    _project_room(rooms[c]) for c in sorted(rooms)
                     if _allow_room("%s/%s" % (name, c), allowed_rooms)
                 ]
             return {
@@ -765,7 +1002,12 @@ class Handler(BaseHTTPRequestHandler):
             if complete:
                 return self._json({"ok": True, "events": events, "last_seq": locked_seq}, user=user)
             snap = self.store.snapshot(allowed_rooms=rooms_scope)
-            return self._json({"ok": True, "snapshot": snap, "last_seq": snap["seq"]}, user=user)
+            resp = {"ok": True, "snapshot": snap, "last_seq": snap["seq"]}
+            if user is not None:
+                resp["room_passwords"] = self.store.get_room_passwords(
+                    allowed_rooms=rooms_scope
+                )
+            return self._json(resp, user=user)
 
         if path == "/api/events":
             user, err = self._require_auth("view")
@@ -1693,6 +1935,40 @@ class Handler(BaseHTTPRequestHandler):
                         })
                     res["rcon_applied"] = rcon_applied
                     res["rcon_applied_keys"] = [x["key"] for x in rcon_applied]
+                    # Password 通过 RCON 成功生效时，联动同步房密缓存、SQLite 与 SSE
+                    pw_entry = None
+                    for e in clean_entries:
+                        if str(e.get("key") or "").lower() == "password":
+                            pw_entry = e
+                            break
+                    if pw_entry is not None:
+                        norm_pw = _ops_bridge.normalize_variable_value(pw_entry["value"])
+                        applied_entry = None
+                        for x in rcon_applied:
+                            if str(x.get("key") or "").lower() == "password":
+                                applied_entry = x
+                                break
+                        should_sync = False
+                        if applied_entry is not None:
+                            should_sync = bool(applied_entry.get("ok"))
+                        else:
+                            # 与旧值相同被跳过也算已生效
+                            should_sync = (
+                                old_map.get(pw_entry["key"]) == norm_pw
+                            )
+                        if should_sync:
+                            rid = self.store.canonical_room_key(room)
+                            self.store.set_room_password(rid, norm_pw)
+                            if self.auth_db:
+                                try:
+                                    self.auth_db.set_room_kv(rid, "Password", norm_pw)
+                                except Exception:
+                                    pass
+                            if self.store.rich_events:
+                                self.store.emit_custom(
+                                    "room_password", room=rid, password=norm_pw
+                                )
+                            res["room_password"] = norm_pw
 
                 _audit("variables_save",
                        detail={
@@ -1716,17 +1992,25 @@ class Handler(BaseHTTPRequestHandler):
                 val = body.get("value")
                 res = self.ops.apply_setting(room, key, val)
                 _rcon_log(room, res["command"], res["reply"], res["ok"])
+                is_password = str(key or "").strip().lower() == "password"
+                if is_password:
+                    audit_val = "<redacted>" if str(val or "").strip() else "<cleared>"
+                    audit_cmd = _redact_rcon_password_command(res.get("command") or "")
+                else:
+                    audit_val = val
+                    audit_cmd = res.get("command")
                 _audit("room_setting", target=str(key or ""),
-                       detail={"key": key, "value": val, "command": res["command"]},
+                       detail={"key": key, "value": audit_val, "command": audit_cmd},
                        ok=res["ok"], result=res["reply"])
-                if res["ok"] and str(key or "").strip().lower() == "password":
+                if res["ok"] and is_password:
                     pw_clean = "" if val is None else str(val).strip()
-                    self.store.set_room_password(room, pw_clean)
+                    rid = self.store.canonical_room_key(room)
+                    self.store.set_room_password(rid, pw_clean)
                     if self.auth_db:
-                        self.auth_db.set_room_kv(room, "Password", pw_clean)
+                        self.auth_db.set_room_kv(rid, "Password", pw_clean)
                     res["room_password"] = pw_clean
                     if self.store.rich_events:
-                        self.store.emit_custom("room_password", room=room, password=pw_clean)
+                        self.store.emit_custom("room_password", room=rid, password=pw_clean)
                 self._poke_room(room)
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
@@ -1735,14 +2019,18 @@ class Handler(BaseHTTPRequestHandler):
                 _audit("restart", detail=res, ok=bool(res.get("ok")))
                 # BUG-037：重启后游戏服按 variables.ini 重新初始化，网页侧的房密缓存必须一起清掉
                 if res.get("ok"):
-                    self.store.set_room_password(room, "")
+                    rid = self.store.canonical_room_key(room)
+                    self.store.set_room_password(rid, "")
+                    if rid != room:
+                        self.store.set_room_password(room, "")
                     if self.auth_db:
-                        try:
-                            self.auth_db.set_room_kv(room, "Password", "")
-                        except Exception:
-                            pass
+                        for rm_key in {rid, room}:
+                            try:
+                                self.auth_db.set_room_kv(rm_key, "Password", "")
+                            except Exception:
+                                pass
                     if self.store.rich_events:
-                        self.store.emit_custom("room_password", room=room, password="")
+                        self.store.emit_custom("room_password", room=rid, password="")
                 self._poke_room(room)
                 return self._json(res, 200 if res.get("ok") else 502, user=user)
 
@@ -1791,7 +2079,7 @@ class Handler(BaseHTTPRequestHandler):
                 cmd = body.get("command")
                 res = self.ops.raw_rcon(room, cmd)
                 _rcon_log(room, res["command"], res["reply"], res["ok"], source="console")
-                _audit("rcon", detail={"command": res["command"]},
+                _audit("rcon", detail={"command": _redact_rcon_password_command(res["command"])},
                        ok=res["ok"], result=res["reply"])
                 if res["ok"]:
                     m = re.match(r"(?i)^setsvar\s+password(?:\s+(.*))?$", res["command"].strip())
@@ -1799,12 +2087,13 @@ class Handler(BaseHTTPRequestHandler):
                         pw_raw = (m.group(1) or "").strip()
                         if len(pw_raw) >= 2 and pw_raw.startswith("[") and pw_raw.endswith("]"):
                             pw_raw = pw_raw[1:-1]
-                        self.store.set_room_password(room, pw_raw)
+                        rid = self.store.canonical_room_key(room)
+                        self.store.set_room_password(rid, pw_raw)
                         if self.auth_db:
-                            self.auth_db.set_room_kv(room, "Password", pw_raw)
+                            self.auth_db.set_room_kv(rid, "Password", pw_raw)
                         res["room_password"] = pw_raw
                         if self.store.rich_events:
-                            self.store.emit_custom("room_password", room=room, password=pw_raw)
+                            self.store.emit_custom("room_password", room=rid, password=pw_raw)
                 self._poke_room(room)
                 return self._json(res, 200 if res["ok"] else 502, user=user)
 
@@ -2086,6 +2375,10 @@ class Handler(BaseHTTPRequestHandler):
                     # BUG-034 修复 #2：snapshot 事件带 kind + seq + snapshot 包装，与前端一致
                     snap = self.store.snapshot(allowed_rooms=allowed_rooms)
                     wrapper = {"kind": "snapshot", "seq": snap["seq"], "snapshot": snap}
+                    if user is not None:
+                        wrapper["room_passwords"] = self.store.get_room_passwords(
+                            allowed_rooms=allowed_rooms
+                        )
                     _write_sse(("id: %d\nevent: snapshot\ndata: %s\n\n" % (
                         snap["seq"], json.dumps(wrapper, ensure_ascii=False, separators=(",", ":"))
                     )).encode("utf-8"))
@@ -2186,6 +2479,8 @@ def serve(store, port, static_dir, maps=None, host="127.0.0.1",
         try:
             for rm, pw in auth_db.get_all_room_kv("Password").items():
                 store.set_room_password(rm, pw)
+            if hasattr(store, "migrate_legacy_room_keys"):
+                store.migrate_legacy_room_keys(scan_db=True)
         except Exception:
             pass
     img_dir = images_dir if images_dir is not None else os.path.join(
@@ -2513,7 +2808,19 @@ class ConfigSource(object):
                             and dec.get("coal") in (0, 1)
                         ):
                             p["coalition"] = dec.get("coal")
-            rooms.append(public_room(detail, name, name))
+            pub = public_room(detail, name, name)
+            server = detail.get("server")
+            if isinstance(server, dict) and "password_plain" in server:
+                pub["password_plain"] = (
+                    "" if server.get("password_plain") is None
+                    else str(server.get("password_plain")).strip()
+                )
+            elif "password_plain" in detail:
+                pub["password_plain"] = (
+                    "" if detail.get("password_plain") is None
+                    else str(detail.get("password_plain")).strip()
+                )
+            rooms.append(pub)
         return rooms, agent_version
 
     @staticmethod
@@ -2785,16 +3092,17 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     auth_db = _auth.AuthDB(a.db) if a.db else None
-    store = Store(rich_events=True, auth_db=auth_db)
     deck_engine = DeckEngine()
     if a.demo:
         from web.ops_bridge import DemoOpsBackend
         ops = DemoOpsBackend()
         source = DemoSource(ops=ops, deck_engine=deck_engine)
+        store = Store(rich_events=True, auth_db=auth_db)
     else:
         from web.ops_bridge import AgentClientOpsBackend
         source = ConfigSource(a.config, deck_engine=deck_engine)
         ops = AgentClientOpsBackend(source.client_for_room)
+        store = Store(rich_events=True, auth_db=auth_db, expected_sites=source.site_names())
     static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
     poke_hook = None
     if not a.demo:
