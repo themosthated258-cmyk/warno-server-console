@@ -2508,7 +2508,7 @@ def apply_guard_cfg(states):
     meta_ok = bool(DIV_META) and bool(UNIT_NAMES)
     if not meta_ok:
         print("[agent] 警告: 元表或单位名缺失，卡组保安全部强制关闭(enabled=False)", flush=True)
-    for name, st in states.items():
+    for name, st in list(states.items()):
         entry = cfg.get(name)
         ok, _err = validate_guard_entry(entry, UNIT_NAMES)
         if ok:
@@ -3207,7 +3207,7 @@ def mem_selfcheck(states):
         return rss
     import gc
     gc.collect()
-    for st in states.values():
+    for st in list(states.values()):
         with st.lock:
             off = [pid for pid, pp in st.players.items() if not pp.get("online")]
             for pid in off[:max(0, len(off) - 100)]:
@@ -3503,16 +3503,17 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
 
         if path == "/health":
+            items = list(self.states.items())
             self._send({"ok": True, "agent": VERSION, "build": BUILD,
                         "docker": self._docker_ok(),
                         "rss_mb": round(read_rss_mb(), 1),
                         "selfprobe_ok": HEALTH["selfprobe_ok"],
                         "selfprobe_fails": HEALTH["selfprobe_fails"],
-                        "roster_mismatches": sum(s.roster_mismatches for s in self.states.values()),
+                        "roster_mismatches": sum(s.roster_mismatches for _n, s in items),
                         "containers": {n: {"lines": s.line_count,
                                            "log_ok": s.log_ok,
                                            "uptime_s": int(time.time() - s.started_at)}
-                                       for n, s in self.states.items()}})
+                                       for n, s in items}})
             return
         if not self._auth():
             self._send({"ok": False, "error": "token 无效"}, 401)
@@ -3521,7 +3522,7 @@ class Handler(BaseHTTPRequestHandler):
         want = q.get("container", [None])[0]
 
         if path == "/servers":
-            self._send({"ok": True, "containers": list(self.states.keys())})
+            self._send({"ok": True, "containers": list(self.states)})
 
         elif path == "/state":
             if want:
@@ -3532,12 +3533,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(st.snapshot(full=full))
             # 不带 container 时只回轻量摘要：标签页列表每秒轮询用的就是这一份
             self._send({"ok": True, "agent_version": VERSION, "build": BUILD,
-                        "containers": {n: s.summary() for n, s in self.states.items()}})
+                        "containers": {n: s.summary()
+                                       for n, s in list(self.states.items())}})
 
         elif path == "/events":
             since = int(q.get("since", ["0"])[0] or 0)
             merged, last = [], 0
-            for n, st in self.states.items():
+            for n, st in list(self.states.items()):
                 if want and n != want:
                     continue
                 with st.lock:
@@ -3548,7 +3550,7 @@ class Handler(BaseHTTPRequestHandler):
 
         elif path == "/log":
             n_lines = int(q.get("lines", ["200"])[0] or 200)
-            name = want or next(iter(self.states), None)
+            name = want or next(iter(list(self.states)), None)
             st = self.states.get(name)
             if not st:
                 return self._send({"ok": False, "error": "未知容器"}, 404)
@@ -3559,7 +3561,7 @@ class Handler(BaseHTTPRequestHandler):
 
         elif path == "/debug":
             # 远程排障用：某个房间读不到日志时，把 docker 命令和返回内容放出来
-            name = want or next(iter(self.states), None)
+            name = want or next(iter(list(self.states)), None)
             st = self.states.get(name)
             if not st:
                 return self._send({"ok": False, "error": "未知容器"}, 404)
@@ -3578,7 +3580,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/maps":
             # BUG-042：直接读服务器落盘的 maps.txt / maps.ini，网页端打开页面时拿到的是
             # 真实轮换池（不再依赖"采集器有没有赶上开服日志"）。
-            name = want or next(iter(self.states), None)
+            name = want or next(iter(list(self.states)), None)
             st = self.states.get(name)
             if not st:
                 return self._send({"ok": False, "error": "未知容器"}, 404)
@@ -3600,7 +3602,7 @@ class Handler(BaseHTTPRequestHandler):
 
         elif path == "/variables":
             # 只读：读取 variables.ini 原始条目（不要求 --allow-write）
-            name = want or next(iter(self.states), None)
+            name = want or next(iter(list(self.states)), None)
             if not name or name not in self.states:
                 return self._send({"ok": False, "error": "未知容器"}, 404)
             res = op_get_variables(name, self.states)
@@ -3612,7 +3614,7 @@ class Handler(BaseHTTPRequestHandler):
             # 全房卡组保安配置。内存即真相：POST 改完会同步落盘 + 更新 states。
             cfg = {n: {"enabled": st.guard.get("enabled", False),
                        "banned": st.guard.get("banned", [])}
-                   for n, st in self.states.items()}
+                   for n, st in list(self.states.items())}
             self._send({"ok": True, "config": cfg})
 
         elif path == "/states":
@@ -3620,14 +3622,15 @@ class Handler(BaseHTTPRequestHandler):
             # 网页服务端原先要 /servers + 每房 /state + /deckguard 串行十几次，
             # 这里压成 1 次（VPS1 的 10 房实测 < 5ms）。
             full = q.get("full", ["0"])[0].lower() not in ("0", "", "false", "no")
+            items = list(self.states.items())
             cfg = {n: {"enabled": st.guard.get("enabled", False),
                        "banned": st.guard.get("banned", [])}
-                   for n, st in self.states.items()}
+                   for n, st in items}
             self._send({
                 "ok": True,
                 "agent_version": VERSION,
                 "build": BUILD,
-                "containers": {n: st.snapshot(full=full) for n, st in self.states.items()},
+                "containers": {n: st.snapshot(full=full) for n, st in items},
                 "deckguard": {"ok": True, "config": cfg},
             })
 
@@ -3987,7 +3990,7 @@ def serve(states, bind, port, token, cert="", key=""):
         sys.exit(2)
     print("[agent] HTTP 已启动: http://%s:%d/   (%d 个容器, token %s)"
           % (bind, port, len(states), "已启用" if token else "未启用"), flush=True)
-    for n in states:
+    for n in list(states):
         print("        - %s" % n, flush=True)
     print("", flush=True)
     print("  【服务器本机测试】curl -s http://127.0.0.1:%d/health" % port, flush=True)
