@@ -1,0 +1,178 @@
+name: Rust Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Format, Clippy & Unit Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --workspace -- --test-threads=1
+
+  build-linux:
+    name: Build Static Linux Binary (musl)
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install Rust toolchain (musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Build warno (x86_64-unknown-linux-musl)
+        working-directory: rust
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p warno-cli
+
+      - name: Verify pure static ELF64 binary
+        run: |
+          BIN="rust/target/x86_64-unknown-linux-musl/release/warno"
+          if readelf -l "$BIN" | grep -q "INTERP"; then
+            echo "ERROR: $BIN is dynamically linked (PT_INTERP present)" >&2
+            readelf -l "$BIN"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$BIN" dist/warno-linux-x86_64
+          chmod +x dist/warno-linux-x86_64
+          ls -lh dist/warno-linux-x86_64
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: warno-linux-x86_64
+          path: dist/warno-linux-x86_64
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Static Windows Binaries (MSVC +crt-static)
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Build warno.exe and warno-tools.exe
+        working-directory: rust
+        run: cargo build --release --locked -p warno-cli -p warno-tools
+
+      - name: Verify zero VC++/UCRT DLL dependencies
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $bins = @(
+            @{ src = "rust\target\release\warno.exe"; dst = "dist\warno-windows-x86_64.exe" },
+            @{ src = "rust\target\release\warno-tools.exe"; dst = "dist\warno-tools-windows-x86_64.exe" }
+          )
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          foreach ($b in $bins) {
+            $deps = cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && dumpbin /dependents `"$($b.src)`""
+            Write-Host "=== $($b.src) ==="
+            $deps | Out-Host
+            if ($deps -match '(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt)') {
+              Write-Error "Unexpected dynamic CRT dependency found in $($b.src)"
+              exit 1
+            }
+            Copy-Item $b.src $b.dst -Force
+          }
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: warno-windows-x86_64
+          path: dist/*.exe
+          if-no-files-found: error
+
+  release:
+    name: Checksums & GitHub Release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: warno-linux-x86_64
+          path: dist
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: warno-windows-x86_64
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum warno-linux-x86_64 warno-windows-x86_64.exe warno-tools-windows-x86_64.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --generate-notes --title "$TAG"
+          fi
