@@ -382,6 +382,7 @@ function applyEventSideEffects(ev: Ev) {
   }
   if (ev.kind === "data_version") {
     toast(`游戏数据已热更新（${ev.data_version}），缓存已刷新`, "info");
+    allUnits.value = [];
     loadMetaCaches(true);
   }
 }

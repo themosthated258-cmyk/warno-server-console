@@ -44,6 +44,8 @@ use crate::traffic::TrafficMeter;
 include!(concat!(env!("OUT_DIR"), "/embedded_static.rs"));
 
 pub const WEB_VERSION: &str = "0.3.5";
+pub const DEFAULT_DATA_FEED_URL: &str =
+    "https://themosthated258-cmyk.github.io/warno-data/manifest.json";
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const COOKIE_NAME: &str = "warno_sid";
 pub const HEARTBEAT_S: u64 = 15;
@@ -609,7 +611,7 @@ fn serve_embedded_static(ctx: &WebCtx, rel: &str, headers: &HeaderMap) -> Respon
                 .as_str(),
             "webp" | "png" | "svg" | "ico" | "jpg" | "jpeg"
         );
-    let etag = format!("\"{:x}-emb\"", bytes.len());
+    let etag = embedded_etag(bytes);
     let cache = if is_immutable {
         "public, max-age=31536000, immutable"
     } else {
@@ -3130,5 +3132,24 @@ async fn wait_shutdown() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn embedded_etag(bytes: &[u8]) -> String {
+    let hex = DataSyncManager::sha256_hex(bytes);
+    format!("\"{}-emb\"", &hex[..16])
+}
+
+#[cfg(test)]
+mod etag_tests {
+    use super::embedded_etag;
+
+    #[test]
+    fn identical_length_index_html_produces_distinct_etags() {
+        let old_html = b"<script src=\"/assets/index-11111111.js\"></script>";
+        let new_html = b"<script src=\"/assets/index-22222222.js\"></script>";
+        assert_eq!(old_html.len(), new_html.len());
+        assert_ne!(embedded_etag(old_html), embedded_etag(new_html));
+        assert_eq!(embedded_etag(new_html), embedded_etag(new_html));
     }
 }

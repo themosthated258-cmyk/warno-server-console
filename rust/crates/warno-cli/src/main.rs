@@ -15,7 +15,7 @@ use tokio::process::Command as AsyncCommand;
 use warno_agent::{ProbeArgs, ServeArgs, WatchdogArgs};
 use warno_core::crypto::{cert_der_sha256_fingerprint, pem_cert_to_der};
 use warno_web::db::AuthDB;
-use warno_web::{WEB_VERSION, WebConfig, run_init_admin, run_web};
+use warno_web::{DEFAULT_DATA_FEED_URL, WEB_VERSION, WebConfig, run_init_admin, run_web};
 
 #[derive(Parser)]
 #[command(
@@ -77,7 +77,7 @@ struct WebArgs {
     static_dir: Option<PathBuf>,
     #[arg(long)]
     images_dir: Option<PathBuf>,
-    #[arg(long, env = "DATA_FEED_URL", default_value = "")]
+    #[arg(long, env = "DATA_FEED_URL", default_value = DEFAULT_DATA_FEED_URL)]
     data_feed_url: String,
     #[arg(long)]
     cert: Option<PathBuf>,

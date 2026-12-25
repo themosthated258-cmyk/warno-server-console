@@ -11,4 +11,4 @@ pub mod store;
 pub mod traffic;
 
 pub use db::run_init_admin;
-pub use server::{WEB_VERSION, WebConfig, run_web};
+pub use server::{DEFAULT_DATA_FEED_URL, WEB_VERSION, WebConfig, run_web};

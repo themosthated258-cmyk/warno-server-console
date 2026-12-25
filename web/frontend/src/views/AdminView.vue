@@ -846,7 +846,7 @@ onUnmounted(() => {
           <input
             v-model="syncFeedUrl"
             type="text"
-            placeholder="留空使用服务端默认 manifest.json 订阅源（可选填入自定义 HTTPS URL）"
+            placeholder="留空使用默认订阅源（themosthated258-cmyk.github.io/warno-data/manifest.json），也可填自定义 HTTPS URL"
             class="surface-control flex-1 min-w-[260px] rounded-xl px-3.5 py-2 text-xs font-mono text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
           />
           <button

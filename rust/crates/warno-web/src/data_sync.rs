@@ -325,7 +325,11 @@ impl DataSyncManager {
                 unchanged_count += 1;
             } else {
                 changed_count += 1;
-                changed_bytes += f.get("size").and_then(Value::as_u64).unwrap_or(0);
+                changed_bytes += f
+                    .get("size")
+                    .or_else(|| f.get("size_bytes"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 if rel.starts_with("images/") {
                     changed_images_count += 1;
                 } else {
@@ -499,7 +503,7 @@ mod tests {
                 { "path": "meta/divisions_meta.json", "sha256": DataSyncManager::sha256_hex(existing_meta), "size": existing_meta.len() },
                 { "path": "images/units/u1.webp", "sha256": DataSyncManager::sha256_hex(existing_img), "size": existing_img.len() },
                 { "path": "meta/unit_names.json", "sha256": "deadbeef", "size": 1024 },
-                { "path": "images/units/u_new.webp", "sha256": "cafebabe", "size": 2048 }
+                { "path": "images/units/u_new.webp", "sha256": "cafebabe", "size_bytes": 2048 }
             ]
         });
 
