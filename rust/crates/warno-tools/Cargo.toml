@@ -3,5 +3,31 @@ name = "warno-tools"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "warno-tools"
+path = "src/main.rs"
+
 [dependencies]
-warno-core = { path = "../warno-core" }
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+regex.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+memmap2 = "0.9"
+rayon = "1"
+ruzstd = "0.7"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false }
+webp = "0.3"
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+url.workspace = true
