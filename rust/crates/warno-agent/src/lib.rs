@@ -6,6 +6,7 @@ pub mod parser;
 pub mod probe;
 pub mod server;
 pub mod state;
+pub mod telemetry;
 pub mod watchdog;
 
 use clap::{Args, Parser, Subcommand};

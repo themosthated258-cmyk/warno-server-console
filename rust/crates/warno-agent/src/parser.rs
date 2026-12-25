@@ -11,9 +11,9 @@ use warno_core::rcon::RconClient;
 
 use crate::ops::{AuditLogger, MetaStore, apply_maps_ini_to_state, apply_settings_ini_to_state};
 use crate::state::{
-    BanRecord, DECK_EMPTY_GRACE_S, MAX_BANS, MAX_OFFLINE_PLAYERS, MAX_RAW_LINES, MAX_RCON_LOG,
-    PRUNE_EVERY, Player, RawLogLine, RconLogEntry, RoomState, engine_phase_alias, iso_to_epoch,
-    now_epoch_f64, now_epoch_rounded, reason_text,
+    BanRecord, DECK_EMPTY_GRACE_S, MAX_BANS, MAX_OBSERVERS, MAX_OFFLINE_PLAYERS, MAX_RAW_LINES,
+    MAX_RCON_LOG, Observer, PRUNE_EVERY, Player, RawLogLine, RconLogEntry, RoomState,
+    engine_phase_alias, iso_to_epoch, now_epoch_f64, now_epoch_rounded, reason_text,
 };
 
 const PLAYER_KEYS: &[&str] = &[
@@ -149,6 +149,40 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         Rule {
             kind: "steam64",
             regex: Regex::new(r"VirtualData/SteamGamerPicture/(?P<steam64>\d{17})").unwrap(),
+        },
+        Rule {
+            kind: "obs_join",
+            regex: Regex::new(
+                r"Obs added in session \(EugNetId : (?P<id>\d+),.*?IP : (?P<ip>[\d.]+):(?P<port>\d+)\)",
+            )
+            .unwrap(),
+        },
+        Rule {
+            kind: "obs_neterr",
+            regex: Regex::new(r"Network error with obs (?P<id>\d+)").unwrap(),
+        },
+        Rule {
+            kind: "launch_game",
+            regex: Regex::new(r"^Launch game$").unwrap(),
+        },
+        Rule {
+            kind: "cancel_launch",
+            regex: Regex::new(r"^Canceling launch game$").unwrap(),
+        },
+        Rule {
+            kind: "db_write_timeout",
+            regex: Regex::new(r"TWriteGameResultInDatabase::VirtualOnOperationTimeout").unwrap(),
+        },
+        Rule {
+            kind: "banlist_reloaded",
+            regex: Regex::new(r"^Updating clients banned list$").unwrap(),
+        },
+        Rule {
+            kind: "conn_anomaly",
+            regex: Regex::new(
+                r"(?:Pending client connection failed|Failed to receive a packet from pending client|has taken too much time to login|Drop packet from pending client)",
+            )
+            .unwrap(),
         },
     ]
 });
@@ -337,6 +371,7 @@ pub fn parse_line(
                     if !suppress {
                         p.joined_at = Some(now_epoch_f64());
                     }
+                    st.last_roster_activity_at = now_epoch_f64();
                     st.emit(
                         "join",
                         format!("玩家 {display} 加入"),
@@ -566,6 +601,8 @@ pub fn parse_line(
                         p.name.clone()
                     }
                 };
+                st.observers.shift_remove(&id);
+                st.last_roster_activity_at = now_epoch_f64();
                 st.emit(
                     "leave",
                     format!("玩家 {display} 离开（{}）", reason_text(&reason)),
@@ -797,6 +834,81 @@ pub fn parse_line(
                 st.server.public_addr = format!("{ip}:{port}");
                 matched_kind = Some("public_addr");
             }
+            "obs_join" => {
+                let id = caps
+                    .name("id")
+                    .map(|m| m.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let ip = caps
+                    .name("ip")
+                    .map(|m| m.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !id.is_empty() {
+                    if st.observers.len() >= MAX_OBSERVERS && !st.observers.contains_key(&id) {
+                        st.observers.shift_remove_index(0);
+                    }
+                    st.observers.insert(
+                        id.clone(),
+                        Observer {
+                            id: id.clone(),
+                            ip,
+                            joined_at: at,
+                        },
+                    );
+                    st.last_roster_activity_at = now_epoch_f64();
+                    st.emit(
+                        "obs_join",
+                        format!("观战者 {id} 进入房间"),
+                        vec![("player_id", json!(id))],
+                    );
+                }
+                matched_kind = Some("obs_join");
+            }
+            "obs_neterr" => {
+                let id = caps
+                    .name("id")
+                    .map(|m| m.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                st.observers.shift_remove(&id);
+                st.emit(
+                    "obs_leave",
+                    format!("观战者 {id} 网络断开"),
+                    vec![("player_id", json!(id))],
+                );
+                matched_kind = Some("obs_neterr");
+            }
+            "launch_game" => {
+                st.server.launching = true;
+                st.emit("launch", "房间开始倒计时发车", vec![]);
+                matched_kind = Some("launch_game");
+            }
+            "cancel_launch" => {
+                st.server.launching = false;
+                st.server.launch_cancel_count += 1;
+                st.emit("launch_cancel", "房间取消发车", vec![]);
+                matched_kind = Some("cancel_launch");
+            }
+            "db_write_timeout" => {
+                st.server.db_timeout_count += 1;
+                st.server.last_db_timeout_at = Some(at);
+                st.emit(
+                    "warning",
+                    "Eugen 战绩数据库写入超时 (TWriteGameResultInDatabase)",
+                    vec![("code", json!("eugen_db_timeout"))],
+                );
+                matched_kind = Some("db_write_timeout");
+            }
+            "banlist_reloaded" => {
+                st.server.banlist_reloaded_at = Some(at);
+                matched_kind = Some("banlist_reloaded");
+            }
+            "conn_anomaly" => {
+                st.record_conn_anomaly(at);
+                matched_kind = Some("conn_anomaly");
+            }
             other => {
                 matched_kind = Some(other);
             }
@@ -920,5 +1032,70 @@ mod tests {
         assert_eq!(p.name, "Tester");
         assert_eq!(p.steam64, "76561198000000001");
         assert_eq!(p.division, Some(422));
+    }
+
+    #[test]
+    fn parses_five_new_high_value_log_signals() {
+        let meta = MetaStore::load(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../meta"));
+        let dir = tempfile::tempdir().unwrap();
+        let audit = AuditLogger::new(dir.path().join("audit.log"));
+        let mut st = RoomState::new("test-room");
+
+        parse_line(
+            &mut st,
+            "Obs added in session (EugNetId : 998877, socket : 12, IP : 5.6.7.8:12345)",
+            None,
+            &meta,
+            &audit,
+            None,
+        );
+        assert_eq!(st.observers.len(), 1);
+        assert_eq!(st.observers["998877"].ip, "5.6.7.8");
+
+        parse_line(
+            &mut st,
+            "Network error with obs 998877 -> Error during reading. End of file received.",
+            None,
+            &meta,
+            &audit,
+            None,
+        );
+        assert!(st.observers.is_empty());
+
+        parse_line(&mut st, "Launch game", None, &meta, &audit, None);
+        assert!(st.server.launching);
+        parse_line(&mut st, "Canceling launch game", None, &meta, &audit, None);
+        assert!(!st.server.launching);
+        assert_eq!(st.server.launch_cancel_count, 1);
+
+        parse_line(
+            &mut st,
+            "TWriteGameResultInDatabase::VirtualOnOperationTimeout()",
+            None,
+            &meta,
+            &audit,
+            None,
+        );
+        assert_eq!(st.server.db_timeout_count, 1);
+        assert!(st.server.last_db_timeout_at.is_some());
+
+        parse_line(
+            &mut st,
+            "Updating clients banned list",
+            None,
+            &meta,
+            &audit,
+            None,
+        );
+        assert!(st.server.banlist_reloaded_at.is_some());
+
+        for l in [
+            "Pending client connection failed -> Error during reading. End of file received.",
+            "Client with IP 1.2.3.4 has taken too much time to login (state : Connecting). Disconnecting.",
+            "Drop packet from pending client with IP 1.2.3.4 (reason : invalid channel, channel 2)",
+        ] {
+            parse_line(&mut st, l, None, &meta, &audit, None);
+        }
+        assert_eq!(st.recent_conn_anomalies(now_epoch_f64(), 60.0), 3);
     }
 }

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use warno_core::crypto::{
@@ -40,12 +40,16 @@ use crate::ops::{
 };
 use crate::parser::parse_line;
 use crate::state::{AGENT_BUILD, AGENT_VERSION, RoomState, SharedStates, now_epoch_f64};
+use crate::telemetry::{TelemetrySnapshot, snapshot_to_json, spawn_telemetry_loop};
 
 pub const HTTP_IDLE_TIMEOUT_S: u64 = 90;
 pub const TLS_HANDSHAKE_TIMEOUT_S: u64 = 10;
 pub const MAX_POST_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const CONTAINER_CHECK_INTERVAL_S: u64 = 120;
 pub const RCON_POLL_INTERVAL_S: u64 = 60;
+pub const RCON_ACTIVE_INTERVAL_S: u64 = 15;
+pub const RCON_ROSTER_DEBOUNCE_S: u64 = 2;
+pub const MAX_LONG_POLL_WAIT_S: u64 = 15;
 pub const MEM_GC_LIMIT_MB: f64 = 120.0;
 
 #[derive(Clone)]
@@ -61,6 +65,8 @@ pub struct AppCtx {
     pub empty_restart_enabled: Arc<StdMutex<bool>>,
     pub selfprobe_ok: Arc<StdMutex<bool>>,
     pub selfprobe_fails: Arc<StdMutex<u64>>,
+    pub telemetry: Arc<StdMutex<TelemetrySnapshot>>,
+    pub rev_tx: Arc<watch::Sender<u64>>,
 }
 
 impl AppCtx {
@@ -74,6 +80,7 @@ impl AppCtx {
         let guard_cfg_path = meta_dir.join("deck_guard.json");
         let empty_restart_path = meta_dir.join("empty_restart.json");
         let empty_enabled = load_empty_restart_cfg(&empty_restart_path);
+        let (rev_tx, _rev_rx) = watch::channel(1u64);
         Self {
             states,
             token,
@@ -86,7 +93,22 @@ impl AppCtx {
             empty_restart_enabled: Arc::new(StdMutex::new(empty_enabled)),
             selfprobe_ok: Arc::new(StdMutex::new(true)),
             selfprobe_fails: Arc::new(StdMutex::new(0)),
+            telemetry: Arc::new(StdMutex::new(TelemetrySnapshot::default())),
+            rev_tx: Arc::new(rev_tx),
         }
+    }
+
+    pub fn current_rev(&self) -> u64 {
+        *self.rev_tx.borrow()
+    }
+
+    pub fn bump_rev(&self) -> u64 {
+        let mut next = 0u64;
+        self.rev_tx.send_modify(|v| {
+            *v = v.saturating_add(1);
+            next = *v;
+        });
+        next
     }
 
     fn auth_ok(&self, headers: &HeaderMap) -> bool {
@@ -217,7 +239,7 @@ async fn dispatch(AxumState(ctx): AxumState<AppCtx>, req: Request<Body>) -> Resp
         if !ctx.auth_ok(&headers) {
             return json_resp(401, json!({ "ok": false, "error": "token 无效" }));
         }
-        return handle_get(&ctx, path, &query).await;
+        return handle_get(&ctx, path, &query, &headers).await;
     }
 
     if method == Method::POST {
@@ -279,7 +301,11 @@ async fn dispatch(AxumState(ctx): AxumState<AppCtx>, req: Request<Body>) -> Resp
                 }
             }
         };
-        return handle_post(&ctx, path, &body).await;
+        let resp = handle_post(&ctx, path, &body).await;
+        if resp.status().is_success() {
+            ctx.bump_rev();
+        }
+        return resp;
     }
 
     json_resp(405, json!({ "ok": false, "error": "不支持的 HTTP 方法" }))
@@ -308,6 +334,7 @@ async fn handle_health(ctx: &AppCtx) -> Response<Body> {
     let docker_ver = ctx.docker.version().await;
     let sp_ok = *ctx.selfprobe_ok.lock().expect("sp lock");
     let sp_fails = *ctx.selfprobe_fails.lock().expect("sp lock");
+    let alerts_count = ctx.telemetry.lock().map(|t| t.alerts.len()).unwrap_or(0);
     json_resp(
         200,
         json!({
@@ -319,6 +346,7 @@ async fn handle_health(ctx: &AppCtx) -> Response<Body> {
             "selfprobe_ok": sp_ok,
             "selfprobe_fails": sp_fails,
             "roster_mismatches": total_mismatches,
+            "telemetry_alerts": alerts_count,
             "containers": containers,
         }),
     )
@@ -347,11 +375,32 @@ async fn first_or_selected_room(
     ))
 }
 
-async fn handle_get(ctx: &AppCtx, path: &str, query: &HashMap<String, String>) -> Response<Body> {
+fn parse_if_none_match_rev(headers: &HeaderMap, query: &HashMap<String, String>) -> Option<u64> {
+    if let Some(q) = query
+        .get("since_rev")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return Some(q);
+    }
+    let raw = headers.get(header::IF_NONE_MATCH)?.to_str().ok()?.trim();
+    let stripped = raw.trim_start_matches("W/").trim_matches('"').trim();
+    stripped.parse::<u64>().ok()
+}
+
+async fn handle_get(
+    ctx: &AppCtx,
+    path: &str,
+    query: &HashMap<String, String>,
+    headers: &HeaderMap,
+) -> Response<Body> {
     match path {
         "/servers" => {
             let names: Vec<String> = ctx.states.read().await.keys().cloned().collect();
             json_resp(200, json!({ "ok": true, "containers": names }))
+        }
+        "/telemetry" => {
+            let snap = ctx.telemetry.lock().map(|t| t.clone()).unwrap_or_default();
+            json_resp(200, snapshot_to_json(&snap))
         }
         "/state" => {
             let full = is_truthy_full(query.get("full"));
@@ -387,6 +436,39 @@ async fn handle_get(ctx: &AppCtx, path: &str, query: &HashMap<String, String>) -
         }
         "/states" => {
             let full = is_truthy_full(query.get("full"));
+            let client_rev = parse_if_none_match_rev(headers, query);
+            let wait_s = query
+                .get("wait")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+                .min(MAX_LONG_POLL_WAIT_S);
+
+            let mut cur_rev = ctx.current_rev();
+            if let Some(c_rev) = client_rev
+                && c_rev == cur_rev
+            {
+                if wait_s > 0 {
+                    let mut rx = ctx.rev_tx.subscribe();
+                    // 标记当前值为已读，等待后续 bump_rev 瞬时唤醒
+                    let _ = rx.borrow_and_update();
+                    if *rx.borrow() == c_rev {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(wait_s), rx.changed()).await;
+                    }
+                    cur_rev = *rx.borrow();
+                }
+                if cur_rev == c_rev {
+                    let etag = format!("\"{cur_rev}\"");
+                    return Response::builder()
+                        .status(StatusCode::NOT_MODIFIED)
+                        .header(header::ETAG, etag)
+                        .header("X-Agent-Rev", cur_rev.to_string())
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::empty())
+                        .unwrap();
+                }
+            }
+
             let rooms: Vec<(String, Arc<Mutex<RoomState>>)> = {
                 let g = ctx.states.read().await;
                 g.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -401,16 +483,24 @@ async fn handle_get(ctx: &AppCtx, path: &str, query: &HashMap<String, String>) -
                     json!({ "enabled": st.guard.enabled, "banned": st.guard.banned }),
                 );
             }
-            json_resp(
+            let mut resp = json_resp(
                 200,
                 json!({
                     "ok": true,
+                    "rev": cur_rev,
                     "agent_version": AGENT_VERSION,
                     "build": AGENT_BUILD,
                     "containers": containers,
                     "deckguard": { "ok": true, "config": guard_cfg },
                 }),
-            )
+            );
+            if let Ok(hv) = HeaderValue::from_str(&format!("\"{cur_rev}\"")) {
+                resp.headers_mut().insert(header::ETAG, hv);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&cur_rev.to_string()) {
+                resp.headers_mut().insert("X-Agent-Rev", hv);
+            }
+            resp
         }
         "/events" => {
             let since = query
@@ -1175,10 +1265,12 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
             .await;
         }
 
-        // 启动 RCON 60s 轮询协程
+        // 启动自适应 RCON 轮询协程（大厅活跃 15s / 空房与战斗稳态 60s + 进出房 2s 防抖唤醒）
+        let roster_notify = Arc::new(tokio::sync::Notify::new());
         let ctx_r = ctx.clone();
         let room_r = room.clone();
         let st_r = st_arc.clone();
+        let notify_r = roster_notify.clone();
         tokio::spawn(async move {
             let mut seeded = false;
             loop {
@@ -1212,6 +1304,7 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
                                     "roster_reconcile",
                                     json!({ "room": room_r, "healed": healed }),
                                 );
+                                ctx_r.bump_rev();
                             }
                         }
                     }
@@ -1231,9 +1324,27 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
                         let mut st = st_r.lock().await;
                         st.dirty = false;
                         st.empty_since = None;
+                        ctx_r.bump_rev();
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(RCON_POLL_INTERVAL_S)).await;
+                let next_wait_s = {
+                    let st = st_r.lock().await;
+                    let now = now_epoch_f64();
+                    let in_lobby =
+                        st.server.game_state == Some(0) || st.server.game_phase == "lobby";
+                    let recently_active = now - st.last_roster_activity_at < 90.0;
+                    if in_lobby && recently_active {
+                        RCON_ACTIVE_INTERVAL_S
+                    } else {
+                        RCON_POLL_INTERVAL_S
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(next_wait_s)) => {}
+                    _ = notify_r.notified() => {
+                        tokio::time::sleep(Duration::from_secs(RCON_ROSTER_DEBOUNCE_S)).await;
+                    }
+                }
             }
         });
 
@@ -1249,6 +1360,7 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
             {
                 got_new = true;
                 let mut jobs = Vec::new();
+                let mut roster_changed = false;
                 {
                     let mut st = st_arc.lock().await;
                     st.log_ok = true;
@@ -1261,11 +1373,18 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
                             &ctx.audit,
                             sdir.as_deref(),
                         );
+                        if matches!(out.kind, Some("player_join" | "player_leave")) {
+                            roster_changed = true;
+                        }
                         if let Some(job) = out.guard_push {
                             jobs.push(job);
                         }
                     }
                 }
+                if roster_changed {
+                    roster_notify.notify_one();
+                }
+                ctx.bump_rev();
                 // 锁外异步执行卡组保安 RCON 回推
                 for job in jobs {
                     let cmd = format!("setpvar {} PlayerDeckContent {}", job.pid, job.new_code);
@@ -1300,6 +1419,7 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
                     let mut st = st_arc.lock().await;
                     if !running {
                         st.mark_container_down();
+                        ctx.bump_rev();
                     } else {
                         st.server.container_running = true;
                         if let Some(ref d) = sdir {
@@ -1407,6 +1527,11 @@ pub async fn run_http_server(
     );
 
     let router = build_router(ctx.clone());
+    spawn_telemetry_loop(
+        ctx.docker.clone(),
+        ctx.states.clone(),
+        ctx.telemetry.clone(),
+    );
     spawn_mem_monitor(ctx);
 
     let mut shutdown = std::pin::pin!(wait_shutdown_signal());
@@ -1691,5 +1816,86 @@ mod tests {
         assert!(!st.suppress_events);
         assert!(!st.historical);
         assert_eq!(st.server.map, "_2x3_TwoWays_CONQ");
+    }
+
+    #[tokio::test]
+    async fn states_etag_304_and_long_poll_instant_wakeup() {
+        let (ctx, _dir) = test_ctx(false, "tok123");
+        ctx.states
+            .write()
+            .await
+            .insert("r1".into(), Arc::new(Mutex::new(RoomState::new("r1"))));
+        let router = build_router(ctx.clone());
+
+        // 1) 首次获取 /states 拿到 ETag 与 rev
+        let resp1 = router
+            .clone()
+            .oneshot(
+                HttpRequest::get("/states")
+                    .header("X-Agent-Token", "tok123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let etag = resp1
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let rev1: u64 = resp1
+            .headers()
+            .get("X-Agent-Rev")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        // 2) 带相同 If-None-Match 且 wait=0 立即回 304 Not Modified
+        let resp2 = router
+            .clone()
+            .oneshot(
+                HttpRequest::get("/states")
+                    .header("X-Agent-Token", "tok123")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::NOT_MODIFIED);
+
+        // 3) 长轮询 wait=5 期间后台 bump_rev，必须在 500ms 内瞬时唤醒返回完整 200
+        let ctx_bg = ctx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            ctx_bg.bump_rev();
+        });
+        let t0 = Instant::now();
+        let resp3 = router
+            .clone()
+            .oneshot(
+                HttpRequest::get(format!("/states?since_rev={rev1}&wait=5"))
+                    .header("X-Agent-Token", "tok123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), StatusCode::OK);
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        let rev3: u64 = resp3
+            .headers()
+            .get("X-Agent-Rev")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(rev3 > rev1);
     }
 }

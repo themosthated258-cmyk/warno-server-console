@@ -8,8 +8,9 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use warno_core::deck::DeckEngine;
 
-use crate::agent_client::{AgentClient, DEFAULT_AGENT_TIMEOUT_S};
+use crate::agent_client::{AgentClient, DEFAULT_AGENT_TIMEOUT_S, StatesPollResult};
 use crate::db::{AuthDB, now_epoch, room_in_scope};
+use crate::stats_db::{DEFAULT_RETENTION_DAYS, MatchRecordInput, PlayerSighting, StatsDB};
 
 pub const RING_SIZE: usize = 5000;
 pub const MIN_AGENT_VERSION: &str = "0.1.0";
@@ -206,6 +207,7 @@ pub struct SiteSnapshot {
     pub rooms: HashMap<String, Value>,
     pub deckguard_config: HashMap<String, Value>,
     pub boot_counts: HashMap<String, u64>,
+    pub telemetry: Option<Value>,
 }
 
 struct StoreInner {
@@ -771,6 +773,54 @@ impl Store {
         (out, true, locked_seq)
     }
 
+    pub fn apply_site_telemetry(&self, site_id: &str, telemetry: Value) {
+        let mut g = self.inner.write().expect("store write");
+        if let Some(site) = g.sites.get_mut(site_id) {
+            site.telemetry = Some(telemetry);
+        }
+    }
+
+    pub fn sites_telemetry_json(&self) -> Value {
+        let g = self.inner.read().expect("store read");
+        let mut sites = Map::new();
+        for (sid, s) in &g.sites {
+            sites.insert(
+                sid.clone(),
+                json!({
+                    "ok": s.ok,
+                    "agent_version": s.agent_version,
+                    "last_ok_at": s.last_ok_at,
+                    "telemetry": s.telemetry,
+                }),
+            );
+        }
+        json!({ "ok": true, "sites": sites })
+    }
+
+    pub fn occupancy_counts(&self) -> (i64, i64, i64) {
+        let g = self.inner.read().expect("store read");
+        let mut online = 0i64;
+        let mut active_rooms = 0i64;
+        let mut total_rooms = 0i64;
+        for site in g.sites.values() {
+            if !site.ok {
+                continue;
+            }
+            for room in site.rooms.values() {
+                total_rooms += 1;
+                let cnt = room
+                    .get("online_count")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                online += cnt;
+                if cnt > 0 {
+                    active_rooms += 1;
+                }
+            }
+        }
+        (online, active_rooms, total_rooms)
+    }
+
     pub fn load_demo_data(&self) {
         let mut rooms = HashMap::new();
         rooms.insert(
@@ -812,75 +862,327 @@ impl Store {
     }
 }
 
+struct ActiveMatchTracker {
+    map: String,
+    started_at: f64,
+    peak_players: i64,
+    divisions: HashSet<u32>,
+    db_timeout_base: u64,
+    db_timeout_hit: bool,
+}
+
+fn ingest_rooms_into_stats(
+    site_id: &str,
+    rooms: &HashMap<String, Value>,
+    eng: &DeckEngine,
+    stats: &StatsDB,
+    player_cache: &mut HashMap<String, (String, String, Option<u32>, f64)>,
+    match_trackers: &mut HashMap<String, ActiveMatchTracker>,
+) {
+    let now = now_epoch();
+    for (cname, rdata) in rooms {
+        let room_id = format!("{site_id}/{cname}");
+
+        // 1) 节流沉淀玩家身份证档案（名字/steam64/师团变更，或距上次落盘 >= 120s 才写盘）
+        if let Some(Value::Array(players)) = rdata.get("online_players") {
+            for p in players {
+                let eid = p.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                if eid.is_empty() {
+                    continue;
+                }
+                let name = p.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                let steam64 = p
+                    .get("steam64")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let ip = p.get("ip").and_then(Value::as_str).unwrap_or("").trim();
+                let div_id = p.get("division").and_then(Value::as_u64).map(|n| n as u32);
+                let div_name = div_id
+                    .and_then(|d| {
+                        eng.div_packs
+                            .get(&d)
+                            .and_then(|dp| dp.zh.as_deref().or(dp.name.as_deref()))
+                    })
+                    .unwrap_or("");
+
+                let should_write = match player_cache.get(eid) {
+                    None => true,
+                    Some((old_name, old_s64, old_div, last_w)) => {
+                        (!name.is_empty() && old_name != name)
+                            || (!steam64.is_empty() && old_s64 != steam64)
+                            || (div_id.is_some() && *old_div != div_id)
+                            || (now - *last_w >= 120.0)
+                    }
+                };
+                if should_write {
+                    let _ = stats.record_player_sighting(&PlayerSighting {
+                        eugnet_id: eid,
+                        steam64,
+                        name,
+                        ip,
+                        division_id: div_id,
+                        division_name: div_name,
+                        seen_at: now,
+                    });
+                    let prev = player_cache.get(eid).cloned().unwrap_or_default();
+                    player_cache.insert(
+                        eid.to_string(),
+                        (
+                            if name.is_empty() {
+                                prev.0
+                            } else {
+                                name.to_string()
+                            },
+                            if steam64.is_empty() {
+                                prev.1
+                            } else {
+                                steam64.to_string()
+                            },
+                            div_id.or(prev.2),
+                            now,
+                        ),
+                    );
+                }
+            }
+        }
+
+        // 2) 对局流水追踪（进入部署/战斗状态开始，切回大厅/结算且 >= 60s 写 1 行）
+        let srv = rdata.get("server");
+        let gs = srv
+            .and_then(|s| s.get("game_state"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let map = srv
+            .and_then(|s| s.get("map"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let online_cnt = rdata
+            .get("online_count")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let db_to_cnt = srv
+            .and_then(|s| s.get("db_timeout_count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+
+        if matches!(gs, 52 | 53) {
+            let tr = match_trackers
+                .entry(room_id.clone())
+                .or_insert_with(|| ActiveMatchTracker {
+                    map: map.clone(),
+                    started_at: now,
+                    peak_players: online_cnt,
+                    divisions: HashSet::new(),
+                    db_timeout_base: db_to_cnt,
+                    db_timeout_hit: false,
+                });
+            if !map.is_empty() {
+                tr.map = map;
+            }
+            if online_cnt > tr.peak_players {
+                tr.peak_players = online_cnt;
+            }
+            if db_to_cnt > tr.db_timeout_base {
+                tr.db_timeout_hit = true;
+            }
+            if let Some(Value::Array(players)) = rdata.get("online_players") {
+                for p in players {
+                    if let Some(d) = p.get("division").and_then(Value::as_u64) {
+                        tr.divisions.insert(d as u32);
+                    }
+                }
+            }
+        } else if matches!(gs, 0 | 101)
+            && let Some(tr) = match_trackers.remove(&room_id)
+            && now - tr.started_at >= 60.0
+        {
+            let mut divs: Vec<u32> = tr.divisions.into_iter().collect();
+            divs.sort_unstable();
+            let _ = stats.record_match(&MatchRecordInput {
+                room_id,
+                map: tr.map,
+                started_at: tr.started_at,
+                ended_at: now,
+                peak_players: tr.peak_players,
+                divisions: divs,
+                db_timeout: tr.db_timeout_hit || db_to_cnt > tr.db_timeout_base,
+            });
+        }
+    }
+
+    // 防止节流缓存无限增长
+    if player_cache.len() > 2000 {
+        player_cache.retain(|_, (_, _, _, ts)| now - *ts < 3600.0);
+    }
+}
+
 /// 为每台 VPS 节点启动完全独立的轮询任务（一台卡顿/掉线绝不影响其他节点）。
+/// 对支持 `rev` 的新 Rust Agent 自动走“长轮询唤醒 + ETag 304 + 完整快照”，对老 Python 节点无缝退回定时轮询。
 pub fn spawn_site_pollers(
     store: Arc<Store>,
     interval_s: f64,
     deck_engine: Arc<RwLock<DeckEngine>>,
     db: Option<Arc<AuthDB>>,
+    stats: Option<Arc<StatsDB>>,
 ) {
     let poll_dur = Duration::from_secs_f64(interval_s.clamp(0.2, 30.0));
     for site in store.sites_list.clone() {
         let store_c = store.clone();
         let eng_c = deck_engine.clone();
         let db_c = db.clone();
+        let stats_c = stats.clone();
         let poke = store
             .site_pokes
             .get(&site.site_id)
             .cloned()
             .unwrap_or_else(|| Arc::new(Notify::new()));
         tokio::spawn(async move {
+            let mut last_rev: Option<u64> = None;
+            let mut last_telemetry_at = std::time::Instant::now() - Duration::from_secs(60);
+            let mut player_cache: HashMap<String, (String, String, Option<u32>, f64)> =
+                HashMap::new();
+            let mut match_trackers: HashMap<String, ActiveMatchTracker> = HashMap::new();
             loop {
-                match fetch_site_once(&site.client).await {
-                    Ok((ver, rooms, guard_cfg)) => {
-                        let eng_guard = eng_c.read().expect("eng read");
-                        store_c.apply_site_success(
-                            &site.site_id,
-                            &site.client,
+                let wait_s = if last_rev.is_some() { 10 } else { 0 };
+                let poll_fut = fetch_site_once(&site.client, last_rev, wait_s);
+                let result = tokio::select! {
+                    r = poll_fut => Some(r),
+                    _ = poke.notified() => {
+                        // 有管理操作主动唤醒时，重置 since_rev 立即拉取最新完整快照
+                        last_rev = None;
+                        None
+                    }
+                };
+                if let Some(res) = result {
+                    match res {
+                        Ok(SitePollOutcome::NotModified(rev)) => {
+                            last_rev = Some(rev);
+                        }
+                        Ok(SitePollOutcome::Updated {
                             ver,
                             rooms,
                             guard_cfg,
-                            Some(&eng_guard),
-                            db_c.as_deref(),
-                        );
+                            rev,
+                        }) => {
+                            last_rev = rev;
+                            let eng_guard = eng_c.read().expect("eng read");
+                            if let Some(ref st_db) = stats_c {
+                                ingest_rooms_into_stats(
+                                    &site.site_id,
+                                    &rooms,
+                                    &eng_guard,
+                                    st_db,
+                                    &mut player_cache,
+                                    &mut match_trackers,
+                                );
+                            }
+                            store_c.apply_site_success(
+                                &site.site_id,
+                                &site.client,
+                                ver,
+                                rooms,
+                                guard_cfg,
+                                Some(&eng_guard),
+                                db_c.as_deref(),
+                            );
+                        }
+                        Err(e) => {
+                            last_rev = None;
+                            store_c.apply_site_failure(&site.site_id, e);
+                        }
                     }
-                    Err(e) => {
-                        store_c.apply_site_failure(&site.site_id, e);
+
+                    // 每 10 秒顺带拉一次零子进程节点遥测（老节点返回 404 时静默忽略）
+                    if last_telemetry_at.elapsed() >= Duration::from_secs(10) {
+                        last_telemetry_at = std::time::Instant::now();
+                        if let Ok(tel) = site.client.telemetry().await
+                            && tel.get("ok").and_then(Value::as_bool) == Some(true)
+                        {
+                            store_c.apply_site_telemetry(&site.site_id, tel);
+                        }
+                    }
+
+                    // 新节点支持长轮询时无需再 sleep poll_dur；老节点或出错时走原退避周期
+                    if last_rev.is_none() {
+                        tokio::select! {
+                            _ = tokio::time::sleep(poll_dur) => {}
+                            _ = poke.notified() => {}
+                        }
                     }
                 }
-                tokio::select! {
-                    _ = tokio::time::sleep(poll_dur) => {}
-                    _ = poke.notified() => {}
+            }
+        });
+    }
+
+    // 后台每 5 分钟采样一次全服上座率，并每天滚动清理超过 90 天的旧统计
+    if let Some(st_db) = stats {
+        let store_occ = store;
+        tokio::spawn(async move {
+            let mut last_prune = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                let (online, active_rooms, total_rooms) = store_occ.occupancy_counts();
+                let _ = st_db.record_occupancy(now_epoch(), online, active_rooms, total_rooms);
+                if last_prune.elapsed() >= Duration::from_secs(86400) {
+                    last_prune = std::time::Instant::now();
+                    let _ = st_db.prune_older_than_days(DEFAULT_RETENTION_DAYS);
                 }
             }
         });
     }
 }
 
+enum SitePollOutcome {
+    NotModified(u64),
+    Updated {
+        ver: String,
+        rooms: HashMap<String, Value>,
+        guard_cfg: HashMap<String, Value>,
+        rev: Option<u64>,
+    },
+}
+
 async fn fetch_site_once(
     client: &AgentClient,
-) -> Result<(String, HashMap<String, Value>, HashMap<String, Value>), String> {
-    // 优先走批量 /states（单次请求拿到所有房间状态 + deckguard 配置）
-    if let Ok(val) = client.states(false).await
-        && val.get("ok").and_then(Value::as_bool) == Some(true)
-        && let Some(Value::Object(containers)) = val.get("containers")
-    {
-        let ver = val
-            .get("agent_version")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let mut rooms = HashMap::new();
-        for (k, v) in containers {
-            rooms.insert(k.clone(), v.clone());
+    since_rev: Option<u64>,
+    wait_s: u64,
+) -> Result<SitePollOutcome, String> {
+    // 优先走批量 /states（支持长轮询唤醒 + ETag 304 + 完整快照）
+    match client.poll_states(false, since_rev, wait_s).await {
+        Ok(StatesPollResult::NotModified { rev }) => {
+            return Ok(SitePollOutcome::NotModified(rev));
         }
-        let mut guard_cfg = HashMap::new();
-        if let Some(Value::Object(cfg)) = val.get("deckguard").and_then(|d| d.get("config")) {
-            for (k, v) in cfg {
-                guard_cfg.insert(k.clone(), v.clone());
+        Ok(StatesPollResult::Modified { data: val, rev })
+            if val.get("ok").and_then(Value::as_bool) == Some(true) =>
+        {
+            if let Some(Value::Object(containers)) = val.get("containers") {
+                let ver = val
+                    .get("agent_version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let mut rooms = HashMap::new();
+                for (k, v) in containers {
+                    rooms.insert(k.clone(), v.clone());
+                }
+                let mut guard_cfg = HashMap::new();
+                if let Some(Value::Object(cfg)) = val.get("deckguard").and_then(|d| d.get("config"))
+                {
+                    for (k, v) in cfg {
+                        guard_cfg.insert(k.clone(), v.clone());
+                    }
+                }
+                return Ok(SitePollOutcome::Updated {
+                    ver,
+                    rooms,
+                    guard_cfg,
+                    rev,
+                });
             }
         }
-        return Ok((ver, rooms, guard_cfg));
+        _ => {}
     }
 
     // 兼容老节点：回退 /servers + /deckguard + 逐容器 /state
@@ -922,7 +1224,12 @@ async fn fetch_site_once(
             rooms.insert(name, st);
         }
     }
-    Ok((ver, rooms, guard_cfg))
+    Ok(SitePollOutcome::Updated {
+        ver,
+        rooms,
+        guard_cfg,
+        rev: None,
+    })
 }
 
 #[cfg(test)]

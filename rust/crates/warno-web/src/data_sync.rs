@@ -284,7 +284,88 @@ impl DataSyncManager {
         }))
     }
 
-    /// 从云端 `manifest.json`（GitHub Releases / R2 / CF Pages）一键拉取并校验落盘。
+    pub fn file_matches_local_sha256(&self, rel: &str, expected_sha: &str) -> bool {
+        let target = self.target_path_for_rel(rel);
+        let Ok(bytes) = fs::read(&target) else {
+            return false;
+        };
+        Self::sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha.trim())
+    }
+
+    /// 离线比对一份 manifest 与本地文件：仅筛出新增或 SHA-256 发生变化的增量文件。
+    pub fn diff_manifest_against_local(&self, manifest: &Value) -> Result<Value, String> {
+        let files = manifest
+            .get("files")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "manifest.json 缺少 files 数组".to_string())?;
+        let remote_ver = manifest
+            .get("data_version")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let local_ver = self.store.data_version();
+
+        let mut changed_meta = Vec::new();
+        let mut changed_images_count = 0usize;
+        let mut changed_count = 0usize;
+        let mut unchanged_count = 0usize;
+        let mut changed_bytes = 0u64;
+
+        for f in files {
+            let rel = f
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "manifest 文件项缺少 path".to_string())?;
+            Self::validate_rel_path(rel)?;
+            let sha = f
+                .get("sha256")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("manifest 文件项 {rel} 缺少 sha256"))?;
+            if self.file_matches_local_sha256(rel, sha) {
+                unchanged_count += 1;
+            } else {
+                changed_count += 1;
+                changed_bytes += f.get("size").and_then(Value::as_u64).unwrap_or(0);
+                if rel.starts_with("images/") {
+                    changed_images_count += 1;
+                } else {
+                    changed_meta.push(rel.to_string());
+                }
+            }
+        }
+
+        Ok(json!({
+            "ok": true,
+            "current_version": local_ver,
+            "remote_version": remote_ver,
+            "up_to_date": changed_count == 0 && (remote_ver.is_empty() || remote_ver == local_ver),
+            "total_files": files.len(),
+            "changed_files": changed_count,
+            "unchanged_files": unchanged_count,
+            "changed_meta": changed_meta,
+            "changed_images_count": changed_images_count,
+            "estimated_download_bytes": changed_bytes,
+        }))
+    }
+
+    /// 纯只读检查云端 `manifest.json`（GitHub / R2 / CF Pages），返回新增/变动补丁预览。
+    pub async fn check_feed(&self, feed_url_override: Option<&str>) -> Result<Value, String> {
+        let feed_url = feed_url_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.default_feed_url.trim());
+        if feed_url.is_empty() {
+            return Err(
+                "未配置 DATA_FEED_URL（请传 feed_url 或启动参数 --data-feed-url）".to_string(),
+            );
+        }
+        let manifest_bytes = fetch_url_bytes(feed_url, 20, 4 * 1024 * 1024).await?;
+        let manifest: Value = serde_json::from_slice(&manifest_bytes)
+            .map_err(|e| format!("解析 manifest.json 失败: {e}"))?;
+        self.diff_manifest_against_local(&manifest)
+    }
+
+    /// 从云端 `manifest.json`（GitHub Releases / R2 / CF Pages）按 SHA-256 增量拉取并校验落盘。
     pub async fn pull_from_feed(&self, feed_url_override: Option<&str>) -> Result<Value, String> {
         let feed_url = feed_url_override
             .map(str::trim)
@@ -316,6 +397,7 @@ impl DataSyncManager {
         let beg = self.begin()?;
         let tx_id = beg["tx_id"].as_str().expect("tx_id").to_string();
         let mut batch = Vec::new();
+        let mut skipped_unchanged = 0usize;
         for f in files {
             let rel = f
                 .get("path")
@@ -326,6 +408,11 @@ impl DataSyncManager {
                 .get("sha256")
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("manifest 文件项 {rel} 缺少 sha256"))?;
+            // 本地文件哈希已一致则直接跳过，实现真正增量补丁热更
+            if self.file_matches_local_sha256(rel, sha) {
+                skipped_unchanged += 1;
+                continue;
+            }
             let dl_url = f
                 .get("url")
                 .and_then(Value::as_str)
@@ -338,9 +425,17 @@ impl DataSyncManager {
                 "content_b64": B64.encode(&bytes),
             }));
         }
-        self.upload(&tx_id, &batch)?;
+        let downloaded = batch.len();
+        if !batch.is_empty() {
+            self.upload(&tx_id, &batch)?;
+        }
         let ver = manifest.get("data_version").and_then(Value::as_str);
-        self.commit(&tx_id, ver, true, Some(&manifest)).await
+        let mut res = self.commit(&tx_id, ver, true, Some(&manifest)).await?;
+        if let Some(m) = res.as_object_mut() {
+            m.insert("downloaded".to_string(), json!(downloaded));
+            m.insert("skipped_unchanged".to_string(), json!(skipped_unchanged));
+        }
+        Ok(res)
     }
 }
 
@@ -371,5 +466,49 @@ fn prune_old_backups(root: &Path, keep: usize) {
         for d in dirs.into_iter().take(rm_n) {
             let _ = fs::remove_dir_all(&d);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_diff_skips_unchanged_local_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().to_path_buf();
+        let images_dir = data_root.join("web/images");
+        fs::create_dir_all(data_root.join("meta")).unwrap();
+        fs::create_dir_all(images_dir.join("units")).unwrap();
+
+        let existing_meta = b"{\"422\":{\"playable\":true}}";
+        let existing_img = b"fake-webp-bytes";
+        fs::write(data_root.join("meta/divisions_meta.json"), existing_meta).unwrap();
+        fs::write(images_dir.join("units/u1.webp"), existing_img).unwrap();
+
+        let store = Arc::new(Store::new(Vec::new(), "r217300".to_string()));
+        let eng = Arc::new(RwLock::new(DeckEngine::load_from_dir(
+            &data_root.join("meta"),
+        )));
+        let ops = OpsBridge::new(store.clone(), None, eng.clone());
+        let mgr = DataSyncManager::new(data_root, images_dir, String::new(), store, eng, ops);
+
+        let manifest = json!({
+            "data_version": "r217301",
+            "files": [
+                { "path": "meta/divisions_meta.json", "sha256": DataSyncManager::sha256_hex(existing_meta), "size": existing_meta.len() },
+                { "path": "images/units/u1.webp", "sha256": DataSyncManager::sha256_hex(existing_img), "size": existing_img.len() },
+                { "path": "meta/unit_names.json", "sha256": "deadbeef", "size": 1024 },
+                { "path": "images/units/u_new.webp", "sha256": "cafebabe", "size": 2048 }
+            ]
+        });
+
+        let diff = mgr.diff_manifest_against_local(&manifest).unwrap();
+        assert_eq!(diff["up_to_date"], false);
+        assert_eq!(diff["unchanged_files"], 2);
+        assert_eq!(diff["changed_files"], 2);
+        assert_eq!(diff["changed_images_count"], 1);
+        assert_eq!(diff["changed_meta"], json!(["meta/unit_names.json"]));
+        assert_eq!(diff["estimated_download_bytes"], 3072);
     }
 }

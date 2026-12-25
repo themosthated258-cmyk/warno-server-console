@@ -18,6 +18,9 @@ pub const MAX_RAW_LINES: usize = 2000;
 pub const MAX_BANS: usize = 200;
 pub const MAX_RCON_LOG: usize = 300;
 pub const MAX_OFFLINE_PLAYERS: usize = 200;
+pub const MAX_OBSERVERS: usize = 32;
+pub const MAX_CONN_ANOMALIES: usize = 120;
+pub const CONN_ANOMALY_WINDOW_S: f64 = 60.0;
 pub const PLAYER_TTL_S: f64 = 3.0 * 3600.0;
 pub const PRUNE_EVERY: u64 = 3000;
 pub const DECK_EMPTY_GRACE_S: f64 = 10.0;
@@ -162,6 +165,13 @@ impl Player {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Observer {
+    pub id: String,
+    pub ip: String,
+    pub joined_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RawLogLine {
     pub at: f64,
     pub line: String,
@@ -218,6 +228,11 @@ pub struct ServerInfo {
     pub container_running: bool,
     pub boot_count: u64,
     pub last_event_at: Option<f64>,
+    pub launching: bool,
+    pub launch_cancel_count: u64,
+    pub db_timeout_count: u64,
+    pub last_db_timeout_at: Option<f64>,
+    pub banlist_reloaded_at: Option<f64>,
 }
 
 impl Default for ServerInfo {
@@ -248,6 +263,11 @@ impl Default for ServerInfo {
             container_running: true,
             boot_count: 0,
             last_event_at: None,
+            launching: false,
+            launch_cancel_count: 0,
+            db_timeout_count: 0,
+            last_db_timeout_at: None,
+            banlist_reloaded_at: None,
         }
     }
 }
@@ -298,6 +318,11 @@ impl ServerInfo {
             "container_running": self.container_running,
             "boot_count": self.boot_count,
             "last_event_at": self.last_event_at,
+            "launching": self.launching,
+            "launch_cancel_count": self.launch_cancel_count,
+            "db_timeout_count": self.db_timeout_count,
+            "last_db_timeout_at": self.last_db_timeout_at,
+            "banlist_reloaded_at": self.banlist_reloaded_at,
         })
     }
 }
@@ -317,6 +342,9 @@ pub struct RoomState {
     pub events: VecDeque<Value>,
     pub raw_lines: VecDeque<RawLogLine>,
     pub players: IndexMap<String, Player>,
+    pub observers: IndexMap<String, Observer>,
+    pub conn_anomaly_ts: VecDeque<f64>,
+    pub last_roster_activity_at: f64,
     pub bans: VecDeque<BanRecord>,
     pub rcon_log: VecDeque<RconLogEntry>,
     pub rejected: IndexMap<String, VarWarning>,
@@ -349,6 +377,9 @@ impl RoomState {
             events: VecDeque::with_capacity(MAX_EVENTS),
             raw_lines: VecDeque::with_capacity(MAX_RAW_LINES),
             players: IndexMap::new(),
+            observers: IndexMap::new(),
+            conn_anomaly_ts: VecDeque::with_capacity(MAX_CONN_ANOMALIES),
+            last_roster_activity_at: 0.0,
             bans: VecDeque::with_capacity(MAX_BANS),
             rcon_log: VecDeque::with_capacity(MAX_RCON_LOG),
             rejected: IndexMap::new(),
@@ -414,6 +445,9 @@ impl RoomState {
         self.server.game_state = Some(state);
         self.server.game_phase = phase_key.clone();
         self.server.game_phase_label = phase_label.clone();
+        if matches!(state, 51..=53) {
+            self.server.launching = false;
+        }
         if !source.is_empty() {
             self.server.game_phase_source = source.to_string();
         } else if let Some(en) = engine_name {
@@ -451,7 +485,28 @@ impl RoomState {
                 p.clear_match_state();
             }
         }
+        self.observers.clear();
+        self.server.launching = false;
         self.rcon_online = Some(Vec::new());
+    }
+
+    pub fn record_conn_anomaly(&mut self, at: f64) {
+        while self.conn_anomaly_ts.len() >= MAX_CONN_ANOMALIES {
+            self.conn_anomaly_ts.pop_front();
+        }
+        self.conn_anomaly_ts.push_back(at);
+        let cutoff = at - 300.0;
+        while self.conn_anomaly_ts.front().is_some_and(|&t| t < cutoff) {
+            self.conn_anomaly_ts.pop_front();
+        }
+    }
+
+    pub fn recent_conn_anomalies(&self, now: f64, window_s: f64) -> usize {
+        let cutoff = now - window_s;
+        self.conn_anomaly_ts
+            .iter()
+            .filter(|&&t| t >= cutoff)
+            .count()
     }
 
     pub fn mark_container_down(&mut self) {
@@ -654,6 +709,10 @@ impl RoomState {
             "container_present": self.server.container_present,
             "last_event_at": self.server.last_event_at,
             "warning_count": self.rejected.len(),
+            "observers_count": self.observers.len(),
+            "launching": self.server.launching,
+            "db_timeout_count": self.server.db_timeout_count,
+            "recent_conn_anomalies": self.recent_conn_anomalies(now_epoch_f64(), CONN_ANOMALY_WINDOW_S),
         })
     }
 
@@ -662,6 +721,9 @@ impl RoomState {
         let online_count = online.len();
         let uptime_s = (now_epoch_f64() - self.started_at).max(0.0).round() as u64;
         let warnings: Vec<&VarWarning> = self.rejected.values().collect();
+        let observers: Vec<&Observer> = self.observers.values().collect();
+        let recent_conn_anomalies =
+            self.recent_conn_anomalies(now_epoch_f64(), CONN_ANOMALY_WINDOW_S);
         let mut obj = json!({
             "agent_version": AGENT_VERSION,
             "build": AGENT_BUILD,
@@ -673,6 +735,9 @@ impl RoomState {
             "online_players": online,
             "online_count": online_count,
             "online_source": online_source,
+            "observers": observers,
+            "observers_count": self.observers.len(),
+            "recent_conn_anomalies": recent_conn_anomalies,
             "container_running": self.server.container_running,
             "roster_mismatches": self.roster_mismatches,
             "rcon_at": self.rcon_at,

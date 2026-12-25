@@ -36,6 +36,7 @@ use crate::db::{
     permission_labels_json, role_defaults_json, role_labels_json,
 };
 use crate::ops::OpsBridge;
+use crate::stats_db::StatsDB;
 use crate::store::{Store, load_config_sites, spawn_site_pollers};
 use crate::traffic::TrafficMeter;
 
@@ -76,6 +77,7 @@ pub struct WebConfig {
 pub struct WebCtx {
     pub store: Arc<Store>,
     pub db: Option<Arc<AuthDB>>,
+    pub stats: Option<Arc<StatsDB>>,
     pub ops: OpsBridge,
     pub sync: DataSyncManager,
     pub deck_engine: Arc<RwLock<DeckEngine>>,
@@ -1124,6 +1126,150 @@ async fn handle_api_get(
         };
     }
 
+    // 1.5) 历史统计、玩家双身份证档案与节点遥测接口
+    match path {
+        "/api/stats/players" => {
+            let (user, _) = match auth_check(ctx, headers, "view", None, true) {
+                Ok(v) => v,
+                Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+            };
+            let Some(ref stats) = ctx.stats else {
+                return json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    503,
+                    json!({ "ok": false, "error": "统计库未启用" }),
+                    &[],
+                );
+            };
+            let q = query.get("q").map(String::as_str).unwrap_or("");
+            let div_filter = query
+                .get("division")
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            let lim = query
+                .get("limit")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(50);
+            let off = query
+                .get("offset")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let include_ip = user
+                .as_ref()
+                .is_some_and(|u| matches!(u.role.as_str(), "admin" | "superadmin"));
+            return match stats.search_players(q, div_filter, lim, off, include_ip) {
+                Ok(v) => json_resp(ctx, headers, user.as_ref(), 200, v, &[]),
+                Err(e) => json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    500,
+                    json!({ "ok": false, "error": e }),
+                    &[],
+                ),
+            };
+        }
+        "/api/stats/matches" => {
+            let (user, _) = match auth_check(ctx, headers, "view", None, true) {
+                Ok(v) => v,
+                Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+            };
+            let Some(ref stats) = ctx.stats else {
+                return json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    503,
+                    json!({ "ok": false, "error": "统计库未启用" }),
+                    &[],
+                );
+            };
+            let room = query.get("room").map(String::as_str).unwrap_or("");
+            let lim = query
+                .get("limit")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(50);
+            return match stats.recent_matches(room, lim) {
+                Ok(items) => json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    200,
+                    json!({ "ok": true, "items": items }),
+                    &[],
+                ),
+                Err(e) => json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    500,
+                    json!({ "ok": false, "error": e }),
+                    &[],
+                ),
+            };
+        }
+        "/api/stats/overview" => {
+            let (user, _) = match auth_check(ctx, headers, "view", None, true) {
+                Ok(v) => v,
+                Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+            };
+            let Some(ref stats) = ctx.stats else {
+                return json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    503,
+                    json!({ "ok": false, "error": "统计库未启用" }),
+                    &[],
+                );
+            };
+            let days = query
+                .get("days")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(7);
+            return match stats.overview(days) {
+                Ok(v) => json_resp(ctx, headers, user.as_ref(), 200, v, &[]),
+                Err(e) => json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    500,
+                    json!({ "ok": false, "error": e }),
+                    &[],
+                ),
+            };
+        }
+        "/api/telemetry" => {
+            let (user, _) = match auth_check(ctx, headers, "view", None, true) {
+                Ok(v) => v,
+                Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+            };
+            let is_admin = user
+                .as_ref()
+                .is_some_and(|u| matches!(u.role.as_str(), "admin" | "superadmin"));
+            if !is_admin {
+                return json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    403,
+                    json!({ "ok": false, "error": "宿主机与容器硬件遥测仅管理员可见" }),
+                    &[],
+                );
+            }
+            return json_resp(
+                ctx,
+                headers,
+                user.as_ref(),
+                200,
+                ctx.store.sites_telemetry_json(),
+                &[],
+            );
+        }
+        _ => {}
+    }
+
     // 2) superadmin 管理接口
     if path.starts_with("/api/admin/") {
         let (user, _) = match auth_check(ctx, headers, "view", None, true) {
@@ -1265,6 +1411,20 @@ async fn handle_api_get(
                     }),
                     &[],
                 );
+            }
+            "/api/admin/data-sync/check" => {
+                let feed_url = query.get("feed_url").map(String::as_str);
+                return match ctx.sync.check_feed(feed_url).await {
+                    Ok(v) => json_resp(ctx, headers, user.as_ref(), 200, v, &[]),
+                    Err(e) => json_resp(
+                        ctx,
+                        headers,
+                        user.as_ref(),
+                        400,
+                        json!({ "ok": false, "error": e }),
+                        &[],
+                    ),
+                };
             }
             _ => {}
         }
@@ -2085,7 +2245,8 @@ async fn handle_api_post(
                     .unwrap_or(false);
                 let reason = body.get("reason").and_then(Value::as_str).unwrap_or("");
                 let scope = body.get("scope").and_then(Value::as_str).unwrap_or("room");
-                ctx.ops
+                let r = ctx
+                    .ops
                     .ban(
                         &room,
                         &pids,
@@ -2097,7 +2258,21 @@ async fn handle_api_post(
                         user.as_ref(),
                         ip,
                     )
-                    .await
+                    .await;
+                if r.is_ok()
+                    && let Some(ref st_db) = ctx.stats
+                {
+                    let now = now_epoch();
+                    let until = if hours > 0.0 {
+                        Some((now + hours * 3600.0).min(2_147_483_647.0))
+                    } else {
+                        None
+                    };
+                    for pid in &pids {
+                        let _ = st_db.record_ban(pid, now, until, reason);
+                    }
+                }
+                r
             }
             "unban" => {
                 let mut pids = parse_string_vec(body.get("player_ids"));
@@ -2111,9 +2286,18 @@ async fn handle_api_post(
                     .get("merge_all")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                ctx.ops
+                let r = ctx
+                    .ops
                     .unban(&room, &pids, &rooms, merge_all, user.as_ref(), ip)
-                    .await
+                    .await;
+                if r.is_ok()
+                    && let Some(ref st_db) = ctx.stats
+                {
+                    for pid in &pids {
+                        let _ = st_db.clear_ban(pid);
+                    }
+                }
+                r
             }
             "ban-sync" => {
                 let (_canon, _bare, cli) = match ctx.ops.resolve(&room) {
@@ -2542,13 +2726,37 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
         ops.clone(),
     );
 
+    let stats_path = cfg
+        .db_path
+        .as_ref()
+        .and_then(|p| p.parent().map(|dir| dir.join("warno_stats.db")))
+        .unwrap_or_else(|| cfg.data_root.join("data").join("warno_stats.db"));
+    let stats: Option<Arc<StatsDB>> = if cfg.demo {
+        None
+    } else {
+        match StatsDB::open(&stats_path) {
+            Ok(s) => Some(Arc::new(s)),
+            Err(e) => {
+                eprintln!("[web] 警告：打开统计库失败 ({}): {e}", stats_path.display());
+                None
+            }
+        }
+    };
+
     if !cfg.demo {
-        spawn_site_pollers(store.clone(), cfg.interval, deck_engine.clone(), db.clone());
+        spawn_site_pollers(
+            store.clone(),
+            cfg.interval,
+            deck_engine.clone(),
+            db.clone(),
+            stats.clone(),
+        );
     }
 
     let ctx = WebCtx {
         store,
         db,
+        stats,
         ops,
         sync,
         deck_engine,

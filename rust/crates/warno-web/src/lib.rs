@@ -5,6 +5,7 @@ pub mod data_sync;
 pub mod db;
 pub mod ops;
 pub mod server;
+pub mod stats_db;
 pub mod store;
 pub mod traffic;
 

@@ -21,6 +21,12 @@ pub const MAX_FEED_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_REDIRECTS: usize = 6;
 
 #[derive(Debug, Clone)]
+pub enum StatesPollResult {
+    Modified { data: Value, rev: Option<u64> },
+    NotModified { rev: u64 },
+}
+
+#[derive(Debug, Clone)]
 pub struct AgentError {
     pub status: Option<u16>,
     pub data: Option<Value>,
@@ -227,12 +233,15 @@ impl AgentClient {
         Err(last_err)
     }
 
-    async fn request_once(
+    async fn request_raw_once(
         &self,
         method: Method,
         path_and_query: &str,
         body: Option<&Value>,
-    ) -> Result<Value, AgentError> {
+        if_none_match: Option<&str>,
+        timeout_override: Option<Duration>,
+    ) -> Result<(u16, Option<u64>, Bytes), AgentError> {
+        let req_timeout = timeout_override.unwrap_or(self.timeout);
         let addr = format!("{}:{}", self.host, self.port);
         let tcp = tokio::time::timeout(self.timeout, TcpStream::connect(&addr))
             .await
@@ -265,6 +274,9 @@ impl AgentClient {
         if !self.token.is_empty() {
             req_builder = req_builder.header("X-Agent-Token", &self.token);
         }
+        if let Some(etag) = if_none_match {
+            req_builder = req_builder.header("If-None-Match", etag);
+        }
         if body.is_some() {
             req_builder = req_builder
                 .header("Content-Type", "application/json; charset=utf-8")
@@ -274,7 +286,7 @@ impl AgentClient {
             .body(Full::new(Bytes::from(payload_bytes)))
             .map_err(|e| AgentError::transport(e.to_string()))?;
 
-        let (status, raw_bytes) = if self.is_https {
+        let (status, rev_hdr, raw_bytes) = if self.is_https {
             let connector = self.tls_connector.as_ref().ok_or_else(|| {
                 AgentError::transport("HTTPS 节点未配置 agent_fingerprint，拒绝连接")
             })?;
@@ -293,16 +305,33 @@ impl AgentClient {
             tokio::spawn(async move {
                 let _ = conn.await;
             });
-            let resp = tokio::time::timeout(self.timeout, sender.send_request(req))
+            let resp = tokio::time::timeout(req_timeout, sender.send_request(req))
                 .await
                 .map_err(|_| AgentError::transport("等待节点响应超时"))?
                 .map_err(|e| AgentError::transport(format!("发送请求失败: {e}")))?;
             let status = resp.status().as_u16();
+            let rev_hdr = resp
+                .headers()
+                .get("X-Agent-Rev")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .or_else(|| {
+                    resp.headers()
+                        .get("ETag")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| {
+                            s.trim()
+                                .trim_start_matches("W/")
+                                .trim_matches('"')
+                                .parse::<u64>()
+                                .ok()
+                        })
+                });
             let collected = tokio::time::timeout(self.timeout, resp.into_body().collect())
                 .await
                 .map_err(|_| AgentError::transport("读取节点响应体超时"))?
                 .map_err(|e| AgentError::transport(format!("读取响应体失败: {e}")))?;
-            (status, collected.to_bytes())
+            (status, rev_hdr, collected.to_bytes())
         } else {
             let io = TokioIo::new(tcp);
             let (mut sender, conn) = http1::handshake(io)
@@ -311,17 +340,46 @@ impl AgentClient {
             tokio::spawn(async move {
                 let _ = conn.await;
             });
-            let resp = tokio::time::timeout(self.timeout, sender.send_request(req))
+            let resp = tokio::time::timeout(req_timeout, sender.send_request(req))
                 .await
                 .map_err(|_| AgentError::transport("等待节点响应超时"))?
                 .map_err(|e| AgentError::transport(format!("发送请求失败: {e}")))?;
             let status = resp.status().as_u16();
+            let rev_hdr = resp
+                .headers()
+                .get("X-Agent-Rev")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .or_else(|| {
+                    resp.headers()
+                        .get("ETag")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| {
+                            s.trim()
+                                .trim_start_matches("W/")
+                                .trim_matches('"')
+                                .parse::<u64>()
+                                .ok()
+                        })
+                });
             let collected = tokio::time::timeout(self.timeout, resp.into_body().collect())
                 .await
                 .map_err(|_| AgentError::transport("读取节点响应体超时"))?
                 .map_err(|e| AgentError::transport(format!("读取响应体失败: {e}")))?;
-            (status, collected.to_bytes())
+            (status, rev_hdr, collected.to_bytes())
         };
+        Ok((status, rev_hdr, raw_bytes))
+    }
+
+    async fn request_once(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, AgentError> {
+        let (status, _rev, raw_bytes) = self
+            .request_raw_once(method, path_and_query, body, None, None)
+            .await?;
 
         let parsed: Option<Value> = serde_json::from_slice(&raw_bytes).ok();
         if status >= 400 {
@@ -333,6 +391,56 @@ impl AgentClient {
             return Err(AgentError::http(status, parsed, msg));
         }
         parsed.ok_or_else(|| AgentError::transport("节点返回非合法 JSON"))
+    }
+
+    /// 长轮询 + ETag `304` 完整快照拉取（对老 Python 节点自动无感退回普通 200）。
+    pub async fn poll_states(
+        &self,
+        full: bool,
+        since_rev: Option<u64>,
+        wait_s: u64,
+    ) -> Result<StatesPollResult, AgentError> {
+        let mut qs = format!("/states?full={}", u8::from(full));
+        let mut etag_buf = None;
+        let mut timeout_override = None;
+        if let Some(rev) = since_rev {
+            qs.push_str(&format!("&since_rev={rev}"));
+            if wait_s > 0 {
+                qs.push_str(&format!("&wait={wait_s}"));
+                timeout_override = Some(self.timeout + Duration::from_secs(wait_s + 2));
+            }
+            etag_buf = Some(format!("\"{rev}\""));
+        }
+        let (status, rev_hdr, raw_bytes) = self
+            .request_raw_once(
+                Method::GET,
+                &qs,
+                None,
+                etag_buf.as_deref(),
+                timeout_override,
+            )
+            .await?;
+        if status == 304 {
+            return Ok(StatesPollResult::NotModified {
+                rev: rev_hdr.or(since_rev).unwrap_or(0),
+            });
+        }
+        let parsed: Option<Value> = serde_json::from_slice(&raw_bytes).ok();
+        if status >= 400 {
+            let msg = parsed
+                .as_ref()
+                .and_then(|v| v.get("error").and_then(Value::as_str))
+                .map(String::from)
+                .unwrap_or_else(|| format!("节点返回 HTTP {status}"));
+            return Err(AgentError::http(status, parsed, msg));
+        }
+        let data = parsed.ok_or_else(|| AgentError::transport("节点返回非合法 JSON"))?;
+        let rev = rev_hdr.or_else(|| data.get("rev").and_then(Value::as_u64));
+        Ok(StatesPollResult::Modified { data, rev })
+    }
+
+    pub async fn telemetry(&self) -> Result<Value, AgentError> {
+        self.get_json("/telemetry").await
     }
 
     pub async fn health(&self) -> Result<Value, AgentError> {

@@ -1,0 +1,785 @@
+//! 独立统计与玩家身份证档案库（`warno_stats.db`，与 `warno_web.db` 物理隔离，SQLite WAL + 90 天滚动清理）。
+//! 极简克制设计：
+//! - 玩家档案以 `eugnet_id` + `steam64` 双身份证绑定，仅沉淀当前名/历史曾用名马甲、玩过的师团、
+//!   首次与最后来过时间、以及有效封禁的时间/原因/倒计时（不记踢人/封禁次数，不记最后房间）；
+//! - 玩家历史 IP 仅对 `admin/superadmin` 开放，普通登录用户自动脱敏剥离。
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::Mutex;
+
+use crate::db::now_epoch;
+
+pub const DEFAULT_RETENTION_DAYS: u64 = 90;
+const MAX_ALIASES_PER_PLAYER: usize = 30;
+const MAX_DIVISIONS_PER_PLAYER: usize = 120;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AliasRecord {
+    pub name: String,
+    pub first_at: f64,
+    pub last_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DivisionRecord {
+    pub name: String,
+    pub count: u64,
+    pub last_at: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlayerSighting<'a> {
+    pub eugnet_id: &'a str,
+    pub steam64: &'a str,
+    pub name: &'a str,
+    pub ip: &'a str,
+    pub division_id: Option<u32>,
+    pub division_name: &'a str,
+    pub seen_at: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchRecordInput {
+    pub room_id: String,
+    pub map: String,
+    pub started_at: f64,
+    pub ended_at: f64,
+    pub peak_players: i64,
+    pub divisions: Vec<u32>,
+    pub db_timeout: bool,
+}
+
+pub struct StatsDB {
+    conn: Mutex<Connection>,
+}
+
+impl StatsDB {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建统计库目录失败: {e}"))?;
+        }
+        let conn = Connection::open(path).map_err(|e| format!("打开统计库失败: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA auto_vacuum=INCREMENTAL;
+             PRAGMA busy_timeout=5000;",
+        )
+        .map_err(|e| format!("初始化统计库 PRAGMA 失败: {e}"))?;
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS players_profile (
+                eugnet_id TEXT PRIMARY KEY,
+                steam64 TEXT NOT NULL DEFAULT '',
+                current_name TEXT NOT NULL DEFAULT '',
+                aliases_json TEXT NOT NULL DEFAULT '[]',
+                divisions_json TEXT NOT NULL DEFAULT '{}',
+                first_seen_at REAL NOT NULL,
+                last_seen_at REAL NOT NULL,
+                last_ip TEXT NOT NULL DEFAULT '',
+                ban_at REAL,
+                ban_until REAL,
+                ban_reason TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_players_steam64 ON players_profile(steam64);
+            CREATE INDEX IF NOT EXISTS idx_players_last_seen ON players_profile(last_seen_at DESC);
+
+            CREATE TABLE IF NOT EXISTS match_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_id TEXT NOT NULL,
+                map TEXT NOT NULL,
+                started_at REAL NOT NULL,
+                ended_at REAL NOT NULL,
+                duration_s INTEGER NOT NULL,
+                peak_players INTEGER NOT NULL,
+                divisions_json TEXT NOT NULL DEFAULT '[]',
+                db_timeout INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_match_ended ON match_history(ended_at DESC);
+
+            CREATE TABLE IF NOT EXISTS occupancy_samples (
+                ts REAL PRIMARY KEY,
+                online_players INTEGER NOT NULL,
+                active_rooms INTEGER NOT NULL,
+                total_rooms INTEGER NOT NULL
+            );",
+        )
+        .map_err(|e| format!("初始化统计表失败: {e}"))?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn record_player_sighting(&self, s: &PlayerSighting<'_>) -> Result<(), String> {
+        let eid = s.eugnet_id.trim();
+        if eid.is_empty() {
+            return Ok(());
+        }
+        let steam64 = s.steam64.trim();
+        let name = s.name.trim();
+        let ip = s.ip.trim();
+        let seen_at = if s.seen_at > 0.0 {
+            s.seen_at
+        } else {
+            now_epoch()
+        };
+
+        let conn = self.conn.lock().expect("stats db lock");
+        let existing: Option<(String, String, String, String, f64, String)> = conn
+            .query_row(
+                "SELECT steam64, current_name, aliases_json, divisions_json, first_seen_at, last_ip
+                 FROM players_profile WHERE eugnet_id = ?1",
+                params![eid],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let (old_steam, old_name, old_aliases_json, old_divs_json, first_seen, old_ip) = existing
+            .unwrap_or_else(|| {
+                (
+                    String::new(),
+                    String::new(),
+                    "[]".to_string(),
+                    "{}".to_string(),
+                    seen_at,
+                    String::new(),
+                )
+            });
+
+        let new_steam = if !steam64.is_empty() {
+            steam64.to_string()
+        } else {
+            old_steam
+        };
+        let new_name = if !name.is_empty() {
+            name.to_string()
+        } else {
+            old_name
+        };
+        let new_ip = if !ip.is_empty() {
+            ip.to_string()
+        } else {
+            old_ip
+        };
+
+        let mut aliases: Vec<AliasRecord> =
+            serde_json::from_str(&old_aliases_json).unwrap_or_default();
+        if !name.is_empty() {
+            if let Some(rec) = aliases.iter_mut().find(|a| a.name == name) {
+                rec.last_at = rec.last_at.max(seen_at);
+            } else {
+                aliases.push(AliasRecord {
+                    name: name.to_string(),
+                    first_at: seen_at,
+                    last_at: seen_at,
+                });
+                aliases.sort_by(|a, b| {
+                    b.last_at
+                        .partial_cmp(&a.last_at)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                if aliases.len() > MAX_ALIASES_PER_PLAYER {
+                    aliases.truncate(MAX_ALIASES_PER_PLAYER);
+                }
+            }
+        }
+
+        let mut divs: BTreeMap<String, DivisionRecord> =
+            serde_json::from_str(&old_divs_json).unwrap_or_default();
+        if let Some(div_id) = s.division_id {
+            let key = div_id.to_string();
+            let entry = divs.entry(key).or_insert_with(|| DivisionRecord {
+                name: if s.division_name.is_empty() {
+                    format!("Division #{div_id}")
+                } else {
+                    s.division_name.to_string()
+                },
+                count: 0,
+                last_at: 0.0,
+            });
+            if !s.division_name.is_empty() {
+                entry.name = s.division_name.to_string();
+            }
+            // 同一个师 10 分钟内重复采样不虚增次数，防止单局轮询刷高计数
+            if seen_at - entry.last_at >= 600.0 || entry.count == 0 {
+                entry.count = entry.count.saturating_add(1);
+            }
+            entry.last_at = entry.last_at.max(seen_at);
+            if divs.len() > MAX_DIVISIONS_PER_PLAYER
+                && let Some(oldest_key) = divs
+                    .iter()
+                    .min_by(|a, b| {
+                        a.1.last_at
+                            .partial_cmp(&b.1.last_at)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(k, _)| k.clone())
+            {
+                divs.remove(&oldest_key);
+            }
+        }
+
+        let aliases_str = serde_json::to_string(&aliases).unwrap_or_else(|_| "[]".to_string());
+        let divs_str = serde_json::to_string(&divs).unwrap_or_else(|_| "{}".to_string());
+
+        conn.execute(
+            "INSERT INTO players_profile
+                (eugnet_id, steam64, current_name, aliases_json, divisions_json, first_seen_at, last_seen_at, last_ip)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(eugnet_id) DO UPDATE SET
+                steam64 = excluded.steam64,
+                current_name = excluded.current_name,
+                aliases_json = excluded.aliases_json,
+                divisions_json = excluded.divisions_json,
+                first_seen_at = MIN(players_profile.first_seen_at, excluded.first_seen_at),
+                last_seen_at = MAX(players_profile.last_seen_at, excluded.last_seen_at),
+                last_ip = excluded.last_ip",
+            params![
+                eid,
+                new_steam,
+                new_name,
+                aliases_str,
+                divs_str,
+                first_seen,
+                seen_at,
+                new_ip
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 记录当前有效封禁状态（只留被封时间、到期时间与原因，不累记封禁次数）。
+    pub fn record_ban(
+        &self,
+        eugnet_id: &str,
+        ban_at: f64,
+        ban_until: Option<f64>,
+        reason: &str,
+    ) -> Result<(), String> {
+        let eid = eugnet_id.trim();
+        if eid.is_empty() {
+            return Ok(());
+        }
+        let now = if ban_at > 0.0 { ban_at } else { now_epoch() };
+        let conn = self.conn.lock().expect("stats db lock");
+        conn.execute(
+            "INSERT INTO players_profile
+                (eugnet_id, first_seen_at, last_seen_at, ban_at, ban_until, ban_reason)
+             VALUES (?1, ?2, ?2, ?3, ?4, ?5)
+             ON CONFLICT(eugnet_id) DO UPDATE SET
+                ban_at = excluded.ban_at,
+                ban_until = excluded.ban_until,
+                ban_reason = excluded.ban_reason",
+            params![eid, now, now, ban_until, reason.trim()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn clear_ban(&self, eugnet_id: &str) -> Result<(), String> {
+        let eid = eugnet_id.trim();
+        if eid.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().expect("stats db lock");
+        conn.execute(
+            "UPDATE players_profile SET ban_at = NULL, ban_until = NULL, ban_reason = '' WHERE eugnet_id = ?1",
+            params![eid],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn search_players(
+        &self,
+        query: &str,
+        division_filter: Option<u32>,
+        limit: i64,
+        offset: i64,
+        include_ip: bool,
+    ) -> Result<Value, String> {
+        let lim = limit.clamp(1, 200);
+        let off = offset.max(0);
+        let q = query.trim();
+        let now = now_epoch();
+
+        let conn = self.conn.lock().expect("stats db lock");
+        let mut items = Vec::new();
+
+        // 若带师团过滤，拉宽查询窗口并在内存中精准匹配 JSON key
+        let sql_limit = if division_filter.is_some() {
+            (lim + off).saturating_mul(4).clamp(100, 1000)
+        } else {
+            lim
+        };
+        let sql_offset = if division_filter.is_some() { 0 } else { off };
+
+        let like = format!("%{q}%");
+        let mut stmt = if q.is_empty() {
+            conn.prepare(
+                "SELECT eugnet_id, steam64, current_name, aliases_json, divisions_json,
+                        first_seen_at, last_seen_at, last_ip, ban_at, ban_until, ban_reason
+                 FROM players_profile
+                 ORDER BY last_seen_at DESC
+                 LIMIT ?1 OFFSET ?2",
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            conn.prepare(
+                "SELECT eugnet_id, steam64, current_name, aliases_json, divisions_json,
+                        first_seen_at, last_seen_at, last_ip, ban_at, ban_until, ban_reason
+                 FROM players_profile
+                 WHERE eugnet_id LIKE ?1
+                    OR steam64 LIKE ?1
+                    OR current_name LIKE ?1 COLLATE NOCASE
+                    OR aliases_json LIKE ?1 COLLATE NOCASE
+                 ORDER BY last_seen_at DESC
+                 LIMIT ?2 OFFSET ?3",
+            )
+            .map_err(|e| e.to_string())?
+        };
+
+        let div_key_filter = division_filter.map(|d| d.to_string());
+
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, f64>(5)?,
+                row.get::<_, f64>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<f64>>(8)?,
+                row.get::<_, Option<f64>>(9)?,
+                row.get::<_, String>(10)?,
+            ))
+        };
+
+        let raw_rows: Vec<_> = if q.is_empty() {
+            stmt.query_map(params![sql_limit, sql_offset], map_row)
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect()
+        } else {
+            stmt.query_map(params![&like, sql_limit, sql_offset], map_row)
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect()
+        };
+
+        for (
+            eid,
+            steam64,
+            cur_name,
+            aliases_json,
+            divs_json,
+            first_seen,
+            last_seen,
+            last_ip,
+            ban_at,
+            ban_until,
+            ban_reason,
+        ) in raw_rows
+        {
+            let aliases: Vec<AliasRecord> = serde_json::from_str(&aliases_json).unwrap_or_default();
+            let divs_map: BTreeMap<String, DivisionRecord> =
+                serde_json::from_str(&divs_json).unwrap_or_default();
+
+            if let Some(ref dk) = div_key_filter
+                && !divs_map.contains_key(dk)
+            {
+                continue;
+            }
+
+            let mut divisions_list: Vec<Value> = divs_map
+                .into_iter()
+                .map(|(k, v)| {
+                    json!({
+                        "id": k.parse::<u32>().unwrap_or(0),
+                        "name": v.name,
+                        "count": v.count,
+                        "last_at": v.last_at,
+                    })
+                })
+                .collect();
+            divisions_list.sort_by(|a, b| {
+                b["last_at"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a["last_at"].as_f64().unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+            let ban_val = ban_at.map(|bat| {
+                let (active, remaining_s) = match ban_until {
+                    Some(until) => {
+                        let rem = (until - now).max(0.0).round() as u64;
+                        (rem > 0, Some(rem))
+                    }
+                    None => (true, None),
+                };
+                json!({
+                    "at": bat,
+                    "until": ban_until,
+                    "reason": ban_reason,
+                    "active": active,
+                    "remaining_s": remaining_s,
+                })
+            });
+
+            let mut obj = json!({
+                "eugnet_id": eid,
+                "steam64": steam64,
+                "current_name": cur_name,
+                "aliases": aliases,
+                "divisions": divisions_list,
+                "first_seen_at": first_seen,
+                "last_seen_at": last_seen,
+                "ban": ban_val,
+            });
+            if include_ip {
+                obj["last_ip"] = json!(last_ip);
+            }
+            items.push(obj);
+        }
+
+        if division_filter.is_some() {
+            let start = (off as usize).min(items.len());
+            let end = (start + lim as usize).min(items.len());
+            items = items[start..end].to_vec();
+        }
+
+        let total_players: i64 = conn
+            .query_row("SELECT COUNT(*) FROM players_profile", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        Ok(json!({
+            "ok": true,
+            "total_players": total_players,
+            "items": items,
+        }))
+    }
+
+    pub fn record_match(&self, m: &MatchRecordInput) -> Result<(), String> {
+        let dur = (m.ended_at - m.started_at).max(0.0).round() as i64;
+        let divs_json = serde_json::to_string(&m.divisions).unwrap_or_else(|_| "[]".to_string());
+        let conn = self.conn.lock().expect("stats db lock");
+        conn.execute(
+            "INSERT INTO match_history
+                (room_id, map, started_at, ended_at, duration_s, peak_players, divisions_json, db_timeout)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                m.room_id,
+                m.map,
+                m.started_at,
+                m.ended_at,
+                dur,
+                m.peak_players,
+                divs_json,
+                i64::from(m.db_timeout),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn recent_matches(&self, room_filter: &str, limit: i64) -> Result<Vec<Value>, String> {
+        let lim = limit.clamp(1, 200);
+        let rf = room_filter.trim();
+        let conn = self.conn.lock().expect("stats db lock");
+        let mut stmt = if rf.is_empty() {
+            conn.prepare(
+                "SELECT id, room_id, map, started_at, ended_at, duration_s, peak_players, divisions_json, db_timeout
+                 FROM match_history ORDER BY ended_at DESC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            conn.prepare(
+                "SELECT id, room_id, map, started_at, ended_at, duration_s, peak_players, divisions_json, db_timeout
+                 FROM match_history WHERE room_id = ?1 ORDER BY ended_at DESC LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?
+        };
+        let mapper = |row: &rusqlite::Row<'_>| {
+            let divs_str: String = row.get(7)?;
+            let divs: Vec<u32> = serde_json::from_str(&divs_str).unwrap_or_default();
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "room_id": row.get::<_, String>(1)?,
+                "map": row.get::<_, String>(2)?,
+                "started_at": row.get::<_, f64>(3)?,
+                "ended_at": row.get::<_, f64>(4)?,
+                "duration_s": row.get::<_, i64>(5)?,
+                "peak_players": row.get::<_, i64>(6)?,
+                "divisions": divs,
+                "db_timeout": row.get::<_, i64>(8)? != 0,
+            }))
+        };
+        let rows: Vec<Value> = if rf.is_empty() {
+            stmt.query_map(params![lim], mapper)
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect()
+        } else {
+            stmt.query_map(params![rf, lim], mapper)
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect()
+        };
+        Ok(rows)
+    }
+
+    pub fn record_occupancy(
+        &self,
+        ts: f64,
+        online_players: i64,
+        active_rooms: i64,
+        total_rooms: i64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().expect("stats db lock");
+        conn.execute(
+            "INSERT OR REPLACE INTO occupancy_samples (ts, online_players, active_rooms, total_rooms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![ts, online_players, active_rooms, total_rooms],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn overview(&self, days: u64) -> Result<Value, String> {
+        let days_clamped = days.clamp(1, DEFAULT_RETENTION_DAYS);
+        let since = now_epoch() - (days_clamped as f64) * 86400.0;
+        let conn = self.conn.lock().expect("stats db lock");
+
+        let total_players: i64 = conn
+            .query_row("SELECT COUNT(*) FROM players_profile", [], |r| r.get(0))
+            .unwrap_or(0);
+        let recent_active_players: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM players_profile WHERE last_seen_at >= ?1",
+                params![since],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let total_matches: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM match_history WHERE ended_at >= ?1",
+                params![since],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        // 热门地图排行
+        let mut map_stmt = conn
+            .prepare(
+                "SELECT map, COUNT(*) as cnt FROM match_history
+                 WHERE ended_at >= ?1 AND map != ''
+                 GROUP BY map ORDER BY cnt DESC LIMIT 12",
+            )
+            .map_err(|e| e.to_string())?;
+        let top_maps: Vec<Value> = map_stmt
+            .query_map(params![since], |r| {
+                Ok(json!({ "map": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)? }))
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+
+        // 热门师团排行（从近期活跃玩家档案聚合）
+        let mut div_counts: HashMap<u32, (String, u64)> = HashMap::new();
+        let mut div_stmt = conn
+            .prepare("SELECT divisions_json FROM players_profile WHERE last_seen_at >= ?1")
+            .map_err(|e| e.to_string())?;
+        let div_rows = div_stmt
+            .query_map(params![since], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for raw in div_rows.flatten() {
+            if let Ok(map) = serde_json::from_str::<BTreeMap<String, DivisionRecord>>(&raw) {
+                for (k, v) in map {
+                    if let Ok(id) = k.parse::<u32>() {
+                        let e = div_counts.entry(id).or_insert_with(|| (v.name.clone(), 0));
+                        e.1 = e.1.saturating_add(v.count);
+                    }
+                }
+            }
+        }
+        let mut top_divs: Vec<Value> = div_counts
+            .into_iter()
+            .map(|(id, (name, count))| json!({ "id": id, "name": name, "count": count }))
+            .collect();
+        top_divs.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()));
+        top_divs.truncate(15);
+
+        // 上座率曲线
+        let mut occ_stmt = conn
+            .prepare(
+                "SELECT ts, online_players, active_rooms, total_rooms
+                 FROM occupancy_samples WHERE ts >= ?1 ORDER BY ts ASC LIMIT 2500",
+            )
+            .map_err(|e| e.to_string())?;
+        let occupancy: Vec<Value> = occ_stmt
+            .query_map(params![since], |r| {
+                Ok(json!({
+                    "ts": r.get::<_, f64>(0)?,
+                    "online_players": r.get::<_, i64>(1)?,
+                    "active_rooms": r.get::<_, i64>(2)?,
+                    "total_rooms": r.get::<_, i64>(3)?,
+                }))
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+
+        Ok(json!({
+            "ok": true,
+            "days": days_clamped,
+            "total_players": total_players,
+            "recent_active_players": recent_active_players,
+            "total_matches": total_matches,
+            "top_maps": top_maps,
+            "top_divisions": top_divs,
+            "occupancy": occupancy,
+        }))
+    }
+
+    pub fn prune_older_than_days(&self, retention_days: u64) -> Result<(), String> {
+        let cutoff = now_epoch() - (retention_days.max(1) as f64) * 86400.0;
+        let conn = self.conn.lock().expect("stats db lock");
+        let _ = conn.execute(
+            "DELETE FROM match_history WHERE ended_at < ?1",
+            params![cutoff],
+        );
+        let _ = conn.execute(
+            "DELETE FROM occupancy_samples WHERE ts < ?1",
+            params![cutoff],
+        );
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_profile_tracks_aliases_divisions_ban_countdown_and_ip_privacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StatsDB::open(&dir.path().join("warno_stats.db")).unwrap();
+        let now = now_epoch();
+
+        // 同一个 EugNetId 先用 Alpha 玩 82 空降，后改名 Bravo 玩第 3 装并绑定 Steam64
+        db.record_player_sighting(&PlayerSighting {
+            eugnet_id: "123456",
+            steam64: "76561198000000099",
+            name: "Alpha",
+            ip: "10.20.30.40",
+            division_id: Some(422),
+            division_name: "82nd Airborne",
+            seen_at: now - 3600.0,
+        })
+        .unwrap();
+        db.record_player_sighting(&PlayerSighting {
+            eugnet_id: "123456",
+            steam64: "76561198000000099",
+            name: "Bravo",
+            ip: "10.20.30.41",
+            division_id: Some(11),
+            division_name: "3rd Armored",
+            seen_at: now - 10.0,
+        })
+        .unwrap();
+
+        // 封禁 2 小时，验证封禁时间/原因/倒计时
+        db.record_ban("123456", now, Some(now + 7200.0), "恶意 TK")
+            .unwrap();
+
+        // 用历史曾用名 "Alpha" 也能搜出，且普通角色绝不泄露 last_ip
+        let res_viewer = db.search_players("alpha", None, 20, 0, false).unwrap();
+        let arr = res_viewer["items"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        let p = &arr[0];
+        assert_eq!(p["eugnet_id"], "123456");
+        assert_eq!(p["steam64"], "76561198000000099");
+        assert_eq!(p["current_name"], "Bravo");
+        assert_eq!(p["aliases"].as_array().unwrap().len(), 2);
+        assert_eq!(p["divisions"].as_array().unwrap().len(), 2);
+        assert!(p.get("last_ip").is_none());
+        assert!(p.get("last_room").is_none());
+        assert!(p.get("kick_count").is_none());
+        assert_eq!(p["ban"]["active"], true);
+        assert_eq!(p["ban"]["reason"], "恶意 TK");
+        assert!(p["ban"]["remaining_s"].as_u64().unwrap() > 7000);
+
+        // 用 Steam64 搜，admin 角色可见 last_ip
+        let res_admin = db
+            .search_players("76561198000000099", Some(422), 20, 0, true)
+            .unwrap();
+        assert_eq!(res_admin["items"][0]["last_ip"], "10.20.30.41");
+
+        // 解封后 ban 清空
+        db.clear_ban("123456").unwrap();
+        let res_unban = db.search_players("123456", None, 20, 0, false).unwrap();
+        assert!(res_unban["items"][0]["ban"].is_null());
+    }
+
+    #[test]
+    fn match_history_overview_and_90d_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StatsDB::open(&dir.path().join("warno_stats.db")).unwrap();
+        let now = now_epoch();
+
+        db.record_match(&MatchRecordInput {
+            room_id: "VPS3/warno-server1".to_string(),
+            map: "_2x3_TwoWays_CONQ".to_string(),
+            started_at: now - 1800.0,
+            ended_at: now - 60.0,
+            peak_players: 20,
+            divisions: vec![422, 11],
+            db_timeout: false,
+        })
+        .unwrap();
+        // 写入一条 120 天前的老数据，验证滚动清理
+        db.record_match(&MatchRecordInput {
+            room_id: "VPS3/warno-server1".to_string(),
+            map: "_old_map".to_string(),
+            started_at: now - 120.0 * 86400.0 - 600.0,
+            ended_at: now - 120.0 * 86400.0,
+            peak_players: 10,
+            divisions: vec![],
+            db_timeout: false,
+        })
+        .unwrap();
+        db.record_occupancy(now - 300.0, 18, 2, 14).unwrap();
+
+        db.prune_older_than_days(90).unwrap();
+        let matches = db.recent_matches("", 10).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["map"], "_2x3_TwoWays_CONQ");
+
+        let ov = db.overview(7).unwrap();
+        assert_eq!(ov["total_matches"], 1);
+        assert_eq!(ov["top_maps"][0]["map"], "_2x3_TwoWays_CONQ");
+        assert_eq!(ov["occupancy"].as_array().unwrap().len(), 1);
+    }
+}
