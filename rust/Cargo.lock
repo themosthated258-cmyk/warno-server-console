@@ -1783,9 +1783,13 @@ dependencies = [
 name = "warno-cli"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "clap",
+ "hex",
+ "rand",
  "rustls",
  "serde_json",
+ "tempfile",
  "tokio",
  "warno-agent",
  "warno-core",

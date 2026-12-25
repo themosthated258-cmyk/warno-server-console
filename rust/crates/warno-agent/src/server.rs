@@ -1162,39 +1162,17 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
 
         if let Some((lp, started_at, running)) = log_info {
             log_path = lp.clone();
-            let mut st = st_arc.lock().await;
-            st.server.container_running = running;
-            st.suppress_events = true;
-            st.historical = true;
-            if let Some(ref p) = lp
-                && p.is_file()
-                && let Some(lines) = read_json_log_backfill(p, started_at.as_deref(), tail)
-            {
-                st.log_ok = true;
-                for (line, ts) in lines {
-                    let _ = parse_line(
-                        &mut st,
-                        &line,
-                        ts.as_deref(),
-                        &ctx.meta,
-                        &ctx.audit,
-                        sdir.as_deref(),
-                    );
-                }
-                offset = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-            } else {
-                drop(st);
-                let lines = ctx.docker.docker_logs_tail(&room, tail).await;
-                let mut st = st_arc.lock().await;
-                st.log_ok = !lines.is_empty();
-                for line in lines {
-                    let _ =
-                        parse_line(&mut st, &line, None, &ctx.meta, &ctx.audit, sdir.as_deref());
-                }
-            }
-            let mut st = st_arc.lock().await;
-            st.suppress_events = false;
-            st.historical = false;
+            offset = apply_initial_log_backfill(
+                &ctx,
+                &room,
+                &st_arc,
+                sdir.as_deref(),
+                lp.as_deref(),
+                started_at.as_deref(),
+                running,
+                tail,
+            )
+            .await;
         }
 
         // 启动 RCON 60s 轮询协程
@@ -1497,6 +1475,61 @@ async fn wait_shutdown_signal() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn apply_initial_log_backfill(
+    ctx: &AppCtx,
+    room: &str,
+    st_arc: &Arc<Mutex<RoomState>>,
+    sdir: Option<&Path>,
+    log_path: Option<&Path>,
+    started_at: Option<&str>,
+    running: bool,
+    tail: usize,
+) -> u64 {
+    let backfill = if let Some(p) = log_path
+        && p.is_file()
+    {
+        let p_clone = p.to_path_buf();
+        let sa_clone = started_at.map(ToString::to_string);
+        tokio::task::spawn_blocking(move || {
+            let lines = read_json_log_backfill(&p_clone, sa_clone.as_deref(), tail);
+            let off = fs::metadata(&p_clone).map(|m| m.len()).unwrap_or(0);
+            (lines, off)
+        })
+        .await
+        .ok()
+    } else {
+        None
+    };
+
+    if let Some((Some(lines), file_off)) = backfill {
+        let mut st = st_arc.lock().await;
+        st.server.container_running = running;
+        st.suppress_events = true;
+        st.historical = true;
+        st.log_ok = true;
+        for (line, ts) in lines {
+            let _ = parse_line(&mut st, &line, ts.as_deref(), &ctx.meta, &ctx.audit, sdir);
+        }
+        st.suppress_events = false;
+        st.historical = false;
+        file_off
+    } else {
+        let lines = ctx.docker.docker_logs_tail(room, tail).await;
+        let mut st = st_arc.lock().await;
+        st.server.container_running = running;
+        st.suppress_events = true;
+        st.historical = true;
+        st.log_ok = !lines.is_empty();
+        for line in lines {
+            let _ = parse_line(&mut st, &line, None, &ctx.meta, &ctx.audit, sdir);
+        }
+        st.suppress_events = false;
+        st.historical = false;
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1621,5 +1654,42 @@ mod tests {
         assert_eq!(res.1.split(':').count(), 32);
         assert!(dir.path().join("cert.pem").is_file());
         assert!(dir.path().join("key.pem").is_file());
+    }
+
+    #[tokio::test]
+    async fn backfill_from_real_json_log_file_does_not_deadlock() {
+        let (ctx, dir) = test_ctx(false, "tok123");
+        let log_file = dir.path().join("container-json.log");
+        let sample = concat!(
+            "{\"log\":\"Variable Map set to \\\"_2x3_TwoWays_CONQ\\\"\\n\",\"stream\":\"stdout\",\"time\":\"2026-12-25T08:00:01.000000000Z\"}\n",
+            "{\"log\":\"Entering in matchmaking state\\n\",\"stream\":\"stdout\",\"time\":\"2026-12-25T08:00:02.000000000Z\"}\n"
+        );
+        fs::write(&log_file, sample).unwrap();
+        let expected_len = sample.len() as u64;
+
+        let st_arc = Arc::new(Mutex::new(RoomState::new("warno-server1")));
+        let offset = tokio::time::timeout(
+            Duration::from_secs(3),
+            apply_initial_log_backfill(
+                &ctx,
+                "warno-server1",
+                &st_arc,
+                None,
+                Some(&log_file),
+                Some("2026-12-25T07:59:59Z"),
+                true,
+                100,
+            ),
+        )
+        .await
+        .expect("json.log backfill must not self-deadlock on RoomState mutex");
+
+        assert_eq!(offset, expected_len);
+        let st = st_arc.lock().await;
+        assert!(st.log_ok);
+        assert!(st.server.container_running);
+        assert!(!st.suppress_events);
+        assert!(!st.historical);
+        assert_eq!(st.server.map, "_2x3_TwoWays_CONQ");
     }
 }

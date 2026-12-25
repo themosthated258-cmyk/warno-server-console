@@ -12,7 +12,7 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 
 use crate::docker::{DockerClient, exposed_host_ports};
-use crate::state::{iso_to_epoch, now_epoch_f64};
+use crate::state::now_epoch_f64;
 
 #[derive(Debug, Clone)]
 pub struct WatchdogConfig {
@@ -281,19 +281,8 @@ async fn local_agent_get_json(cfg: &WatchdogConfig, path: &str) -> Option<Value>
     None
 }
 
-async fn container_log_age_s(name: &str) -> Option<f64> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(10),
-        Command::new("docker")
-            .args(["logs", "--tail", "1", "--timestamps", name])
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let ts = text.lines().next()?.split_whitespace().next()?;
-    let ep = iso_to_epoch(Some(ts))?;
+async fn container_log_age_s(docker: &DockerClient, name: &str) -> Option<f64> {
+    let ep = docker.container_log_last_epoch(name).await?;
     Some((now_epoch_f64() - ep).max(0.0))
 }
 
@@ -420,7 +409,7 @@ pub async fn run_watchdog_loop(cfg: WatchdogConfig) {
 
         let stale_limit = (cfg.stale_min * 60) as f64;
         for name in names {
-            let Some(age) = container_log_age_s(&name).await else {
+            let Some(age) = container_log_age_s(&docker, &name).await else {
                 wlog(&format!("ALERT {name} 读不到日志时间（不动作）"));
                 continue;
             };
@@ -470,7 +459,7 @@ pub async fn run_watchdog_loop(cfg: WatchdogConfig) {
                 wlog(&format!("INFO {name} RCON 已恢复（{rnow2:.0}s），跳过"));
                 continue;
             }
-            if let Some(age2) = container_log_age_s(&name).await
+            if let Some(age2) = container_log_age_s(&docker, &name).await
                 && age2 <= stale_limit
             {
                 wlog(&format!("INFO {name} 日志已恢复（{age2:.0}s），跳过"));

@@ -1,9 +1,12 @@
 //! `warno` 唯一服务端纯静态单文件入口：分发合一、运行多进程彻底隔离。
-//! 子命令：`web` / `agent` (`serve`) / `watchdog` / `probe` / `init-admin` / `doctor` / `install-service` / `run`。
+//! 子命令：`web` / `agent` (`serve`) / `watchdog` / `probe` / `init-admin` / `doctor` / `install-service` / `setup` / `run`。
 //! 支持 BusyBox `argv[0]` 自动识别（软链/改名为 `warno-agent` 或 `warno-web`）。
+
+mod setup;
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
+use setup::{InstallServiceArgs, SetupArgs, run_install_service, run_setup};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -40,8 +43,10 @@ enum Commands {
     InitAdmin(InitAdminArgs),
     /// 一站式全身检查（容器体检 + 数据库完整性 + 证书指纹 + 本机端口探测）
     Doctor(DoctorArgs),
-    /// 生成彼此独立的 systemd 服务单元（支持 --dry-run 预览）
-    InstallService(InstallServiceArgs),
+    /// 生成彼此独立的 systemd 服务单元（支持全自定义路径、自动备份与 --dry-run 预览）
+    InstallService(Box<InstallServiceArgs>),
+    /// 礼貌型交互式部署向导（先侦测本机环境，绝不侵入已有 Nginx/Caddy/1Panel）
+    Setup(SetupArgs),
     /// 保姆模式：以彼此独立的操作系统子进程运行多角色，谁崩只重启谁
     Run(RunArgs),
 }
@@ -112,19 +117,6 @@ struct DoctorArgs {
 }
 
 #[derive(Args)]
-struct InstallServiceArgs {
-    /// 逗号分隔的角色列表：web,agent,watchdog
-    #[arg(long, default_value = "agent,watchdog")]
-    roles: String,
-    #[arg(long)]
-    output_dir: Option<PathBuf>,
-    #[arg(long)]
-    dry_run: bool,
-    #[arg(long, default_value = "/usr/local/bin/warno")]
-    bin_path: String,
-}
-
-#[derive(Args)]
 struct RunArgs {
     /// 逗号分隔的独立子进程角色：web,agent,watchdog
     #[arg(long, default_value = "web,agent,watchdog")]
@@ -156,6 +148,7 @@ fn normalize_cli_args(mut args: Vec<String>) -> Vec<String> {
             "init-admin",
             "doctor",
             "install-service",
+            "setup",
             "run",
         ];
         if known.contains(&first.as_str()) {
@@ -236,7 +229,8 @@ async fn main() {
             run_init_admin(&a.db, &a.user, &a.name, a.reset, a.password.as_deref())
         }
         Commands::Doctor(a) => run_doctor(a).await,
-        Commands::InstallService(a) => run_install_service(a),
+        Commands::InstallService(a) => run_install_service(*a),
+        Commands::Setup(a) => run_setup(a).await,
         Commands::Run(a) => run_supervisor(a).await,
     };
     if code != 0 {
@@ -328,76 +322,6 @@ async fn run_doctor(args: DoctorArgs) -> i32 {
         }
         if args.cert.is_some() {
             println!("  - TLS 证书    : {}", cert_status);
-        }
-    }
-    0
-}
-
-fn render_systemd_unit(role: &str, bin_path: &str) -> Option<(String, String)> {
-    let (name, desc, exec, mem_max) = match role {
-        "web" => (
-            "warno-web.service",
-            "WARNO Web Console (isolated)",
-            format!(
-                "{bin_path} web --config /etc/warno/config.json --db /var/lib/warno/warno_web.db"
-            ),
-            "512M",
-        ),
-        "agent" => (
-            "warno-agent.service",
-            "WARNO Node Agent (isolated)",
-            format!("{bin_path} agent --auto --allow-write --meta-dir /etc/warno"),
-            "256M",
-        ),
-        "watchdog" => (
-            "warno-watchdog.service",
-            "WARNO Watchdog (isolated, ALERT_ONLY=1 default)",
-            format!("{bin_path} watchdog"),
-            "128M",
-        ),
-        _ => return None,
-    };
-    let content = format!(
-        "[Unit]\nDescription={desc}\nAfter=network-online.target\nWants=network-online.target\n\n\
-         [Service]\nType=simple\nExecStart={exec}\nRestart=always\nRestartSec=2\n\
-         MemoryMax={mem_max}\nNoNewPrivileges=true\n\n\
-         [Install]\nWantedBy=multi-user.target\n"
-    );
-    Some((name.to_string(), content))
-}
-
-fn run_install_service(args: InstallServiceArgs) -> i32 {
-    let roles: Vec<String> = args
-        .roles
-        .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if roles.is_empty() {
-        eprintln!("错误：--roles 不能为空");
-        return 2;
-    }
-    let out_dir = args
-        .output_dir
-        .unwrap_or_else(|| PathBuf::from("/etc/systemd/system"));
-    for role in roles {
-        let Some((fname, content)) = render_systemd_unit(&role, &args.bin_path) else {
-            eprintln!("错误：未知角色 {role}（支持 web / agent / watchdog）");
-            return 2;
-        };
-        if args.dry_run {
-            println!("===== {} =====\n{content}", out_dir.join(&fname).display());
-        } else {
-            if let Err(e) = fs::create_dir_all(&out_dir) {
-                eprintln!("创建目录失败: {e}");
-                return 1;
-            }
-            let target = out_dir.join(&fname);
-            if let Err(e) = fs::write(&target, content) {
-                eprintln!("写入 {} 失败: {e}", target.display());
-                return 1;
-            }
-            println!("已生成 {}", target.display());
         }
     }
     0

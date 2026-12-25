@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::process::Command;
 
 use crate::state::iso_to_epoch;
@@ -70,6 +70,24 @@ impl DockerClient {
             let mut raw = Vec::new();
             stream.read_to_end(&mut raw).await.ok()?;
             parse_http_json_body(&raw)
+        };
+        tokio::time::timeout(timeout_dur, fut).await.ok().flatten()
+    }
+
+    #[cfg(unix)]
+    async fn unix_get_raw_body(path: &str, timeout_dur: Duration) -> Option<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixStream;
+        if !Path::new("/var/run/docker.sock").exists() {
+            return None;
+        }
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let fut = async {
+            let mut stream = UnixStream::connect("/var/run/docker.sock").await.ok()?;
+            stream.write_all(req.as_bytes()).await.ok()?;
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.ok()?;
+            parse_http_raw_body(&raw)
         };
         tokio::time::timeout(timeout_dur, fut).await.ok().flatten()
     }
@@ -327,6 +345,130 @@ impl DockerClient {
         }
         lines
     }
+
+    /// 零子进程优先获取容器最后一条日志的 Unix 时间戳（秒）：
+    /// 1) Linux 优先通过已缓存的 `docker.sock` inspect 拿到 `LogPath`，直读 `json.log` 末尾 64KB；
+    /// 2) 若缓存路径失效，自动失效缓存重查一次；
+    /// 3) 无法直读文件时，Unix 走 `docker.sock` `/logs?tail=1&timestamps=1`，最后才回退 `docker` CLI。
+    pub async fn container_log_last_epoch(&self, container: &str) -> Option<f64> {
+        for use_cache in [true, false] {
+            if !use_cache {
+                self.invalidate(container);
+            }
+            if let Some(info) = self.inspect_raw(container, use_cache).await
+                && let Some(lp) = info
+                    .get("LogPath")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                let p = PathBuf::from(lp);
+                if p.is_file() {
+                    let res = tokio::task::spawn_blocking(move || read_json_log_last_timestamp(&p))
+                        .await
+                        .ok()
+                        .flatten();
+                    if res.is_some() {
+                        return res;
+                    }
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        if let Some(body) = Self::unix_get_raw_body(
+            &format!("/containers/{container}/logs?stdout=1&stderr=1&tail=1&timestamps=1"),
+            Duration::from_secs(5),
+        )
+        .await
+            && let Some(ep) = extract_timestamp_from_docker_log_stream(&body)
+        {
+            return Some(ep);
+        }
+
+        let out = tokio::time::timeout(
+            Duration::from_secs(10),
+            Command::new("docker")
+                .args(["logs", "--tail", "1", "--timestamps", container])
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        for buf in [&out.stdout, &out.stderr] {
+            let text = String::from_utf8_lossy(buf);
+            for line in text.lines().rev() {
+                if let Some(ts) = line.split_whitespace().next()
+                    && let Some(ep) = iso_to_epoch(Some(ts))
+                {
+                    return Some(ep);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(unix)]
+fn parse_http_raw_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let headers = String::from_utf8_lossy(&raw[..sep]);
+    let status = headers
+        .lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u16>()
+        .ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let body = &raw[sep + 4..];
+    if headers
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        return decode_chunked(body);
+    }
+    Some(body.to_vec())
+}
+
+#[cfg(unix)]
+fn extract_timestamp_from_docker_log_stream(raw: &[u8]) -> Option<f64> {
+    // 兼容 Docker multiplexed stream（8 字节帧头）与 tty 纯文本流
+    let mut frames_text = String::new();
+    let mut idx = 0usize;
+    let mut parsed_multiplex = false;
+    while idx + 8 <= raw.len() {
+        let stream_type = raw[idx];
+        if matches!(stream_type, 1..=3)
+            && raw[idx + 1] == 0
+            && raw[idx + 2] == 0
+            && raw[idx + 3] == 0
+        {
+            let size = u32::from_be_bytes([raw[idx + 4], raw[idx + 5], raw[idx + 6], raw[idx + 7]])
+                as usize;
+            let start = idx + 8;
+            let end = start.saturating_add(size).min(raw.len());
+            frames_text.push_str(&String::from_utf8_lossy(&raw[start..end]));
+            parsed_multiplex = true;
+            idx = end;
+        } else {
+            break;
+        }
+    }
+    let text = if parsed_multiplex {
+        frames_text
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    };
+    for line in text.lines().rev() {
+        if let Some(ts) = line.split_whitespace().next()
+            && let Some(ep) = iso_to_epoch(Some(ts))
+        {
+            return Some(ep);
+        }
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -676,6 +818,43 @@ pub fn decode_docker_log_line(raw: &str) -> (String, Option<String>) {
     (raw.trim_end_matches(['\r', '\n']).to_string(), None)
 }
 
+/// 零子进程读取 Docker `json.log` 末尾最后一条日志的时间戳（Unix 秒），
+/// 最多仅读取末尾 64KB；若末尾不含可解析时间戳，则兜底返回文件 `mtime`。
+pub fn read_json_log_last_timestamp(path: &Path) -> Option<f64> {
+    let meta = fs::metadata(path).ok()?;
+    let len = meta.len();
+    if len > 0
+        && let Ok(mut f) = File::open(path)
+    {
+        let start = len.saturating_sub(65536);
+        if f.seek(SeekFrom::Start(start)).is_ok() {
+            let mut raw = Vec::new();
+            if f.read_to_end(&mut raw).is_ok() {
+                let text = String::from_utf8_lossy(&raw);
+                for line in text.lines().rev() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let (_, ts) = decode_docker_log_line(trimmed);
+                    if let Some(ep) = iso_to_epoch(ts.as_deref()) {
+                        return Some(ep);
+                    }
+                    if let Some(first_tok) = trimmed.split_whitespace().next()
+                        && let Some(ep) = iso_to_epoch(Some(first_tok))
+                    {
+                        return Some(ep);
+                    }
+                }
+            }
+        }
+    }
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+}
+
 /// 读取 Docker json-file 的尾部 `tail` 行（大文件二分定位 `StartedAt - 5s` 或尾部倒扫）。
 pub fn read_json_log_backfill(
     path: &Path,
@@ -858,5 +1037,46 @@ mod tests {
             select_settings_dir_from_mounts(&mounts),
             Some(dir.path().to_path_buf())
         );
+    }
+
+    #[test]
+    fn reads_last_timestamp_from_json_log_and_falls_back_to_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("room-json.log");
+        let content = concat!(
+            "{\"log\":\"older\\n\",\"stream\":\"stdout\",\"time\":\"2026-12-25T08:00:00Z\"}\n",
+            "{\"log\":\"newer\\n\",\"stream\":\"stdout\",\"time\":\"2026-12-25T09:30:15Z\"}\n",
+            "\n"
+        );
+        fs::write(&p, content).unwrap();
+        let ep = read_json_log_last_timestamp(&p).unwrap();
+        let expected = iso_to_epoch(Some("2026-12-25T09:30:15Z")).unwrap();
+        assert!((ep - expected).abs() < 0.01);
+
+        // 大于 64KB 的日志文件，仍只扫尾部并拿到最后一条时间戳
+        let big = dir.path().join("big-json.log");
+        let mut big_buf = String::with_capacity(80 * 1024);
+        for _ in 0..900 {
+            big_buf.push_str(
+                "{\"log\":\"padding line padding line padding line padding line\\n\",\"stream\":\"stdout\",\"time\":\"2026-12-25T07:00:00Z\"}\n",
+            );
+        }
+        big_buf.push_str(
+            "{\"log\":\"tail\\n\",\"stream\":\"stdout\",\"time\":\"2026-12-25T10:00:00Z\"}\n",
+        );
+        fs::write(&big, big_buf).unwrap();
+        let big_ep = read_json_log_last_timestamp(&big).unwrap();
+        let big_expected = iso_to_epoch(Some("2026-12-25T10:00:00Z")).unwrap();
+        assert!((big_ep - big_expected).abs() < 0.01);
+
+        // 纯文本无时间戳兜底文件 mtime
+        let plain = dir.path().join("plain.log");
+        fs::write(&plain, "no timestamp here\n").unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let fallback_ep = read_json_log_last_timestamp(&plain).unwrap();
+        assert!((now - fallback_ep).abs() < 15.0);
     }
 }
