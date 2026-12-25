@@ -33,4 +33,17 @@ describe("GAME_FIELDS 出生点与加载时间字段", () => {
     expect(f?.hint).toContain("invalid value");
     expect(f?.hint).toContain("120");
   });
+
+  it("IncomeRate 展示原生 WARNO 倍率与征服每跳分值", () => {
+    const f = byVar("IncomeRate");
+    expect(f).toBeTruthy();
+    expect(f?.options).toEqual([
+      [0, "0 - 无收入 (x0 · +0分)"],
+      [1, "1 - 极低 (x0.5 · +130分)"],
+      [2, "2 - 低 (x0.75 · +195分)"],
+      [3, "3 - 正常 (x1.0 · +260分)"],
+      [4, "4 - 高 (x1.25 · +325分)"],
+      [5, "5 - 极高 (x1.5 · +390分)"],
+    ]);
+  });
 });

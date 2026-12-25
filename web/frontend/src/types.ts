@@ -50,6 +50,7 @@ export interface BanDetail {
   original_name: string;
   last_name: string;
   steam_id: string;
+  avatar_url?: string;
   reason: string;
   banned_by: string;
   banned_at: number;
@@ -98,6 +99,16 @@ export interface Room {
   maps_ini_error?: string;
   /** 实际读取/写入的轮换池文件名（maps.txt / maps.ini） */
   maps_file?: string;
+  /** 实时观战人数 */
+  observers_count?: number;
+  /** 是否处于倒计时发车状态 */
+  launching?: boolean;
+  launch_cancel_count?: number;
+  /** Eugen 战绩库写入超时次数 */
+  db_timeout_count?: number;
+  last_db_timeout_at?: number | null;
+  banlist_reloaded_at?: number | null;
+  recent_conn_anomalies?: number;
 }
 
 export interface SiteStatus {
@@ -369,4 +380,133 @@ export interface SaveVariablesResponse {
   code?: string;
   error?: string;
   current_sha256?: string;
+}
+
+export interface PlayerArchiveAlias {
+  name: string;
+  first_at: number;
+  last_at: number;
+}
+
+export interface PlayerArchiveDivision {
+  id: number;
+  name: string;
+  count: number;
+  last_at: number;
+}
+
+export interface PlayerArchiveBan {
+  at: number;
+  until: number | null;
+  reason: string;
+  active: boolean;
+  remaining_s: number | null;
+}
+
+export interface PlayerArchiveItem {
+  eugnet_id: string;
+  steam64: string;
+  current_name: string;
+  avatar_url?: string;
+  aliases: PlayerArchiveAlias[];
+  divisions: PlayerArchiveDivision[];
+  first_seen_at: number;
+  last_seen_at: number;
+  last_ip?: string;
+  ban: PlayerArchiveBan | null;
+}
+
+export interface MatchHistoryItem {
+  id: number;
+  room_id: string;
+  map: string;
+  started_at: number;
+  ended_at: number;
+  duration_s: number;
+  peak_players: number;
+  divisions: number[];
+  db_timeout: boolean;
+}
+
+export interface StatsOverviewResponse {
+  ok: boolean;
+  days: number;
+  total_players: number;
+  recent_active_players: number;
+  total_matches: number;
+  top_maps: Array<{ map: string; count: number }>;
+  top_divisions: Array<{ id: number; name: string; count: number }>;
+  occupancy: Array<{
+    ts: number;
+    online_players: number;
+    active_rooms: number;
+    total_rooms: number;
+  }>;
+}
+
+export interface TelemetryDisk {
+  mount: string;
+  free_gb: number;
+  total_gb: number;
+  used_pct: number;
+}
+
+export interface TelemetryContainer {
+  running: boolean;
+  mem_mb: number | null;
+  restarts: number;
+  oom: boolean;
+  ext_conns: number;
+  observers: number;
+  db_timeout_count: number;
+}
+
+export interface TelemetryAlert {
+  level: string;
+  room?: string;
+  code?: string;
+  message: string;
+}
+
+export interface SiteTelemetryEntry {
+  ok: boolean;
+  agent_version?: string;
+  last_ok_at?: number | null;
+  telemetry: {
+    ok?: boolean;
+    collected_at?: number;
+    host?: {
+      cpu_pct: number | null;
+      mem_used_mb: number;
+      mem_total_mb: number;
+      mem_pct: number;
+      load1: number;
+      load5: number;
+      load15: number;
+      uptime_s: number;
+      disks: TelemetryDisk[];
+    };
+    containers?: Record<string, TelemetryContainer>;
+    alerts?: TelemetryAlert[];
+  } | null;
+}
+
+export interface TelemetryResponse {
+  ok: boolean;
+  sites: Record<string, SiteTelemetryEntry>;
+}
+
+export interface DataSyncCheckResponse {
+  ok: boolean;
+  feed_url?: string;
+  current_version: string;
+  remote_version: string;
+  up_to_date: boolean;
+  total_files: number;
+  changed_files: number;
+  unchanged_files: number;
+  changed_meta: string[];
+  changed_images_count: number;
+  estimated_download_bytes?: number;
+  error?: string;
 }

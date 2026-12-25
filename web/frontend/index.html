@@ -5,6 +5,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
     <title>WARNO 战术控制台</title>
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem("warno_theme");
+          var d = t === "dark";
+          document.documentElement.classList.toggle("dark", d);
+          document.documentElement.style.colorScheme = d ? "dark" : "light";
+        } catch (_) {}
+      })();
+    </script>
   </head>
   <body class="antialiased">
     <div id="app"></div>

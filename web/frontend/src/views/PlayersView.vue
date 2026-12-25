@@ -1,18 +1,26 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import {
+  AlertTriangle,
   ArrowLeftRight,
   Ban,
+  Clock,
   Columns2,
   Copy,
   Edit3,
+  Eye,
   EyeOff,
+  FileText,
   Layers,
   List,
   Lock,
+  Map as MapIcon,
   RotateCcw,
   Search,
+  ShieldAlert,
+  ShieldCheck,
   Sliders,
+  Terminal,
   UserCog,
   UserMinus,
   Users,
@@ -20,7 +28,9 @@ import {
 } from "lucide-vue-next";
 import { api } from "../api";
 import LobbyControlPanel from "../components/LobbyControlPanel.vue";
-import { useAppState } from "../composables/useAppState";
+import SteamAvatar from "../components/SteamAvatar.vue";
+import { useAppState, type LobbySideTab } from "../composables/useAppState";
+import { prefetchAvatars } from "../composables/useAvatars";
 import type { Player } from "../types";
 import { formatMapTitle } from "../utils/mapMeta";
 import { matchesFuzzyQuery } from "../utils/playerSearch";
@@ -37,7 +47,7 @@ const {
   roomDisplayName,
   pendingPlayerFocus,
   lobbySideTab,
-  mobileLobbyPane,
+  selectRoom,
   can,
   toast,
   confirmDialog,
@@ -53,11 +63,50 @@ const hideEmpty = ref(false);
 const search = ref("");
 const busyKey = ref("");
 
+const roomSectionTabs = computed<Array<{ key: LobbySideTab; label: string; show: boolean }>>(() => {
+  const c = currentRoom.value?.id;
+  const raw: Array<{ key: LobbySideTab; label: string; show: boolean }> = [
+    { key: "players", label: "阵营玩家", show: true },
+    { key: "offline", label: "离线操作", show: can("moderate", c) || can("ban", c) },
+    { key: "maps", label: "地图池", show: true },
+    { key: "settings", label: "实时参数", show: true },
+    { key: "variables", label: "永久配置", show: can("config_edit", c) || can("room_ops", c) },
+    { key: "guard", label: "卡组保安", show: true },
+    { key: "rcon", label: "RCON", show: can("rcon", c) },
+    { key: "bans", label: "封禁名单", show: can("ban", c) },
+  ];
+  return raw.filter((t) => t.show);
+});
+
+const activeRoomSection = computed<LobbySideTab>({
+  get() {
+    if (roomSectionTabs.value.some((t) => t.key === lobbySideTab.value)) return lobbySideTab.value;
+    return "players";
+  },
+  set(v) {
+    lobbySideTab.value = v;
+  },
+});
+
+const sortedRooms = computed(() =>
+  [...rooms.value].sort((a, b) => {
+    if (a.running !== b.running) return a.running ? -1 : 1;
+    if (b.players_online !== a.players_online) return b.players_online - a.players_online;
+    return roomDisplayName(a.id).localeCompare(roomDisplayName(b.id), "zh-CN");
+  })
+);
+
+function onSwitchRoomSelect(e: Event) {
+  const id = (e.target as HTMLSelectElement).value;
+  if (id && id !== currentRoom.value?.id) {
+    selectRoom(id, activeRoomSection.value);
+  }
+}
+
 // 批量多选（全员列表模式）
 const selectedIds = ref<string[]>([]);
 
-// 离线按欧根 ID 批量操作面板
-const showOfflineOps = ref(false);
+// 离线按欧根 ID 批量操作（提至与阵营双列/全员列表同级一行）
 const offlineIdsText = ref("");
 const offlineHours = ref<number>(24);
 const offlineReason = ref("");
@@ -157,24 +206,35 @@ const unassignedPlayers = computed(() =>
 );
 
 function sideStats(list: Player[]) {
-  const elos = list.map((p) => p.elo).filter((v): v is number => typeof v === "number" && v > 0);
-  const avgElo = elos.length ? Math.round(elos.reduce((a, b) => a + b, 0) / elos.length) : null;
+  const levels = list.map((p) => p.level).filter((v): v is number => typeof v === "number" && v > 0);
+  const avgLevel = levels.length
+    ? Math.round((levels.reduce((a, b) => a + b, 0) / levels.length) * 10) / 10
+    : null;
   const readyCount = list.filter((p) => p.ready).length;
-  return { count: list.length, avgElo, readyCount };
+  return { count: list.length, avgLevel, readyCount };
 }
 
 const natoStats = computed(() => sideStats(natoPlayers.value));
 const pactStats = computed(() => sideStats(pactPlayers.value));
-const eloDiff = computed(() => {
-  if (natoStats.value.avgElo == null || pactStats.value.avgElo == null) return null;
-  return natoStats.value.avgElo - pactStats.value.avgElo;
+const levelDiff = computed(() => {
+  if (natoStats.value.avgLevel == null || pactStats.value.avgLevel == null) return null;
+  return Math.round((natoStats.value.avgLevel - pactStats.value.avgLevel) * 10) / 10;
 });
 const natoBarPct = computed(() => {
-  const a = natoStats.value.avgElo || 0;
-  const b = pactStats.value.avgElo || 0;
+  const a = natoStats.value.avgLevel || 0;
+  const b = pactStats.value.avgLevel || 0;
   if (a + b <= 0) return 50;
   return Math.round((a / (a + b)) * 100);
 });
+
+watch(
+  () => (currentRoom.value?.players || []).map((p) => p.steam_id || "").join(","),
+  () => {
+    const ids = (currentRoom.value?.players || []).map((p) => p.steam_id);
+    if (ids.length) prefetchAvatars(ids);
+  },
+  { immediate: true }
+);
 
 function buildSlots(list: Player[]): Array<Player | null> {
   if (hideEmpty.value || search.value.trim()) return [...list];
@@ -198,7 +258,7 @@ async function copyText(val: string, label: string) {
 }
 
 const SIDE_TAB_LABELS: Record<string, string> = {
-  maps: "地图",
+  maps: "地图池",
   settings: "实时参数 (RCON)",
   variables: "永久配置 (INI)",
   guard: "保安",
@@ -536,103 +596,71 @@ onUnmounted(() => {
 
 <template>
   <div v-if="currentRoom" class="space-y-4">
-    <!-- 窄屏/手机端专用：顶部一排分段切换「玩家大厅 / 房控面板」，桌面 xl+ 维持左右并排 -->
-    <div class="xl:hidden segmented-track grid grid-cols-2 gap-1">
-      <button
-        type="button"
-        class="segmented-item inline-flex items-center justify-center gap-1.5 py-2 text-xs font-medium cursor-pointer"
-        :class="mobileLobbyPane === 'lobby' ? 'segmented-item-active' : ''"
-        @click="mobileLobbyPane = 'lobby'"
-      >
-        <Users class="w-3.5 h-3.5" />
-        <span>玩家大厅</span>
-        <span class="font-mono text-[11px] opacity-75 tabular-nums">
-          {{ currentRoom.players_online }}/{{ currentRoom.players_max || 20 }}
-        </span>
-      </button>
-      <button
-        type="button"
-        class="segmented-item inline-flex items-center justify-center gap-1.5 py-2 text-xs font-medium cursor-pointer"
-        :class="mobileLobbyPane === 'panel' ? 'segmented-item-active' : ''"
-        @click="mobileLobbyPane = 'panel'"
-      >
-        <Sliders class="w-3.5 h-3.5" />
-        <span>房控面板</span>
-        <span class="text-[11px] opacity-75">· {{ SIDE_TAB_LABELS[lobbySideTab] || "控制" }}</span>
-      </button>
-    </div>
+    <!-- 顶部统一房间身份头（1:1 样稿 .room-hero-bar） -->
+    <section class="surface-card room-hero-bar" aria-label="当前房间状态">
+      <div class="room-hero-top">
+        <div class="flex items-center gap-3 flex-wrap min-w-0 flex-1">
+          <div class="min-w-[240px] max-w-[330px] flex-initial">
+            <label class="sr-only" for="room-hero-selector">切换当前房间</label>
+            <select
+              id="room-hero-selector"
+              :value="currentRoom.id"
+              class="field-select"
+              @change="onSwitchRoomSelect"
+            >
+              <option v-for="r in sortedRooms" :key="r.id" :value="r.id">
+                [{{ r.site }}] {{ roomDisplayName(r.id) }} ({{ r.players_online }}/{{ r.players_max || 20 }})
+              </option>
+            </select>
+          </div>
 
-    <div class="grid grid-cols-1 xl:grid-cols-[1fr_380px] gap-5 items-start">
-      <!-- 左侧主区：WARNO 10v10 战局大厅 -->
-      <div class="space-y-4 min-w-0" :class="mobileLobbyPane === 'lobby' ? 'block' : 'hidden xl:block'">
-      <!-- 大厅战局横幅（房名 / 地图 / NATO vs PACT 均分天平） -->
-      <div class="surface-card rounded-2xl p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4">
-        <div class="space-y-1 min-w-0">
-          <div class="flex items-center gap-2.5 flex-wrap">
-            <h1 class="text-base font-semibold text-[var(--ink)] truncate" :title="currentRoom.id">
+          <div class="min-w-0">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="status-tag is-neutral mono">{{ currentRoom.site }}</span>
+              <span v-if="!currentRoom.running" class="status-tag is-neutral">
+                <span class="status-dot is-neutral" />已停止
+              </span>
+              <span v-else-if="currentRoom.launching" class="countdown-badge">
+                <Clock class="w-3.5 h-3.5" />倒计时发车
+              </span>
+              <span v-else-if="currentRoom.phase_key === 'playing'" class="status-tag is-ok">
+                <span class="status-dot is-ok" />{{ currentRoom.phase || "战斗中" }}
+              </span>
+              <span v-else class="status-tag is-neutral">
+                <span class="status-dot is-ok" />{{ currentRoom.phase || "等待大厅" }}
+              </span>
+              <span v-if="currentRoomPassword" class="status-tag is-neutral">
+                <Lock class="w-3 h-3" />已设房密
+              </span>
+            </div>
+            <h1 class="section-heading mt-1.5 !text-[18px] truncate" :title="currentRoom.id">
               {{ roomDisplayName(currentRoom.id) }}
             </h1>
-            <span class="px-2 py-0.5 rounded-md bg-[var(--ok-soft)] text-[var(--ok)] text-xs font-medium">
-              {{ currentRoom.phase || "大厅" }}
-            </span>
-            <button
-              v-if="currentRoomPassword"
-              type="button"
-              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--warn-soft)] text-[var(--warn)] text-xs font-mono font-medium cursor-pointer hover:opacity-85 transition"
-              title="点击复制当前房间密码"
-              @click="copyRoomPassword(currentRoomPassword)"
-            >
-              <Lock class="w-3 h-3" />
-              房密：{{ currentRoomPassword }}
-            </button>
-          </div>
-          <div class="text-xs text-[var(--ink-2)]">
-            当前地图：<span class="font-medium text-[var(--ink)]">{{ formatMapTitle(maps[currentRoom.map] || currentRoom.map, currentRoom.map) }}</span>
-            <span class="mx-1.5 text-[var(--ink-3)]">·</span>
-            <span>点击任意玩家行进入 WARYES 整页卡组编辑</span>
+            <div class="section-sub mt-0.5 flex items-center gap-1.5 flex-wrap">
+              <MapIcon class="w-3.5 h-3.5 shrink-0" />
+              <span>{{ formatMapTitle(maps[currentRoom.map] || currentRoom.map, currentRoom.map) }}</span>
+              <span>·</span>
+              <span class="mono">{{ currentRoom.container }}</span>
+            </div>
           </div>
         </div>
 
-        <!-- NATO vs PACT ELO 天平 + 显眼重启房间按钮 -->
-        <div class="flex flex-wrap items-center gap-4">
-          <div class="flex items-center gap-4 min-w-[220px]">
-            <div class="text-right">
-              <div class="text-xs font-semibold text-[var(--nato)]">NATO</div>
-              <div class="font-mono text-base font-bold text-[var(--ink)] tabular-nums">
-                {{ natoStats.avgElo ?? "—" }}
-              </div>
-            </div>
-            <div class="flex-1 min-w-[96px] space-y-1 text-center">
-              <div class="h-2 rounded-full bg-[var(--bg-subtle)] overflow-hidden flex">
-                <div class="bg-[var(--nato)] transition-all" :style="{ width: `${natoBarPct}%` }" />
-                <div class="bg-[var(--pact)] transition-all" :style="{ width: `${100 - natoBarPct}%` }" />
-              </div>
-              <div class="font-mono text-xs text-[var(--ink-2)] tabular-nums">
-                {{
-                  eloDiff === null
-                    ? "—"
-                    : eloDiff === 0
-                    ? "均势"
-                    : eloDiff > 0
-                    ? `蓝 +${eloDiff}`
-                    : `红 +${Math.abs(eloDiff)}`
-                }}
-              </div>
-            </div>
-            <div>
-              <div class="text-xs font-semibold text-[var(--pact)]">PACT</div>
-              <div class="font-mono text-base font-bold text-[var(--ink)] tabular-nums">
-                {{ pactStats.avgElo ?? "—" }}
-              </div>
-            </div>
-          </div>
-
+        <div class="flex items-center gap-2 flex-wrap">
+          <button
+            v-if="currentRoomPassword"
+            type="button"
+            class="btn"
+            title="点击复制当前房间密码"
+            @click="copyRoomPassword(currentRoomPassword)"
+          >
+            <Copy class="w-3.5 h-3.5" />复制密码
+          </button>
           <button
             v-if="can('room_ops', currentRoom.id)"
             type="button"
             :disabled="busyKey === 'restart-room'"
-            class="btn-tactile inline-flex items-center gap-1.5 rounded-lg bg-[var(--pact-soft)] hover:bg-[var(--pact)] text-[var(--pact)] hover:text-white px-3 py-1.5 text-xs font-medium cursor-pointer transition shrink-0 disabled:opacity-50"
-            title="重启当前房间容器（改动地图轮换池或房间卡死时使用）"
+            class="btn btn-danger"
+            title="重启当前房间容器（改动地图池或房间卡死时使用）"
             @click="restartCurrentRoom"
           >
             <RotateCcw class="w-3.5 h-3.5" :class="busyKey === 'restart-room' ? 'animate-spin' : ''" />
@@ -641,13 +669,83 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 极简工具条 -->
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex items-center gap-2.5 flex-wrap">
-          <div class="segmented-track inline-flex items-center gap-0.5 text-xs">
+      <div class="room-hero-bottom">
+        <div class="flex items-center gap-3.5 flex-wrap text-[13px]">
+          <span class="tabular-nums">
+            在线 <strong>{{ currentRoom.players_online }}</strong> / {{ currentRoom.players_max || 20 }}
+          </span>
+          <span class="status-tag is-neutral tabular-nums">
+            <Eye class="w-3.5 h-3.5" />观战 {{ currentRoom.observers_count || 0 }}
+          </span>
+          <span class="tabular-nums font-semibold text-[var(--nato)]">
+            NATO {{ natoStats.count }}
+            <template v-if="natoStats.avgLevel != null">（均 Lv.{{ natoStats.avgLevel }}）</template>
+          </span>
+          <span class="tabular-nums font-semibold text-[var(--pact)]">
+            PACT {{ pactStats.count }}
+            <template v-if="pactStats.avgLevel != null">（均 Lv.{{ pactStats.avgLevel }}）</template>
+          </span>
+          <span v-if="levelDiff !== null" class="status-tag is-neutral tabular-nums">
+            {{
+              levelDiff === 0
+                ? "等级均势"
+                : levelDiff > 0
+                ? `蓝方均等级 +${levelDiff}`
+                : `红方均等级 +${Math.abs(levelDiff)}`
+            }}
+          </span>
+        </div>
+
+        <div class="w-[220px] max-w-full">
+          <div class="balance-bar" aria-label="NATO 与 PACT 均等级天平">
+            <div class="balance-nato" :style="{ width: `${natoBarPct}%` }" />
+            <div class="balance-pact" :style="{ width: `${100 - natoBarPct}%` }" />
+          </div>
+        </div>
+      </div>
+
+      <div v-if="(currentRoom.db_timeout_count || 0) > 0" class="alert-banner is-warn">
+        <span class="inline-flex items-center gap-1.5">
+          <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
+          该房间收到 Eugen 战绩库写入超时 ×{{ currentRoom.db_timeout_count }}，不影响当前局对局。
+        </span>
+      </div>
+    </section>
+
+    <!-- 全宽单排 Apple 分段控制台（阵营玩家 / 离线操作 / 地图池 / 实时参数 / 永久配置 / 卡组保安 / RCON / 封禁名单） -->
+    <div class="overflow-x-auto pb-0.5">
+      <div class="segmented-track min-w-max" role="tablist" aria-label="房间控制分段">
+        <button
+          v-for="tab in roomSectionTabs"
+          :key="tab.key"
+          type="button"
+          role="tab"
+          :aria-selected="activeRoomSection === tab.key"
+          class="segmented-item"
+          :class="activeRoomSection === tab.key ? 'segmented-item-active' : ''"
+          @click="activeRoomSection = tab.key"
+        >
+          <Users v-if="tab.key === 'players'" class="w-3.5 h-3.5" />
+          <UserCog v-else-if="tab.key === 'offline'" class="w-3.5 h-3.5" />
+          <MapIcon v-else-if="tab.key === 'maps'" class="w-3.5 h-3.5" />
+          <Sliders v-else-if="tab.key === 'settings'" class="w-3.5 h-3.5" />
+          <FileText v-else-if="tab.key === 'variables'" class="w-3.5 h-3.5" />
+          <ShieldCheck v-else-if="tab.key === 'guard'" class="w-3.5 h-3.5" />
+          <Terminal v-else-if="tab.key === 'rcon'" class="w-3.5 h-3.5" />
+          <ShieldAlert v-else-if="tab.key === 'bans'" class="w-3.5 h-3.5" />
+          <span>{{ tab.label }}</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 1. 阵营玩家（1:1 样稿 .faction-columns + .player-slot + 清晰文字操作按钮） -->
+    <div v-if="activeRoomSection === 'players'" class="space-y-4">
+      <div class="toolbar-row !mb-0">
+        <div class="toolbar-group">
+          <div class="segmented-track">
             <button
               type="button"
-              class="segmented-item inline-flex items-center gap-1.5 px-3 py-1.5 cursor-pointer"
+              class="segmented-item"
               :class="viewMode === 'coalition' ? 'segmented-item-active' : ''"
               @click="viewMode = 'coalition'"
             >
@@ -655,7 +753,7 @@ onUnmounted(() => {
             </button>
             <button
               type="button"
-              class="segmented-item inline-flex items-center gap-1.5 px-3 py-1.5 cursor-pointer"
+              class="segmented-item"
               :class="viewMode === 'table' ? 'segmented-item-active' : ''"
               @click="viewMode = 'table'"
             >
@@ -666,48 +764,26 @@ onUnmounted(() => {
           <button
             v-if="viewMode === 'coalition'"
             type="button"
-            class="btn-tactile inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
-            :class="
-              hideEmpty
-                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-                : 'surface-control text-[var(--ink-2)] hover:text-[var(--ink)]'
-            "
+            class="btn btn-sm"
+            :class="hideEmpty ? 'btn-nato' : 'btn-subtle'"
             @click="hideEmpty = !hideEmpty"
           >
             <EyeOff class="w-3.5 h-3.5" />
             {{ hideEmpty ? "已隐藏空槽" : "隐藏空槽" }}
           </button>
-
-          <button
-            v-if="can('moderate', currentRoom.id) || can('ban', currentRoom.id)"
-            type="button"
-            class="btn-tactile inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer"
-            :class="
-              showOfflineOps
-                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-                : 'surface-control text-[var(--ink-2)] hover:text-[var(--ink)]'
-            "
-            @click="showOfflineOps = !showOfflineOps"
-          >
-            <UserCog class="w-3.5 h-3.5" />
-            按 ID 操作
-          </button>
         </div>
 
-        <div class="flex items-center gap-2">
-          <span
-            v-if="search.trim()"
-            class="text-xs font-mono text-[var(--accent-text)] tabular-nums"
-          >
-            命中 {{ filteredPlayers.length }}/{{ currentRoom.players.length }}
+        <div class="flex items-center gap-2 min-w-[240px] flex-initial max-w-[340px]">
+          <span v-if="search.trim()" class="mono text-xs text-[var(--accent-text)] shrink-0">
+            {{ filteredPlayers.length }}/{{ currentRoom.players.length }}
           </span>
-          <div class="relative">
+          <div class="relative flex-1">
             <Search class="w-3.5 h-3.5 text-[var(--ink-3)] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               v-model="search"
-              type="text"
-              placeholder="搜玩家 / 原名 / ID / 师名..."
-              class="surface-control w-56 sm:w-64 rounded-lg pl-9 pr-8 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+              type="search"
+              placeholder="搜玩家 / 原名 / ID / 师名…"
+              class="field-input pl-9 pr-8"
             />
             <button
               v-if="search"
@@ -722,413 +798,276 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 可折叠：按欧根 ID 操作面板 -->
-      <div v-if="showOfflineOps" class="surface-card rounded-2xl p-4 space-y-3 text-xs">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <span class="font-semibold text-[var(--ink)]">按欧根 ID 批量操作</span>
-            <p class="text-[11px] text-[var(--ink-3)] mt-0.5">
-              封禁与解封支持离线落盘；踢出与改名仅对当前在房内玩家生效
-            </p>
-          </div>
-          <div class="segmented-track inline-flex items-center gap-0.5">
-            <button
-              type="button"
-              class="segmented-item px-2.5 py-1 cursor-pointer"
-              :class="offlineScope === 'room' ? 'segmented-item-active' : ''"
-              @click="offlineScope = 'room'"
-            >
-              仅当前房
-            </button>
-            <button
-              type="button"
-              class="segmented-item px-2.5 py-1 cursor-pointer"
-              :class="offlineScope === 'global' ? 'segmented-item-active !text-[var(--pact)]' : ''"
-              @click="offlineScope = 'global'"
-            >
-              全服全部房
-            </button>
-          </div>
-        </div>
-        <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-          <input
-            v-model="offlineIdsText"
-            type="text"
-            placeholder="输入一个或多个欧根 ID（空格/逗号分隔）"
-            class="surface-control md:col-span-2 rounded-lg px-3 py-1.5 font-mono text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
-          />
-          <div class="flex items-center gap-1.5">
-            <input
-              v-model.number="offlineHours"
-              type="number"
-              min="1"
-              max="876000"
-              class="surface-control w-20 rounded-lg px-2.5 py-1.5 font-mono text-[var(--ink)] focus:outline-none"
-            />
-            <span class="text-[var(--ink-3)] shrink-0">小时</span>
-            <button
-              type="button"
-              class="surface-control rounded-lg px-2 py-1.5 text-[11px] text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer shrink-0"
-              @click="offlineHours = 876000"
-            >
-              永久
-            </button>
-          </div>
-        </div>
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-          <input
-            v-model="offlineReason"
-            type="text"
-            maxlength="200"
-            placeholder="封禁理由（选填，仅记网页账本）"
-            class="surface-control rounded-lg px-3 py-1.5 text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
-          />
-          <input
-            v-model="offlineRename"
-            type="text"
-            maxlength="40"
-            placeholder="目标昵称（仅改名用，玩家需当前在房内）"
-            class="surface-control rounded-lg px-3 py-1.5 text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
-          />
-        </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <button
-            v-if="can('ban', currentRoom.id)"
-            type="button"
-            :disabled="busyKey === 'offline-ban'"
-            class="btn-tactile rounded-lg bg-[var(--pact)] hover:opacity-90 px-3 py-1.5 font-semibold text-white cursor-pointer disabled:opacity-40"
-            @click="doOfflineBan"
-          >
-            按 ID 封禁（支持离线）
-          </button>
-          <button
-            v-if="can('ban', currentRoom.id)"
-            type="button"
-            :disabled="busyKey === 'offline-unban'"
-            class="btn-tactile rounded-lg bg-[var(--ok-soft)] px-3 py-1.5 font-medium text-[var(--ok)] cursor-pointer disabled:opacity-40"
-            @click="doOfflineUnban"
-          >
-            按 ID 解封（支持离线）
-          </button>
-          <button
-            v-if="can('moderate', currentRoom.id)"
-            type="button"
-            :disabled="busyKey === 'offline-rename'"
-            class="btn-tactile surface-control rounded-lg px-3 py-1.5 text-[var(--ink)] cursor-pointer disabled:opacity-40"
-            @click="doOfflineRename"
-          >
-            按 ID 改名
-          </button>
-          <button
-            v-if="can('moderate', currentRoom.id)"
-            type="button"
-            :disabled="busyKey === 'offline-kick'"
-            class="btn-tactile rounded-lg bg-[var(--warn-soft)] px-3 py-1.5 text-[var(--warn)] cursor-pointer disabled:opacity-40"
-            @click="doOfflineKick"
-          >
-            按 ID 踢出
-          </button>
-        </div>
-      </div>
-
-      <!-- ========== 1. 阵营双列审核视图（默认） ========== -->
+      <!-- 阵营双列视图（1:1 .faction-columns / .faction-panel / .player-slot） -->
       <template v-if="viewMode === 'coalition'">
-        <div class="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-          <!-- 左列：北约联军 -->
-          <div class="surface-card rounded-2xl">
-            <div class="rounded-t-2xl border-t-[3px] border-t-[var(--nato)] px-4 py-3 border-b border-[var(--border)] flex items-center justify-between gap-2">
-              <span class="text-sm font-semibold text-[var(--nato)]">北约联军 NATO</span>
-              <span class="text-xs font-mono text-[var(--ink-2)] tabular-nums">
-                {{ natoStats.count }}/{{ slotsPerSide }} · 就绪 {{ natoStats.readyCount }}
+        <div class="faction-columns">
+          <!-- 北约 NATO -->
+          <section class="surface-card faction-panel faction-panel--nato">
+            <div class="faction-header">
+              <div class="flex items-center gap-2">
+                <h2 class="section-heading text-[var(--nato)]">北约联军 NATO</h2>
+                <span class="status-tag is-nato mono">{{ natoStats.count }}/{{ slotsPerSide }}</span>
+              </div>
+              <span class="section-sub mono text-xs">
+                就绪 {{ natoStats.readyCount }}
+                <template v-if="natoStats.avgLevel != null"> · 均 Lv.{{ natoStats.avgLevel }}</template>
               </span>
             </div>
 
-            <div class="divide-y divide-[var(--border)]">
-              <template v-for="(p, idx) in natoSlots" :key="p ? p.id : `nato-empty-${idx}`">
-                <div
-                  v-if="p"
-                  class="px-4 py-3 hover:bg-[var(--bg-hover)] transition flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 sm:gap-3"
-                  :class="idx === natoSlots.length - 1 ? 'rounded-b-2xl' : ''"
-                >
-                  <div
-                    class="flex items-center gap-3 min-w-0 flex-1 cursor-pointer"
+            <template v-for="(p, idx) in natoSlots" :key="p ? p.id : `nato-empty-${idx}`">
+              <div
+                v-if="p"
+                class="player-slot"
+                :class="(p.hits || 0) > 0 ? 'is-flagged' : ''"
+              >
+                <div class="player-slot-main">
+                  <span class="mono text-[11.5px] text-[var(--ink-3)] min-w-[22px]">#{{ slotNo(idx) }}</span>
+                  <SteamAvatar :steam-id="p.steam_id" :name="p.name" :coalition="p.coalition" size="md" />
+                  <img
+                    v-if="!textOnly && p.division"
+                    :src="`${imageBaseUrl}/images/divisions/${p.division}.webp?v=${encodeURIComponent(dataVersion)}`"
+                    alt=""
+                    class="w-8 h-8 rounded-lg bg-[var(--bg-surface)] object-contain shrink-0 border border-[var(--border)]"
+                    @error="($event.target as HTMLImageElement).style.display = 'none'"
+                  />
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-1.5 flex-wrap">
+                      <span
+                        class="status-dot"
+                        :class="p.ready ? 'is-ok' : 'is-neutral'"
+                        :title="p.ready ? '已准备' : '未准备'"
+                      />
+                      <strong class="text-[13.5px] text-[var(--ink)] truncate">{{ p.name }}</strong>
+                      <span
+                        v-if="p.original_name && p.original_name !== p.name"
+                        class="status-tag is-neutral"
+                        :title="`原始名称：${p.original_name}`"
+                      >
+                        原名: {{ p.original_name }}
+                      </span>
+                      <span v-if="(p.hits || 0) > 0" class="status-tag is-danger">
+                        禁卡×{{ p.hits }}
+                      </span>
+                    </div>
+                    <div class="flex items-center gap-2 flex-wrap mt-1 text-xs text-[var(--ink-2)]">
+                      <button
+                        type="button"
+                        class="mono hover:text-[var(--ink)] cursor-pointer inline-flex items-center gap-0.5 bg-transparent border-0 p-0"
+                        title="点击复制欧根 ID"
+                        @click="copyText(p.id, '欧根 ID')"
+                      >
+                        EugNet #{{ p.id }}
+                      </button>
+                      <button
+                        v-if="p.steam_id"
+                        type="button"
+                        class="mono text-[11px] text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer bg-transparent border-0 p-0"
+                        :title="`点击复制 SteamID: ${p.steam_id}`"
+                        @click="copyText(p.steam_id, 'SteamID')"
+                      >
+                        Steam: {{ p.steam_id.slice(-6) }}
+                      </button>
+                      <span class="tabular-nums font-medium">Lv.{{ p.level ?? "—" }}</span>
+                      <button
+                        type="button"
+                        class="btn btn-sm player-div-btn btn-nato"
+                        @click="emit('open-deck', { room: currentRoom.id, player: p })"
+                      >
+                        {{ p.division ? divNameMap[p.division] || `师 #${p.division}` : "未选师" }}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="player-slot-actions">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    title="打开军事图鉴卡组查看或实时编辑"
                     @click="emit('open-deck', { room: currentRoom.id, player: p })"
                   >
-                    <span class="font-mono text-xs text-[var(--ink-3)] w-5 shrink-0 tabular-nums">{{ slotNo(idx) }}</span>
-                    <img
-                      v-if="!textOnly && p.division"
-                      :src="`${imageBaseUrl}/images/divisions/${p.division}.webp?v=${encodeURIComponent(dataVersion)}`"
-                      alt=""
-                      class="w-9 h-9 rounded-lg bg-[var(--bg-subtle)] object-contain shrink-0"
-                      @error="($event.target as HTMLImageElement).style.display = 'none'"
-                    />
-                    <div class="min-w-0 flex-1">
-                      <div class="flex items-center gap-1.5 min-w-0">
-                        <span
-                          class="w-2 h-2 rounded-full shrink-0"
-                          :class="p.ready ? 'bg-[var(--ok)]' : 'bg-[var(--border-strong)]'"
-                        />
-                        <span class="text-sm font-medium text-[var(--ink)] truncate">{{ p.name }}</span>
-                        <span
-                          v-if="p.original_name && p.original_name !== p.name"
-                          class="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] text-[var(--ink-3)] truncate max-w-[96px] shrink-0"
-                          :title="`原始名称：${p.original_name}`"
-                        >
-                          原: {{ p.original_name }}
-                        </span>
-                        <span
-                          v-if="(p.hits || 0) > 0"
-                          class="px-1.5 py-0.5 rounded bg-[var(--pact)] text-[11px] font-semibold text-white shrink-0"
-                        >
-                          禁卡×{{ p.hits }}
-                        </span>
-                      </div>
-                      <div class="flex items-center gap-2 text-xs text-[var(--ink-2)] truncate mt-0.5">
-                        <span class="truncate">{{ p.division ? divNameMap[p.division] || `师 #${p.division}` : "未选师" }}</span>
-                        <button
-                          type="button"
-                          class="font-mono text-[10px] text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer shrink-0 inline-flex items-center gap-0.5"
-                          title="点击复制欧根 ID"
-                          @click.stop="copyText(p.id, '欧根 ID')"
-                        >
-                          <Copy class="w-2.5 h-2.5" />{{ p.id }}
-                        </button>
-                        <button
-                          v-if="p.steam_id"
-                          type="button"
-                          class="hidden sm:inline-flex font-mono text-[10px] text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer shrink-0 items-center gap-0.5"
-                          :title="`点击复制 SteamID: ${p.steam_id}`"
-                          @click.stop="copyText(p.steam_id, 'SteamID')"
-                        >
-                          S:{{ p.steam_id.slice(-6) }}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div class="flex items-center justify-end gap-1 shrink-0 w-full sm:w-auto">
-                    <div class="text-right tabular-nums leading-tight mr-1">
-                      <div class="font-mono text-xs font-semibold text-[var(--ink)]">{{ p.elo ?? "—" }}</div>
-                      <div class="font-mono text-[11px] text-[var(--ink-3)]">Lv.{{ p.level ?? "—" }}</div>
-                    </div>
-
-                    <button
-                      type="button"
-                      class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] transition cursor-pointer"
-                      title="查看 / 修改卡组"
-                      @click="emit('open-deck', { room: currentRoom.id, player: p })"
-                    >
-                      <Layers class="w-3.5 h-3.5" />卡组
-                    </button>
-
-                    <button
-                      v-if="can('moderate', currentRoom.id)"
-                      type="button"
-                      :disabled="busyKey === `side-${p.id}`"
-                      class="surface-control rounded-lg hover:bg-[var(--pact-soft)] hover:text-[var(--pact)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
-                      title="一键跳边到华约"
-                      @click="doSwitchSide(p)"
-                    >
-                      <ArrowLeftRight class="w-3.5 h-3.5" />
-                    </button>
-
-                    <button
-                      v-if="can('moderate', currentRoom.id)"
-                      type="button"
-                      class="surface-control rounded-lg hover:bg-[var(--bg-hover)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] transition cursor-pointer"
-                      title="修改昵称 / 一键还原原名"
-                      @click="openRename(p)"
-                    >
-                      <Edit3 class="w-3.5 h-3.5" />
-                    </button>
-
-                    <div
-                      v-if="can('moderate', currentRoom.id) || can('ban', currentRoom.id)"
-                      class="flex items-center gap-1 ml-1 pl-1.5 border-l border-[var(--border)]"
-                    >
-                      <button
-                        v-if="can('moderate', currentRoom.id)"
-                        type="button"
-                        :disabled="busyKey === `kick-${p.id}`"
-                        class="surface-control rounded-lg hover:bg-[var(--warn-soft)] hover:text-[var(--warn)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
-                        title="踢出房间"
-                        @click="doKick(p)"
-                      >
-                        <UserMinus class="w-3.5 h-3.5" />
-                      </button>
-
-                      <button
-                        v-if="can('ban', currentRoom.id)"
-                        type="button"
-                        class="surface-control rounded-lg hover:bg-[var(--pact-soft)] hover:text-[var(--pact)] p-1.5 text-[var(--ink-2)] transition cursor-pointer"
-                        title="封禁玩家"
-                        @click="openBan(p)"
-                      >
-                        <Ban class="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
+                    <Layers class="w-3.5 h-3.5" />卡组
+                  </button>
+                  <button
+                    v-if="can('moderate', currentRoom.id)"
+                    type="button"
+                    :disabled="busyKey === `side-${p.id}`"
+                    class="btn btn-sm"
+                    title="一键调换至华约"
+                    @click="doSwitchSide(p)"
+                  >
+                    <ArrowLeftRight class="w-3.5 h-3.5" />跳边
+                  </button>
+                  <button
+                    v-if="can('moderate', currentRoom.id)"
+                    type="button"
+                    class="btn btn-sm"
+                    title="修改昵称或还原原名"
+                    @click="openRename(p)"
+                  >
+                    <Edit3 class="w-3.5 h-3.5" />改名
+                  </button>
+                  <button
+                    v-if="can('moderate', currentRoom.id)"
+                    type="button"
+                    :disabled="busyKey === `kick-${p.id}`"
+                    class="btn btn-sm btn-danger"
+                    title="踢出房间"
+                    @click="doKick(p)"
+                  >
+                    <UserMinus class="w-3.5 h-3.5" />踢出
+                  </button>
+                  <button
+                    v-if="can('ban', currentRoom.id)"
+                    type="button"
+                    class="btn btn-sm btn-danger"
+                    title="封禁并踢出"
+                    @click="openBan(p)"
+                  >
+                    <Ban class="w-3.5 h-3.5" />封禁
+                  </button>
                 </div>
+              </div>
 
-                <div
-                  v-else
-                  class="px-4 py-2 flex items-center justify-between text-xs text-[var(--ink-3)] bg-[var(--bg-subtle)]/35 font-mono"
-                  :class="idx === natoSlots.length - 1 ? 'rounded-b-2xl' : ''"
-                >
-                  <span>{{ slotNo(idx) }} · 空槽</span>
-                  <span>OPEN</span>
-                </div>
-              </template>
-            </div>
-          </div>
+              <div v-else class="player-slot opacity-55 border-dashed">
+                <span class="mono text-xs text-[var(--ink-3)]">#{{ slotNo(idx) }} · 空槽位（等待玩家加入）</span>
+              </div>
+            </template>
+          </section>
 
-          <!-- 右列：华约部队 -->
-          <div class="surface-card rounded-2xl">
-            <div class="rounded-t-2xl border-t-[3px] border-t-[var(--pact)] px-4 py-3 border-b border-[var(--border)] flex items-center justify-between gap-2">
-              <span class="text-sm font-semibold text-[var(--pact)]">华约部队 PACT</span>
-              <span class="text-xs font-mono text-[var(--ink-2)] tabular-nums">
-                {{ pactStats.count }}/{{ slotsPerSide }} · 就绪 {{ pactStats.readyCount }}
+          <!-- 华约 PACT -->
+          <section class="surface-card faction-panel faction-panel--pact">
+            <div class="faction-header">
+              <div class="flex items-center gap-2">
+                <h2 class="section-heading text-[var(--pact)]">华约部队 PACT</h2>
+                <span class="status-tag is-pact mono">{{ pactStats.count }}/{{ slotsPerSide }}</span>
+              </div>
+              <span class="section-sub mono text-xs">
+                就绪 {{ pactStats.readyCount }}
+                <template v-if="pactStats.avgLevel != null"> · 均 Lv.{{ pactStats.avgLevel }}</template>
               </span>
             </div>
 
-            <div class="divide-y divide-[var(--border)]">
-              <template v-for="(p, idx) in pactSlots" :key="p ? p.id : `pact-empty-${idx}`">
-                <div
-                  v-if="p"
-                  class="px-4 py-3 hover:bg-[var(--bg-hover)] transition flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 sm:gap-3"
-                  :class="idx === pactSlots.length - 1 ? 'rounded-b-2xl' : ''"
-                >
-                  <div
-                    class="flex items-center gap-3 min-w-0 flex-1 cursor-pointer"
+            <template v-for="(p, idx) in pactSlots" :key="p ? p.id : `pact-empty-${idx}`">
+              <div
+                v-if="p"
+                class="player-slot"
+                :class="(p.hits || 0) > 0 ? 'is-flagged' : ''"
+              >
+                <div class="player-slot-main">
+                  <span class="mono text-[11.5px] text-[var(--ink-3)] min-w-[22px]">#{{ slotNo(idx) }}</span>
+                  <SteamAvatar :steam-id="p.steam_id" :name="p.name" :coalition="p.coalition" size="md" />
+                  <img
+                    v-if="!textOnly && p.division"
+                    :src="`${imageBaseUrl}/images/divisions/${p.division}.webp?v=${encodeURIComponent(dataVersion)}`"
+                    alt=""
+                    class="w-8 h-8 rounded-lg bg-[var(--bg-surface)] object-contain shrink-0 border border-[var(--border)]"
+                    @error="($event.target as HTMLImageElement).style.display = 'none'"
+                  />
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-1.5 flex-wrap">
+                      <span
+                        class="status-dot"
+                        :class="p.ready ? 'is-ok' : 'is-neutral'"
+                        :title="p.ready ? '已准备' : '未准备'"
+                      />
+                      <strong class="text-[13.5px] text-[var(--ink)] truncate">{{ p.name }}</strong>
+                      <span
+                        v-if="p.original_name && p.original_name !== p.name"
+                        class="status-tag is-neutral"
+                        :title="`原始名称：${p.original_name}`"
+                      >
+                        原名: {{ p.original_name }}
+                      </span>
+                      <span v-if="(p.hits || 0) > 0" class="status-tag is-danger">
+                        禁卡×{{ p.hits }}
+                      </span>
+                    </div>
+                    <div class="flex items-center gap-2 flex-wrap mt-1 text-xs text-[var(--ink-2)]">
+                      <button
+                        type="button"
+                        class="mono hover:text-[var(--ink)] cursor-pointer inline-flex items-center gap-0.5 bg-transparent border-0 p-0"
+                        title="点击复制欧根 ID"
+                        @click="copyText(p.id, '欧根 ID')"
+                      >
+                        EugNet #{{ p.id }}
+                      </button>
+                      <button
+                        v-if="p.steam_id"
+                        type="button"
+                        class="mono text-[11px] text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer bg-transparent border-0 p-0"
+                        :title="`点击复制 SteamID: ${p.steam_id}`"
+                        @click="copyText(p.steam_id, 'SteamID')"
+                      >
+                        Steam: {{ p.steam_id.slice(-6) }}
+                      </button>
+                      <span class="tabular-nums font-medium">Lv.{{ p.level ?? "—" }}</span>
+                      <button
+                        type="button"
+                        class="btn btn-sm player-div-btn btn-pact"
+                        @click="emit('open-deck', { room: currentRoom.id, player: p })"
+                      >
+                        {{ p.division ? divNameMap[p.division] || `师 #${p.division}` : "未选师" }}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="player-slot-actions">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    title="打开军事图鉴卡组查看或实时编辑"
                     @click="emit('open-deck', { room: currentRoom.id, player: p })"
                   >
-                    <span class="font-mono text-xs text-[var(--ink-3)] w-5 shrink-0 tabular-nums">{{ slotNo(idx) }}</span>
-                    <img
-                      v-if="!textOnly && p.division"
-                      :src="`${imageBaseUrl}/images/divisions/${p.division}.webp?v=${encodeURIComponent(dataVersion)}`"
-                      alt=""
-                      class="w-9 h-9 rounded-lg bg-[var(--bg-subtle)] object-contain shrink-0"
-                      @error="($event.target as HTMLImageElement).style.display = 'none'"
-                    />
-                    <div class="min-w-0 flex-1">
-                      <div class="flex items-center gap-1.5 min-w-0">
-                        <span
-                          class="w-2 h-2 rounded-full shrink-0"
-                          :class="p.ready ? 'bg-[var(--ok)]' : 'bg-[var(--border-strong)]'"
-                        />
-                        <span class="text-sm font-medium text-[var(--ink)] truncate">{{ p.name }}</span>
-                        <span
-                          v-if="p.original_name && p.original_name !== p.name"
-                          class="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] text-[var(--ink-3)] truncate max-w-[96px] shrink-0"
-                          :title="`原始名称：${p.original_name}`"
-                        >
-                          原: {{ p.original_name }}
-                        </span>
-                        <span
-                          v-if="(p.hits || 0) > 0"
-                          class="px-1.5 py-0.5 rounded bg-[var(--pact)] text-[11px] font-semibold text-white shrink-0"
-                        >
-                          禁卡×{{ p.hits }}
-                        </span>
-                      </div>
-                      <div class="flex items-center gap-2 text-xs text-[var(--ink-2)] truncate mt-0.5">
-                        <span class="truncate">{{ p.division ? divNameMap[p.division] || `师 #${p.division}` : "未选师" }}</span>
-                        <button
-                          type="button"
-                          class="font-mono text-[10px] text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer shrink-0 inline-flex items-center gap-0.5"
-                          title="点击复制欧根 ID"
-                          @click.stop="copyText(p.id, '欧根 ID')"
-                        >
-                          <Copy class="w-2.5 h-2.5" />{{ p.id }}
-                        </button>
-                        <button
-                          v-if="p.steam_id"
-                          type="button"
-                          class="hidden sm:inline-flex font-mono text-[10px] text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer shrink-0 items-center gap-0.5"
-                          :title="`点击复制 SteamID: ${p.steam_id}`"
-                          @click.stop="copyText(p.steam_id, 'SteamID')"
-                        >
-                          S:{{ p.steam_id.slice(-6) }}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div class="flex items-center justify-end gap-1 shrink-0 w-full sm:w-auto">
-                    <div class="text-right tabular-nums leading-tight mr-1">
-                      <div class="font-mono text-xs font-semibold text-[var(--ink)]">{{ p.elo ?? "—" }}</div>
-                      <div class="font-mono text-[11px] text-[var(--ink-3)]">Lv.{{ p.level ?? "—" }}</div>
-                    </div>
-
-                    <button
-                      type="button"
-                      class="surface-control inline-flex items-center gap-1 rounded-lg hover:bg-[var(--cta-bg)] hover:text-[var(--cta-fg)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] transition cursor-pointer"
-                      title="查看 / 修改卡组"
-                      @click="emit('open-deck', { room: currentRoom.id, player: p })"
-                    >
-                      <Layers class="w-3.5 h-3.5" />卡组
-                    </button>
-
-                    <button
-                      v-if="can('moderate', currentRoom.id)"
-                      type="button"
-                      :disabled="busyKey === `side-${p.id}`"
-                      class="surface-control rounded-lg hover:bg-[var(--nato-soft)] hover:text-[var(--nato)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
-                      title="一键跳边到北约"
-                      @click="doSwitchSide(p)"
-                    >
-                      <ArrowLeftRight class="w-3.5 h-3.5" />
-                    </button>
-
-                    <button
-                      v-if="can('moderate', currentRoom.id)"
-                      type="button"
-                      class="surface-control rounded-lg hover:bg-[var(--bg-hover)] p-1.5 text-[var(--ink-2)] hover:text-[var(--ink)] transition cursor-pointer"
-                      title="修改昵称 / 一键还原原名"
-                      @click="openRename(p)"
-                    >
-                      <Edit3 class="w-3.5 h-3.5" />
-                    </button>
-
-                    <div
-                      v-if="can('moderate', currentRoom.id) || can('ban', currentRoom.id)"
-                      class="flex items-center gap-1 ml-1 pl-1.5 border-l border-[var(--border)]"
-                    >
-                      <button
-                        v-if="can('moderate', currentRoom.id)"
-                        type="button"
-                        :disabled="busyKey === `kick-${p.id}`"
-                        class="surface-control rounded-lg hover:bg-[var(--warn-soft)] hover:text-[var(--warn)] p-1.5 text-[var(--ink-2)] transition cursor-pointer disabled:opacity-40"
-                        title="踢出房间"
-                        @click="doKick(p)"
-                      >
-                        <UserMinus class="w-3.5 h-3.5" />
-                      </button>
-
-                      <button
-                        v-if="can('ban', currentRoom.id)"
-                        type="button"
-                        class="surface-control rounded-lg hover:bg-[var(--pact-soft)] hover:text-[var(--pact)] p-1.5 text-[var(--ink-2)] transition cursor-pointer"
-                        title="封禁玩家"
-                        @click="openBan(p)"
-                      >
-                        <Ban class="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
+                    <Layers class="w-3.5 h-3.5" />卡组
+                  </button>
+                  <button
+                    v-if="can('moderate', currentRoom.id)"
+                    type="button"
+                    :disabled="busyKey === `side-${p.id}`"
+                    class="btn btn-sm"
+                    title="一键调换至北约"
+                    @click="doSwitchSide(p)"
+                  >
+                    <ArrowLeftRight class="w-3.5 h-3.5" />跳边
+                  </button>
+                  <button
+                    v-if="can('moderate', currentRoom.id)"
+                    type="button"
+                    class="btn btn-sm"
+                    title="修改昵称或还原原名"
+                    @click="openRename(p)"
+                  >
+                    <Edit3 class="w-3.5 h-3.5" />改名
+                  </button>
+                  <button
+                    v-if="can('moderate', currentRoom.id)"
+                    type="button"
+                    :disabled="busyKey === `kick-${p.id}`"
+                    class="btn btn-sm btn-danger"
+                    title="踢出房间"
+                    @click="doKick(p)"
+                  >
+                    <UserMinus class="w-3.5 h-3.5" />踢出
+                  </button>
+                  <button
+                    v-if="can('ban', currentRoom.id)"
+                    type="button"
+                    class="btn btn-sm btn-danger"
+                    title="封禁并踢出"
+                    @click="openBan(p)"
+                  >
+                    <Ban class="w-3.5 h-3.5" />封禁
+                  </button>
                 </div>
+              </div>
 
-                <div
-                  v-else
-                  class="px-4 py-2 flex items-center justify-between text-xs text-[var(--ink-3)] bg-[var(--bg-subtle)]/35 font-mono"
-                  :class="idx === pactSlots.length - 1 ? 'rounded-b-2xl' : ''"
-                >
-                  <span>{{ slotNo(idx) }} · 空槽</span>
-                  <span>OPEN</span>
-                </div>
-              </template>
-            </div>
-          </div>
+              <div v-else class="player-slot opacity-55 border-dashed">
+                <span class="mono text-xs text-[var(--ink-3)]">#{{ slotNo(idx) }} · 空槽位（等待玩家加入）</span>
+              </div>
+            </template>
+          </section>
         </div>
 
         <!-- 未分边玩家 -->
@@ -1225,7 +1164,7 @@ onUnmounted(() => {
                   </th>
                   <th class="px-3 py-3 font-medium">玩家 / ID / SteamID</th>
                   <th class="px-3 py-3 font-medium">阵营</th>
-                  <th class="px-3 py-3 font-medium">等级 / ELO</th>
+                  <th class="px-3 py-3 font-medium">游戏等级</th>
                   <th class="px-3 py-3 font-medium">师 / 状态</th>
                   <th class="px-4 py-3 font-medium text-right">操作</th>
                 </tr>
@@ -1241,33 +1180,38 @@ onUnmounted(() => {
                     />
                   </td>
                   <td class="px-3 py-3">
-                    <div class="flex items-center gap-1.5 flex-wrap">
-                      <span class="font-medium text-sm text-[var(--ink)]">{{ p.name }}</span>
-                      <span
-                        v-if="p.original_name && p.original_name !== p.name"
-                        class="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] text-[var(--ink-3)]"
-                      >
-                        原: {{ p.original_name }}
-                      </span>
-                    </div>
-                    <div class="flex items-center gap-2 font-mono text-[11px] text-[var(--ink-3)] mt-0.5">
-                      <button
-                        type="button"
-                        class="hover:text-[var(--ink)] cursor-pointer inline-flex items-center gap-0.5"
-                        title="点击复制欧根 ID"
-                        @click="copyText(p.id, '欧根 ID')"
-                      >
-                        <Copy class="w-2.5 h-2.5" />{{ p.id }}
-                      </button>
-                      <button
-                        v-if="p.steam_id"
-                        type="button"
-                        class="hover:text-[var(--ink)] cursor-pointer inline-flex items-center gap-0.5"
-                        title="点击复制 SteamID"
-                        @click="copyText(p.steam_id, 'SteamID')"
-                      >
-                        Steam: {{ p.steam_id }}
-                      </button>
+                    <div class="flex items-center gap-2.5">
+                      <SteamAvatar :steam-id="p.steam_id" :name="p.name" :coalition="p.coalition" size="sm" />
+                      <div class="min-w-0">
+                        <div class="flex items-center gap-1.5 flex-wrap">
+                          <span class="font-medium text-sm text-[var(--ink)]">{{ p.name }}</span>
+                          <span
+                            v-if="p.original_name && p.original_name !== p.name"
+                            class="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] text-[var(--ink-3)]"
+                          >
+                            原: {{ p.original_name }}
+                          </span>
+                        </div>
+                        <div class="flex items-center gap-2 font-mono text-[11px] text-[var(--ink-3)] mt-0.5">
+                          <button
+                            type="button"
+                            class="hover:text-[var(--ink)] cursor-pointer inline-flex items-center gap-0.5"
+                            title="点击复制欧根 ID"
+                            @click="copyText(p.id, '欧根 ID')"
+                          >
+                            <Copy class="w-2.5 h-2.5" />{{ p.id }}
+                          </button>
+                          <button
+                            v-if="p.steam_id"
+                            type="button"
+                            class="hover:text-[var(--ink)] cursor-pointer inline-flex items-center gap-0.5"
+                            title="点击复制 SteamID"
+                            @click="copyText(p.steam_id, 'SteamID')"
+                          >
+                            Steam: {{ p.steam_id }}
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   </td>
                   <td class="px-3 py-3">
@@ -1285,9 +1229,7 @@ onUnmounted(() => {
                     </span>
                   </td>
                   <td class="px-3 py-3 font-mono tabular-nums">
-                    <span class="text-[var(--ink-2)]">Lv.{{ p.level ?? "—" }}</span>
-                    <span class="text-[var(--ink-3)] mx-1">/</span>
-                    <span class="text-[var(--ink)] font-semibold">{{ p.elo ?? "—" }}</span>
+                    <span class="text-[var(--ink)] font-semibold">Lv.{{ p.level ?? "—" }}</span>
                   </td>
                   <td class="px-3 py-3">
                     <div class="flex items-center gap-2">
@@ -1354,11 +1296,117 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- 右侧常驻：游戏大厅控制面板 -->
-    <div :class="mobileLobbyPane === 'panel' ? 'block' : 'hidden xl:block'">
-      <LobbyControlPanel />
-    </div>
-    </div>
+    <!-- 同级视图：按欧根 ID 离线批量操作 -->
+    <section v-else-if="activeRoomSection === 'offline'" class="surface-card rounded-2xl p-5 sm:p-6 space-y-4 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold text-[var(--ink)]">按欧根 ID 批量离线 / 在线操作</h2>
+          <p class="text-xs text-[var(--ink-3)] mt-0.5">
+            封禁与解封支持离线落盘；踢出与改名仅对当前在房内玩家生效
+          </p>
+        </div>
+        <div class="segmented-track inline-flex items-center gap-0.5">
+          <button
+            type="button"
+            class="segmented-item px-3 py-1.5 cursor-pointer"
+            :class="offlineScope === 'room' ? 'segmented-item-active' : ''"
+            @click="offlineScope = 'room'"
+          >
+            仅当前房
+          </button>
+          <button
+            type="button"
+            class="segmented-item px-3 py-1.5 cursor-pointer"
+            :class="offlineScope === 'global' ? 'segmented-item-active !text-[var(--pact)]' : ''"
+            @click="offlineScope = 'global'"
+          >
+            全服全部房
+          </button>
+        </div>
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <input
+          v-model="offlineIdsText"
+          type="text"
+          placeholder="输入一个或多个欧根 ID（空格/逗号分隔）"
+          class="surface-control md:col-span-2 rounded-xl px-3.5 py-2 font-mono text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+        />
+        <div class="flex items-center gap-2">
+          <input
+            v-model.number="offlineHours"
+            type="number"
+            min="1"
+            max="876000"
+            class="surface-control w-24 rounded-xl px-3 py-2 font-mono text-[var(--ink)] focus:outline-none"
+          />
+          <span class="text-[var(--ink-3)] shrink-0">小时</span>
+          <button
+            type="button"
+            class="surface-control rounded-xl px-2.5 py-2 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer shrink-0"
+            @click="offlineHours = 876000"
+          >
+            永久
+          </button>
+        </div>
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <input
+          v-model="offlineReason"
+          type="text"
+          maxlength="200"
+          placeholder="封禁理由（选填，仅记网页账本）"
+          class="surface-control rounded-xl px-3.5 py-2 text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+        />
+        <input
+          v-model="offlineRename"
+          type="text"
+          maxlength="40"
+          placeholder="目标昵称（仅改名用，玩家需当前在房内）"
+          class="surface-control rounded-xl px-3.5 py-2 text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+        />
+      </div>
+      <div class="flex flex-wrap items-center gap-2.5 pt-1">
+        <button
+          v-if="can('ban', currentRoom.id)"
+          type="button"
+          :disabled="busyKey === 'offline-ban'"
+          class="btn-tactile rounded-xl bg-[var(--pact)] hover:opacity-90 px-4 py-2 font-semibold text-white cursor-pointer disabled:opacity-40"
+          @click="doOfflineBan"
+        >
+          按 ID 封禁（支持离线）
+        </button>
+        <button
+          v-if="can('ban', currentRoom.id)"
+          type="button"
+          :disabled="busyKey === 'offline-unban'"
+          class="btn-tactile rounded-xl bg-[var(--ok-soft)] px-4 py-2 font-medium text-[var(--ok)] cursor-pointer disabled:opacity-40"
+          @click="doOfflineUnban"
+        >
+          按 ID 解封（支持离线）
+        </button>
+        <button
+          v-if="can('moderate', currentRoom.id)"
+          type="button"
+          :disabled="busyKey === 'offline-rename'"
+          class="btn-tactile surface-control rounded-xl px-4 py-2 text-[var(--ink)] cursor-pointer disabled:opacity-40"
+          @click="doOfflineRename"
+        >
+          按 ID 改名
+        </button>
+        <button
+          v-if="can('moderate', currentRoom.id)"
+          type="button"
+          :disabled="busyKey === 'offline-kick'"
+          class="btn-tactile rounded-xl bg-[var(--warn-soft)] px-4 py-2 text-[var(--warn)] cursor-pointer disabled:opacity-40"
+          @click="doOfflineKick"
+        >
+          按 ID 踢出
+        </button>
+      </div>
+    </section>
+
+    <!-- 其余全宽房控页签（地图池 / 实时参数 / 永久配置 / 卡组保安 / RCON / 封禁名单） -->
+    <LobbyControlPanel v-else :hide-tabs="true" />
 
     <!-- 改名弹窗（含原始名字展示 & 一键还原原名） -->
     <div

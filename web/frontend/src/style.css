@@ -1,81 +1,5 @@
 @import "tailwindcss";
-
-:root {
-  --bg-canvas: #f5f6f8;
-  --bg-surface: #ffffff;
-  --bg-subtle: #eff1f5;
-  --bg-hover: #e7eaf0;
-  --bg-elevated: #ffffff;
-  --border: rgba(15, 23, 42, 0.08);
-  --border-card: rgba(15, 23, 42, 0.075);
-  --border-strong: rgba(15, 23, 42, 0.18);
-  --ink: #111318;
-  --ink-2: #525966;
-  --ink-3: #7c8494;
-  --cta-bg: #111318;
-  --cta-fg: #ffffff;
-  --cta-hover: #262a34;
-  --accent: #0071ec;
-  --accent-soft: rgba(0, 113, 236, 0.1);
-  --accent-text: #0062ce;
-  --segment-track: rgba(118, 118, 128, 0.12);
-  --segment-selected: #ffffff;
-  --segment-shadow: 0 1px 2px rgba(15, 23, 42, 0.1), 0 1px 1px rgba(15, 23, 42, 0.04);
-  --glass-bar: rgba(255, 255, 255, 0.82);
-  --nato: #2563eb;
-  --nato-soft: rgba(37, 99, 235, 0.09);
-  --nato-border: rgba(37, 99, 235, 0.24);
-  --pact: #dc2626;
-  --pact-soft: rgba(220, 38, 38, 0.09);
-  --pact-border: rgba(220, 38, 38, 0.24);
-  --ok: #15803d;
-  --ok-soft: rgba(22, 163, 74, 0.1);
-  --warn: #b45309;
-  --warn-soft: rgba(217, 119, 6, 0.11);
-  --shadow-card: 0 2px 10px -3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.03);
-  --scrollbar-thumb: rgba(15, 23, 42, 0.22);
-  --scrollbar-track: transparent;
-  --ease-apple: cubic-bezier(0.32, 0.72, 0, 1);
-  color-scheme: light;
-}
-
-html.dark {
-  --bg-canvas: #09090b;
-  --bg-surface: #121216;
-  --bg-subtle: #1a1a20;
-  --bg-hover: #23232c;
-  --bg-elevated: #272730;
-  --border: rgba(255, 255, 255, 0.05);
-  --border-card: transparent;
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --ink: #f4f4f6;
-  --ink-2: #a0a0af;
-  --ink-3: #70707f;
-  --cta-bg: #f4f4f6;
-  --cta-fg: #09090b;
-  --cta-hover: #e2e2e8;
-  --accent: #0a84ff;
-  --accent-soft: rgba(10, 132, 255, 0.16);
-  --accent-text: #5aa9ff;
-  --segment-track: rgba(255, 255, 255, 0.06);
-  --segment-selected: #2c2c36;
-  --segment-shadow: 0 1px 3px rgba(0, 0, 0, 0.48), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
-  --glass-bar: rgba(14, 14, 18, 0.82);
-  --nato: #3b82f6;
-  --nato-soft: rgba(59, 130, 246, 0.15);
-  --nato-border: transparent;
-  --pact: #ef4444;
-  --pact-soft: rgba(239, 68, 68, 0.15);
-  --pact-border: transparent;
-  --ok: #30d158;
-  --ok-soft: rgba(48, 209, 88, 0.14);
-  --warn: #f59e0b;
-  --warn-soft: rgba(245, 158, 11, 0.15);
-  --shadow-card: 0 10px 30px -10px rgba(0, 0, 0, 0.72);
-  --scrollbar-thumb: rgba(255, 255, 255, 0.22);
-  --scrollbar-track: transparent;
-  color-scheme: dark;
-}
+@import "./prototype-ui.css";
 
 @layer base {
   html,
@@ -84,7 +8,7 @@ html.dark {
     color: var(--ink);
     font-size: 14px;
     line-height: 1.5;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+    font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
     accent-color: var(--accent);
@@ -101,91 +25,52 @@ html.dark {
     font-variant-numeric: tabular-nums;
   }
 
+  .mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
   :focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
 }
 
-.surface-card {
-  background-color: var(--bg-surface);
-  border: 1px solid var(--border-card);
-  box-shadow: var(--shadow-card);
-}
-
-.surface-control {
-  background-color: var(--bg-subtle);
-  border: 1px solid var(--border-card);
-}
-
-/* Apple HIG 导航悬浮毛玻璃（仅用于顶部导航层，不用于内容卡片） */
-.frosted-bar {
-  background-color: var(--glass-bar);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  backdrop-filter: blur(18px) saturate(160%);
-}
-
-@media (prefers-reduced-transparency: reduce) {
-  .frosted-bar {
-    background-color: var(--bg-surface);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
+@layer components {
+  .surface-control {
+    background-color: var(--bg-subtle);
+    border: 1px solid var(--border-card);
   }
-}
 
-/* Apple HIG 分段控件轨道与抬升选中胶囊（深浅双色均清晰可辨，绝不反色） */
-.segmented-track {
-  background-color: var(--segment-track);
-  border-radius: 10px;
-  padding: 3px;
-}
+  .btn-tactile {
+    transition: background-color 150ms var(--ease-apple), color 150ms var(--ease-apple), opacity 150ms ease, transform 120ms ease-out;
+  }
 
-.segmented-item {
-  border-radius: 7px;
-  color: var(--ink-2);
-  transition: background-color 150ms var(--ease-apple), color 150ms var(--ease-apple), box-shadow 150ms var(--ease-apple), transform 120ms ease-out;
-}
+  .btn-tactile:active:not(:disabled) {
+    transform: scale(0.98);
+  }
 
-.segmented-item:hover {
-  color: var(--ink);
-}
-
-.segmented-item-active {
-  background-color: var(--segment-selected);
-  color: var(--ink);
-  font-weight: 600;
-  box-shadow: var(--segment-shadow);
-}
-
-.btn-tactile {
-  transition: background-color 150ms ease, color 150ms ease, opacity 150ms ease, transform 120ms ease-out;
-}
-
-.btn-tactile:active:not(:disabled) {
-  transform: scale(0.98);
-}
-
-/* 弹窗柔和入场 + 防背景滚动穿透 */
-.modal-backdrop {
-  overscroll-behavior: contain;
-  transition: opacity 180ms ease-out;
-  opacity: 1;
-}
-
-.modal-panel {
-  overscroll-behavior: contain;
-  transition: opacity 200ms var(--ease-apple), transform 220ms var(--ease-apple);
-  opacity: 1;
-  transform: scale(1) translateY(0);
-}
-
-@starting-style {
   .modal-backdrop {
-    opacity: 0;
+    overscroll-behavior: contain;
+    transition: opacity 180ms ease-out;
+    opacity: 1;
   }
+
   .modal-panel {
-    opacity: 0;
-    transform: scale(0.97) translateY(4px);
+    overscroll-behavior: contain;
+    transition: opacity 200ms var(--ease-apple), transform 220ms var(--ease-apple);
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+
+  @starting-style {
+    .modal-backdrop {
+      opacity: 0;
+    }
+    .modal-panel {
+      opacity: 0;
+      transform: scale(0.97) translateY(4px);
+    }
   }
 }
 
@@ -200,7 +85,6 @@ html.dark {
   }
 }
 
-/* 旧版 WebKit 滚动条兜底（按 Modern Web Guidance 放在 @supports not 块内） */
 @supports not (scrollbar-color: auto) {
   * {
     scrollbar-width: auto;
@@ -220,3 +104,5 @@ html.dark {
     background: var(--ink-3);
   }
 }
+/* 全局等比缩小一档 */
+html { zoom: 0.93; }

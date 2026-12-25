@@ -108,6 +108,12 @@ impl StatsDB {
                 online_players INTEGER NOT NULL,
                 active_rooms INTEGER NOT NULL,
                 total_rooms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS steam_avatars (
+                steam64 TEXT PRIMARY KEY,
+                avatar_url TEXT NOT NULL,
+                fetched_at REAL NOT NULL
             );",
         )
         .map_err(|e| format!("初始化统计表失败: {e}"))?;
@@ -115,6 +121,139 @@ impl StatsDB {
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory().map_err(|e| format!("创建内存统计库失败: {e}"))?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS players_profile (
+                eugnet_id TEXT PRIMARY KEY,
+                steam64 TEXT NOT NULL DEFAULT '',
+                current_name TEXT NOT NULL DEFAULT '',
+                aliases_json TEXT NOT NULL DEFAULT '[]',
+                divisions_json TEXT NOT NULL DEFAULT '{}',
+                first_seen_at REAL NOT NULL,
+                last_seen_at REAL NOT NULL,
+                last_ip TEXT NOT NULL DEFAULT '',
+                ban_at REAL,
+                ban_until REAL,
+                ban_reason TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS match_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_id TEXT NOT NULL,
+                map TEXT NOT NULL,
+                started_at REAL NOT NULL,
+                ended_at REAL NOT NULL,
+                duration_s INTEGER NOT NULL,
+                peak_players INTEGER NOT NULL,
+                divisions_json TEXT NOT NULL DEFAULT '[]',
+                db_timeout INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS occupancy_samples (
+                ts REAL PRIMARY KEY,
+                online_players INTEGER NOT NULL,
+                active_rooms INTEGER NOT NULL,
+                total_rooms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS steam_avatars (
+                steam64 TEXT PRIMARY KEY,
+                avatar_url TEXT NOT NULL,
+                fetched_at REAL NOT NULL
+            );",
+        )
+        .map_err(|e| format!("初始化内存统计表失败: {e}"))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn upsert_steam_avatar(
+        &self,
+        steam64: &str,
+        avatar_url: &str,
+        fetched_at: f64,
+    ) -> Result<(), String> {
+        let sid = steam64.trim();
+        let url = avatar_url.trim();
+        if sid.is_empty() || url.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().expect("stats db lock");
+        conn.execute(
+            "INSERT INTO steam_avatars (steam64, avatar_url, fetched_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(steam64) DO UPDATE SET
+                avatar_url = excluded.avatar_url,
+                fetched_at = excluded.fetched_at",
+            params![sid, url, fetched_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_steam_avatars(&self, steam64s: &[String]) -> HashMap<String, (String, f64)> {
+        let mut out = HashMap::new();
+        if steam64s.is_empty() {
+            return out;
+        }
+        let conn = self.conn.lock().expect("stats db lock");
+        let Ok(mut stmt) =
+            conn.prepare("SELECT avatar_url, fetched_at FROM steam_avatars WHERE steam64 = ?1")
+        else {
+            return out;
+        };
+        for sid in steam64s {
+            if let Ok(Some(pair)) = stmt
+                .query_row(params![sid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+                })
+                .optional()
+            {
+                out.insert(sid.clone(), pair);
+            }
+        }
+        out
+    }
+
+    /// 按 EugNet ID 批量补全封禁列表所需档案详情（steam64 / current_name / avatar_url）。
+    pub fn lookup_profiles_by_eugnet(&self, eids: &[String]) -> HashMap<String, Value> {
+        let mut out = HashMap::new();
+        if eids.is_empty() {
+            return out;
+        }
+        let conn = self.conn.lock().expect("stats db lock");
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT p.eugnet_id, p.steam64, p.current_name, COALESCE(a.avatar_url, '')
+             FROM players_profile p
+             LEFT JOIN steam_avatars a ON p.steam64 != '' AND a.steam64 = p.steam64
+             WHERE p.eugnet_id = ?1",
+        ) else {
+            return out;
+        };
+        for eid in eids {
+            if let Ok(Some((id, s64, name, avatar))) = stmt
+                .query_row(params![eid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .optional()
+            {
+                out.insert(
+                    id,
+                    json!({
+                        "steam_id": s64,
+                        "last_name": name,
+                        "avatar_url": avatar,
+                    }),
+                );
+            }
+        }
+        out
     }
 
     pub fn record_player_sighting(&self, s: &PlayerSighting<'_>) -> Result<(), String> {
@@ -335,23 +474,27 @@ impl StatsDB {
         let like = format!("%{q}%");
         let mut stmt = if q.is_empty() {
             conn.prepare(
-                "SELECT eugnet_id, steam64, current_name, aliases_json, divisions_json,
-                        first_seen_at, last_seen_at, last_ip, ban_at, ban_until, ban_reason
-                 FROM players_profile
-                 ORDER BY last_seen_at DESC
+                "SELECT p.eugnet_id, p.steam64, p.current_name, p.aliases_json, p.divisions_json,
+                        p.first_seen_at, p.last_seen_at, p.last_ip, p.ban_at, p.ban_until, p.ban_reason,
+                        COALESCE(a.avatar_url, '')
+                 FROM players_profile p
+                 LEFT JOIN steam_avatars a ON p.steam64 != '' AND a.steam64 = p.steam64
+                 ORDER BY p.last_seen_at DESC
                  LIMIT ?1 OFFSET ?2",
             )
             .map_err(|e| e.to_string())?
         } else {
             conn.prepare(
-                "SELECT eugnet_id, steam64, current_name, aliases_json, divisions_json,
-                        first_seen_at, last_seen_at, last_ip, ban_at, ban_until, ban_reason
-                 FROM players_profile
-                 WHERE eugnet_id LIKE ?1
-                    OR steam64 LIKE ?1
-                    OR current_name LIKE ?1 COLLATE NOCASE
-                    OR aliases_json LIKE ?1 COLLATE NOCASE
-                 ORDER BY last_seen_at DESC
+                "SELECT p.eugnet_id, p.steam64, p.current_name, p.aliases_json, p.divisions_json,
+                        p.first_seen_at, p.last_seen_at, p.last_ip, p.ban_at, p.ban_until, p.ban_reason,
+                        COALESCE(a.avatar_url, '')
+                 FROM players_profile p
+                 LEFT JOIN steam_avatars a ON p.steam64 != '' AND a.steam64 = p.steam64
+                 WHERE p.eugnet_id LIKE ?1
+                    OR p.steam64 LIKE ?1
+                    OR p.current_name LIKE ?1 COLLATE NOCASE
+                    OR p.aliases_json LIKE ?1 COLLATE NOCASE
+                 ORDER BY p.last_seen_at DESC
                  LIMIT ?2 OFFSET ?3",
             )
             .map_err(|e| e.to_string())?
@@ -372,6 +515,7 @@ impl StatsDB {
                 row.get::<_, Option<f64>>(8)?,
                 row.get::<_, Option<f64>>(9)?,
                 row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
             ))
         };
 
@@ -399,6 +543,7 @@ impl StatsDB {
             ban_at,
             ban_until,
             ban_reason,
+            avatar_url,
         ) in raw_rows
         {
             let aliases: Vec<AliasRecord> = serde_json::from_str(&aliases_json).unwrap_or_default();
@@ -451,6 +596,7 @@ impl StatsDB {
                 "eugnet_id": eid,
                 "steam64": steam64,
                 "current_name": cur_name,
+                "avatar_url": avatar_url,
                 "aliases": aliases,
                 "divisions": divisions_list,
                 "first_seen_at": first_seen,

@@ -4,19 +4,24 @@ import type {
   BanDetail,
   BanSyncPersist,
   ConfigSnapshotItem,
+  DataSyncCheckResponse,
   DecodedDeck,
   DivisionCatalog,
   DivisionSummary,
   GuardConfig,
   GuardUnit,
   MapItem,
+  MatchHistoryItem,
   PermKey,
+  PlayerArchiveItem,
   RconHistoryItem,
   RoleKey,
   RoomVariablesResponse,
   RoomRconItem,
   SaveVariablesResponse,
   Snapshot,
+  StatsOverviewResponse,
+  TelemetryResponse,
   TrafficSnapshot,
   UnitBrief,
   UserInfo,
@@ -410,4 +415,53 @@ export const api = {
       `/api/admin/snapshots/${encodeURIComponent(String(id))}/rollback`,
       { method: "POST", body: JSON.stringify({}) }
     ),
+
+  // Steam64 头像批量缓存查询（免 Key）
+  getAvatars: (ids: string[]) =>
+    req<{ ok: boolean; avatars: Record<string, string> }>(
+      `/api/avatars?ids=${encodeURIComponent(ids.join(","))}`
+    ),
+
+  // 玩家身份证档案、对局流水、7天概览、节点遥测
+  statsPlayers: (params: { q?: string; limit?: number; offset?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (params.q) q.set("q", params.q);
+    if (params.limit) q.set("limit", String(params.limit));
+    if (params.offset) q.set("offset", String(params.offset));
+    return req<{ ok: boolean; total_players: number; items: PlayerArchiveItem[] }>(
+      `/api/stats/players?${q.toString()}`
+    );
+  },
+
+  statsMatches: (params: { room?: string; limit?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (params.room) q.set("room", params.room);
+    if (params.limit) q.set("limit", String(params.limit));
+    return req<{ ok: boolean; items: MatchHistoryItem[] }>(
+      `/api/stats/matches?${q.toString()}`
+    );
+  },
+
+  statsOverview: (days = 7) =>
+    req<StatsOverviewResponse>(`/api/stats/overview?days=${encodeURIComponent(String(days))}`),
+
+  telemetry: () => req<TelemetryResponse>("/api/telemetry"),
+
+  checkDataSync: (feedUrl?: string) => {
+    const q = feedUrl ? `?feed_url=${encodeURIComponent(feedUrl)}` : "";
+    return req<DataSyncCheckResponse>(`/api/admin/data-sync/check${q}`);
+  },
+
+  pullDataSync: (feedUrl?: string) =>
+    req<{
+      ok: boolean;
+      data_version?: string;
+      downloaded?: number;
+      skipped?: number;
+      pushed_sites?: Record<string, unknown>;
+      error?: string;
+    }>("/api/admin/data-sync", {
+      method: "POST",
+      body: JSON.stringify({ action: "pull", ...(feedUrl ? { feed_url: feedUrl } : {}) }),
+    }),
 };

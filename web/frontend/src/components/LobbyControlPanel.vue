@@ -2,6 +2,8 @@
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   FileText,
   Map as MapIcon,
@@ -22,8 +24,10 @@ import {
 } from "lucide-vue-next";
 import { ApiError, api } from "../api";
 import { useAppState, type LobbySideTab } from "../composables/useAppState";
+import { prefetchAvatars } from "../composables/useAvatars";
 import { GAME_FIELDS, type GameFieldSpec } from "../gamefields";
 import type { BanDetail, GuardConfig, GuardUnit, RoomVariablesResponse } from "../types";
+import SteamAvatar from "./SteamAvatar.vue";
 import UnitThumb from "./UnitThumb.vue";
 import { formatMapTitle, parseMapMeta, type MapSizeFilter } from "../utils/mapMeta";
 import { formatRemainingDays } from "../utils/banTime";
@@ -42,13 +46,12 @@ import {
 import {
   KNOWN_SERVER_VARS,
   VARIABLE_KEY_RE,
-  VARIABLE_PRESETS,
-  applyVariablePreset,
   stripOuterQuotes,
   validateVariableEntriesDraft,
-  type VariablePresetKey,
 } from "../utils/variablesIni";
 import { lookupRoomPassword, resolveRoomPasswordState } from "../utils/roomPassword";
+
+const props = withDefaults(defineProps<{ hideTabs?: boolean }>(), { hideTabs: false });
 
 const {
   state,
@@ -75,7 +78,7 @@ const {
 const tabs = computed<Array<{ key: LobbySideTab; label: string; show: boolean }>>(() => {
   const c = currentRoom.value?.id;
   const raw: Array<{ key: LobbySideTab; label: string; show: boolean }> = [
-    { key: "maps", label: "地图", show: true },
+    { key: "maps", label: "地图池", show: true },
     { key: "settings", label: "实时参数", show: true },
     { key: "variables", label: "永久配置", show: can("config_edit", c) || can("room_ops", c) },
     { key: "guard", label: "保安", show: true },
@@ -247,6 +250,16 @@ function addToRotation(code: string) {
 function removeFromRotation(code: string) {
   if (!rotationPool.value.includes(code)) return;
   rotationPool.value = rotationPool.value.filter((x) => x !== code);
+  rotationDirty.value = true;
+}
+
+function moveRotationItem(idx: number, delta: -1 | 1) {
+  const next = idx + delta;
+  if (idx < 0 || idx >= rotationPool.value.length || next < 0 || next >= rotationPool.value.length) return;
+  const copy = rotationPool.value.slice();
+  const [item] = copy.splice(idx, 1);
+  copy.splice(next, 0, item);
+  rotationPool.value = copy;
   rotationDirty.value = true;
 }
 
@@ -531,7 +544,9 @@ interface RconTemplate {
 }
 
 const TEMPLATES: RconTemplate[] = [
-  { cmd: "display_all_clients", note: "查询当前在线玩家" },
+  { cmd: "display_all_clients", note: "查看当前在线玩家" },
+  { cmd: "setsvar ServerName ", note: "临时修改本局房间名" },
+  { cmd: "setsvar InitMoney 1500", note: "临时调整初始资金" },
   { cmd: "setsvar WarmupCountdown 15", note: "设置开局倒计时（秒）" },
   { cmd: "setsvar CombatRule 2", note: "设模式：2=征服 / 1=摧毁" },
   { cmd: "setsvar Password ", note: "设置或清除房密（留空清除）" },
@@ -676,6 +691,7 @@ async function loadBans() {
     if (seq !== bansReqSeq || currentRoom.value?.id !== targetRoom) return;
     bansMap.value = res.bans || {};
     banDetails.value = res.details || {};
+    prefetchAvatars(Object.values(banDetails.value).map((d) => d.steam_id));
   } catch (e: any) {
     if (seq === bansReqSeq && currentRoom.value?.id === targetRoom) {
       bansMap.value = {};
@@ -768,9 +784,11 @@ function resetRoomLocalDrafts(container?: string) {
     : "";
 }
 
-// BUG-037：把参数输入框回填成房间真实值（variables.ini + RCON 实时值）。
-// 正在编辑（刚点过应用/刚改过）的字段不覆盖，避免打断输入。
+// BUG-037 & 多管理员 RCON 临时参数跨浏览器实时同步：
+// 1. 其他管理员改完 setsvar 后，SSE 推送回新值，未处于编辑态的字段自动静默刷新；
+// 2. 若本浏览器刚好正在编辑该字段，不覆盖正在打的字，改为温和提示“其他管理员刚更新了参数”。
 const editingVar = ref("");
+const remoteSyncNotice = ref("");
 const liveSettings = computed(() => currentRoom.value?.settings || {});
 
 const roomPasswordState = computed(() => {
@@ -783,10 +801,20 @@ const roomPasswordState = computed(() => {
   });
 });
 
+function onFieldFocus(varName: string) {
+  editingVar.value = varName;
+}
+
 function onFieldBlur(varName: string) {
   if (editingVar.value === varName && busyVar.value !== varName) {
     editingVar.value = "";
   }
+}
+
+function syncLatestLiveSettings() {
+  remoteSyncNotice.value = "";
+  editingVar.value = "";
+  backfillFromRoomSettings(true);
 }
 
 function backfillFromRoomSettings(force = false) {
@@ -794,15 +822,17 @@ function backfillFromRoomSettings(force = false) {
   if (!s) return;
   for (const f of GAME_FIELDS) {
     if (f.var === "Password") continue;
-    if (!force && editingVar.value === f.var) continue;
     const raw = s[f.var];
     if (raw === undefined || raw === null || raw === "") continue;
-    if (f.kind === "int" || f.kind === "enum") {
-      const n = Number(raw);
-      if (Number.isFinite(n)) values[f.var] = n;
-    } else {
-      values[f.var] = String(raw);
+    const nextVal = f.kind === "int" || f.kind === "enum" ? Number(raw) : String(raw);
+    if ((f.kind === "int" || f.kind === "enum") && !Number.isFinite(nextVal as number)) continue;
+    if (!force && editingVar.value === f.var) {
+      if (String(values[f.var]) !== String(nextVal)) {
+        remoteSyncNotice.value = `其他管理员刚实时更新了「${f.label}」(${f.var} = ${nextVal})`;
+      }
+      continue;
     }
+    values[f.var] = nextVal;
   }
 }
 
@@ -884,7 +914,6 @@ const varsConflict = ref(false);
 const varsConflictMessage = ref("");
 const varsDeleted = ref<Array<{ row: VarRow; index: number }>>([]);
 const varsResult = ref<VarsSaveResult | null>(null);
-const presetNotice = ref("");
 const newVarKey = ref("");
 const newVarValue = ref("");
 const newVarError = ref("");
@@ -939,7 +968,6 @@ function resetVariablesState() {
   varsConflictMessage.value = "";
   varsDeleted.value = [];
   varsResult.value = null;
-  presetNotice.value = "";
   newVarKey.value = "";
   newVarValue.value = "";
   newVarError.value = "";
@@ -986,32 +1014,7 @@ async function refreshVariables() {
     });
     if (!ok) return;
   }
-  presetNotice.value = "";
   await loadRoomVariables();
-}
-
-function applyPreset(key: VariablePresetKey) {
-  if (!varsCanEdit.value || varsLoading.value || varsSaving.value) return;
-  const res = applyVariablePreset(
-    varsRows.value.map((r) => ({ key: r.key, value: r.value })),
-    key,
-    { currentMap: activeMapCode.value }
-  );
-  // 保留未涉及行的 uid，避免输入框失焦/重建
-  const oldUidByKey = new Map<string, number>();
-  for (const r of varsRows.value) {
-    if (!oldUidByKey.has(r.key)) oldUidByKey.set(r.key, r.uid);
-  }
-  varsRows.value = res.entries.map((e) => {
-    const old = oldUidByKey.get(e.key);
-    if (old) {
-      oldUidByKey.delete(e.key);
-      return { uid: old, key: e.key, value: e.value };
-    }
-    return makeVarRow(e.key, e.value);
-  });
-  presetNotice.value = res.notice;
-  newVarError.value = "";
 }
 
 function removeVarRow(idx: number) {
@@ -1114,7 +1117,6 @@ async function saveVariables(applyRcon: boolean) {
       count: res.count,
       sha256: res.sha256 || "",
     };
-    presetNotice.value = "";
     toast(
       applyRcon ? "永久配置已保存，并已尝试同步到当前局 (RCON)" : "永久配置已保存（下次重启房间生效）",
       "success"
@@ -1231,9 +1233,9 @@ onMounted(async () => {
 </script>
 
 <template>
-  <aside v-if="currentRoom" class="surface-card rounded-2xl overflow-hidden xl:sticky xl:top-20">
+  <section v-if="currentRoom" class="surface-card rounded-2xl overflow-hidden">
     <!-- 顶部紧凑分段条 -->
-    <div class="p-2 border-b border-[var(--border)]">
+    <div v-if="!props.hideTabs" class="p-2 border-b border-[var(--border)]">
       <div
         class="segmented-track grid gap-0.5 text-xs"
         :style="{ gridTemplateColumns: `repeat(${tabs.length}, minmax(0, 1fr))` }"
@@ -1258,10 +1260,11 @@ onMounted(async () => {
       </div>
     </div>
 
-    <div class="p-4 space-y-4 text-xs">
+    <div class="p-5 sm:p-6 space-y-5 text-xs">
       <!-- 1. 地图与轮换 -->
       <template v-if="activeSubTab === 'maps'">
-        <div class="space-y-2.5">
+        <div class="grid grid-cols-1 lg:grid-cols-[1fr_380px] gap-6">
+        <div class="space-y-2.5 min-w-0">
           <div class="flex items-center justify-between gap-2">
             <span class="font-semibold text-[var(--ink)] flex items-center gap-1.5">
               <MapIcon class="w-3.5 h-3.5 text-[var(--ink-2)]" />
@@ -1300,41 +1303,42 @@ onMounted(async () => {
               v-model="mapSearch"
               type="text"
               placeholder="搜地图名 / 代码 / 人数 / 征服..."
-              class="surface-control w-full rounded-lg pl-9 pr-8 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+              class="field-input w-full pl-9 pr-11 text-xs"
             />
             <button
               v-if="mapSearch"
               type="button"
               aria-label="清空地图搜索"
-              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer"
+              class="btn btn-sm btn-subtle btn-icon absolute right-1 top-1/2 -translate-y-1/2"
               @click="mapSearch = ''"
             >
               <X class="w-3.5 h-3.5" />
             </button>
           </div>
 
-          <div class="max-h-[300px] overflow-y-auto divide-y divide-[var(--border)] rounded-xl bg-[var(--bg-subtle)]/40">
+          <div class="max-h-[420px] overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-2 pr-0.5">
             <div
               v-for="m in filteredMaps"
               :key="m.code"
-              class="px-3 py-2 flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] transition"
+              class="map-card"
+              :class="activeMapCode === m.code ? 'is-current' : ''"
             >
               <div class="min-w-0">
                 <div class="flex items-center gap-1.5 min-w-0">
                   <span class="font-medium text-[var(--ink)] truncate">{{ m.zh }}</span>
                   <span
                     v-if="parseMapMeta(m.code, m.mode).badgeText"
-                    class="shrink-0 rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-mono text-[var(--ink-2)]"
+                    class="status-tag is-neutral shrink-0 font-mono"
                   >
                     {{ parseMapMeta(m.code, m.mode).badgeText }}
                   </span>
                 </div>
                 <div class="text-[11px] font-mono text-[var(--ink-3)] truncate mt-0.5">{{ m.code }}</div>
               </div>
-              <div v-if="can('room_ops', currentRoom.id)" class="flex items-center gap-1 shrink-0">
+              <div v-if="can('room_ops', currentRoom.id)" class="flex items-center gap-1.5">
                 <button
                   type="button"
-                  class="btn-tactile rounded-md bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-2 py-1 text-[11px] text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+                  class="btn btn-sm btn-subtle"
                   @click="addToRotation(m.code)"
                 >
                   +轮换
@@ -1342,24 +1346,24 @@ onMounted(async () => {
                 <button
                   type="button"
                   :disabled="mapBusy === m.code"
-                  class="btn-tactile inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] hover:bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-text)] hover:text-white cursor-pointer disabled:opacity-40"
+                  class="btn btn-sm btn-primary"
                   @click="switchNow(m.code)"
                 >
                   <Zap class="w-3 h-3" />切图
                 </button>
               </div>
             </div>
-            <div v-if="!filteredMaps.length" class="p-6 text-center text-[var(--ink-3)]">无匹配地图</div>
+            <div v-if="!filteredMaps.length" class="p-6 text-center text-[var(--ink-3)] col-span-full">无匹配地图</div>
           </div>
         </div>
 
-        <div class="pt-3 border-t border-[var(--border)] space-y-2">
+        <div class="space-y-2 min-w-0">
           <div class="flex items-center justify-between gap-2">
             <span class="font-semibold text-[var(--ink)] flex items-center gap-1.5">
-              轮换池（{{ rotationPool.length }}）
+              地图池（{{ rotationPool.length }}）
               <span
                 v-if="rotationDirty"
-                class="rounded px-1 py-0.5 text-[10px] font-normal bg-[var(--bg-subtle)] text-[var(--ink-3)]"
+                class="rounded px-1 py-0.5 text-[10px] font-normal bg-[var(--warn-soft)] text-[var(--warn)]"
                 title="草稿尚未写入服务器"
               >未保存</span>
             </span>
@@ -1367,26 +1371,26 @@ onMounted(async () => {
               <button
                 type="button"
                 :disabled="mapBusy === 'rot-refresh'"
-                class="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] px-2 py-1 text-[11px] text-[var(--ink-2)] cursor-pointer disabled:opacity-50"
+                class="btn btn-sm btn-subtle"
                 :title="`重新读取服务器真实 ${rotationFileName}`"
                 @click="refreshRotation(true)"
               >
-                <RefreshCw class="w-3 h-3" :class="mapBusy === 'rot-refresh' ? 'animate-spin' : ''" />刷新
+                <RefreshCw class="w-3 h-3" :class="mapBusy === 'rot-refresh' ? 'animate-spin' : ''" />读取同步
               </button>
               <button
                 v-if="can('room_ops', currentRoom.id) && rotationPool.length"
                 type="button"
                 :disabled="mapBusy === 'save-rot' || !rotationCanSave"
-                class="inline-flex items-center gap-1 rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)] px-2.5 py-1 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                class="btn btn-sm btn-primary"
                 @click="saveRotation"
               >
-                <Save class="w-3 h-3" />{{ rotationMissingFile ? '创建并写入' : '写入' }} {{ rotationFileName }}
+                <Save class="w-3 h-3" />{{ rotationMissingFile ? '创建并保存' : '保存修改' }}
               </button>
             </div>
           </div>
           <div class="text-[10px] leading-snug text-[var(--ink-3)]">
-            <template v-if="isFileRotationSource(rotationSource) && effectiveMapsIniOk !== false">已读取服务器真实 {{ rotationFileName }}</template>
-            <template v-else-if="rotationSource === 'demo'">演示模式轮换池（内存模拟，不写盘）</template>
+            <template v-if="isFileRotationSource(rotationSource) && effectiveMapsIniOk !== false">已同步服务器真实 {{ rotationFileName }}</template>
+            <template v-else-if="rotationSource === 'demo'">演示模式地图池（内存模拟，不写盘）</template>
             <template v-else-if="rotationMissingFile">服务器尚未创建 {{ rotationFileName }}，编辑后点击保存将自动创建</template>
             <template v-else>当前为旧采集器按日志推导的列表，升级采集器后读取真实 maps.txt</template>
             <span v-if="effectiveMapsIniOk === false && effectiveMapsIniError && !rotationMissingFile">
@@ -1395,37 +1399,60 @@ onMounted(async () => {
           </div>
           <div
             v-if="rotationStale"
-            class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-[var(--ink-2)]"
+            class="alert-banner is-warn"
           >
-            服务器上的轮换池已被其他人修改，请先
-            <button type="button" class="font-semibold underline cursor-pointer" @click="refreshRotation(true)">刷新</button>
-            再编辑，否则保存会被拒绝。
+            <span>
+              服务器上的地图池已被其他人修改，请先
+              <button type="button" class="btn btn-sm btn-subtle" @click="refreshRotation(true)">读取同步</button>
+              再编辑，否则保存会被拒绝。
+            </span>
           </div>
-          <div v-if="rotationPool.length" class="space-y-1 max-h-32 overflow-y-auto">
+          <div v-if="rotationPool.length" class="rotation-list max-h-[360px] overflow-y-auto">
             <div
               v-for="(code, idx) in rotationPool"
               :key="code"
-              class="flex items-center justify-between rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1.5"
+              class="rotation-item"
             >
               <span class="truncate">{{ idx + 1 }}. {{ formatMapTitle(maps[code] || code, code) }}</span>
-              <button
-                v-if="can('room_ops', currentRoom.id)"
-                type="button"
-                class="text-[var(--ink-3)] hover:text-[var(--pact)] cursor-pointer"
-                @click="removeFromRotation(code)"
-              >
-                <Trash2 class="w-3.5 h-3.5" />
-              </button>
+              <div v-if="can('room_ops', currentRoom.id)" class="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  :disabled="idx === 0"
+                  class="btn btn-sm btn-subtle btn-icon"
+                  title="上移"
+                  @click="moveRotationItem(idx, -1)"
+                >
+                  <ArrowUp class="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  :disabled="idx === rotationPool.length - 1"
+                  class="btn btn-sm btn-subtle btn-icon"
+                  title="下移"
+                  @click="moveRotationItem(idx, 1)"
+                >
+                  <ArrowDown class="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-danger btn-icon"
+                  title="移出地图池"
+                  @click="removeFromRotation(code)"
+                >
+                  <Trash2 class="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
           </div>
-          <div v-else class="text-[11px] text-[var(--ink-3)]">点击上方「+轮换」加入列表</div>
+          <div v-else class="text-[11px] text-[var(--ink-3)]">点击上方「+轮换」加入地图池</div>
+        </div>
         </div>
       </template>
 
       <!-- 2. 游戏参数（RCON setsvar） -->
       <template v-else-if="activeSubTab === 'settings'">
-        <div class="rounded-xl bg-[var(--warn-soft)] px-3 py-2.5 flex items-start gap-2 text-[11px] text-[var(--ink)]">
-          <AlertTriangle class="w-3.5 h-3.5 text-[var(--warn)] shrink-0 mt-0.5" />
+        <div class="alert-banner is-warn">
+          <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
           <span>
             通过 RCON 下发，本局立即生效，重启房间后恢复为 <code>variables.ini</code>；本页仅发送 <code>setsvar</code>，绝不写盘。
           </span>
@@ -1438,13 +1465,13 @@ onMounted(async () => {
               v-model="fieldSearch"
               type="text"
               placeholder="搜 21 项房间参数..."
-              class="surface-control w-full rounded-lg pl-9 pr-8 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+              class="field-input w-full pl-9 pr-11 text-xs"
             />
             <button
               v-if="fieldSearch"
               type="button"
               aria-label="清空参数搜索"
-              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer"
+              class="btn btn-sm btn-subtle btn-icon absolute right-1 top-1/2 -translate-y-1/2"
               @click="fieldSearch = ''"
             >
               <X class="w-3.5 h-3.5" />
@@ -1454,28 +1481,42 @@ onMounted(async () => {
             v-if="can('room_ops', currentRoom.id)"
             type="button"
             :disabled="restarting"
-            class="inline-flex items-center gap-1 rounded-lg bg-[var(--pact-soft)] hover:bg-[var(--pact)] hover:text-white px-2.5 py-1.5 text-xs font-medium text-[var(--pact)] cursor-pointer transition shrink-0"
+            class="btn btn-danger shrink-0"
             @click="doRestart"
           >
             <RotateCcw class="w-3.5 h-3.5" :class="restarting ? 'animate-spin' : ''" />重启
           </button>
         </div>
 
-        <div class="max-h-[430px] overflow-y-auto space-y-2.5 pr-0.5">
+        <div
+          v-if="remoteSyncNotice"
+          class="alert-banner is-info"
+        >
+          <span>{{ remoteSyncNotice }}</span>
+          <button
+            type="button"
+            class="btn btn-sm btn-subtle shrink-0"
+            @click="syncLatestLiveSettings"
+          >
+            同步最新值
+          </button>
+        </div>
+
+        <div class="max-h-[640px] overflow-y-auto grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 pr-0.5">
           <div
             v-for="f in filteredFields"
             :key="f.var"
-            class="rounded-xl p-3 space-y-2"
+            class="field-group rounded-xl p-3"
             :class="f.risky ? 'bg-[var(--pact-soft)]' : 'bg-[var(--bg-subtle)]/70'"
           >
-            <div class="flex items-center justify-between gap-2">
-              <span class="font-medium text-[var(--ink)] flex items-center gap-1.5">
+            <div class="field-label">
+              <span class="flex items-center gap-1.5">
                 <Sliders class="w-3 h-3 text-[var(--ink-2)]" />{{ f.label }}
               </span>
               <span class="flex items-center gap-1.5 min-w-0">
                 <span
                   v-if="differsFromPermanent(f.var)"
-                  class="px-1.5 py-0.5 rounded bg-[var(--warn-soft)] text-[var(--warn)] text-[10px] font-medium shrink-0"
+                  class="status-tag is-warn shrink-0"
                   title="当前 RCON 实时值与 variables.ini 中的永久值不一致"
                 >
                   与永久值不同
@@ -1487,7 +1528,9 @@ onMounted(async () => {
               <select
                 v-if="f.kind === 'enum'"
                 v-model.number="values[f.var]"
-                class="flex-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink)] focus:outline-none"
+                class="field-select flex-1 min-w-0 text-xs"
+                @focus="onFieldFocus(f.var)"
+                @blur="onFieldBlur(f.var)"
               >
                 <option v-for="[ov, ol] in f.options" :key="ov" :value="ov">{{ ol }}</option>
               </select>
@@ -1497,27 +1540,32 @@ onMounted(async () => {
                 type="number"
                 :min="f.lo"
                 :max="f.hi"
-                class="flex-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-mono text-[var(--ink)] focus:outline-none"
+                class="field-input flex-1 min-w-0 text-xs font-mono"
+                @focus="onFieldFocus(f.var)"
+                @blur="onFieldBlur(f.var)"
               />
               <input
                 v-else
                 v-model="values[f.var]"
                 type="text"
                 :placeholder="f.var === 'Password' ? '明文输入房密，留空清除' : '输入文本'"
-                class="flex-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink)] focus:outline-none"
+                class="field-input flex-1 min-w-0 text-xs"
                 :class="f.var === 'Password' ? 'font-mono' : ''"
-                @focus="f.var === 'Password' ? (editingVar = 'Password') : undefined"
-                @blur="f.var === 'Password' ? onFieldBlur('Password') : undefined"
+                @focus="onFieldFocus(f.var)"
+                @blur="onFieldBlur(f.var)"
               />
               <button
                 v-if="can('room_ops', currentRoom.id)"
                 type="button"
                 :disabled="busyVar === f.var"
-                class="btn-tactile rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent-text)] hover:text-white cursor-pointer shrink-0 disabled:opacity-40"
+                class="btn btn-sm btn-primary shrink-0"
                 @click="applyField(f)"
               >
                 应用
               </button>
+            </div>
+            <div v-if="f.hint && f.var !== 'Password'" class="field-hint">
+              {{ f.hint }}
             </div>
             <div v-if="f.var === 'Password'" class="flex items-center justify-between gap-2 text-[11px] pt-0.5">
               <template v-if="roomPasswordState.state === 'plain'">
@@ -1528,7 +1576,7 @@ onMounted(async () => {
                   <button
                     v-if="roomPasswordState.canCopy"
                     type="button"
-                    class="text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+                    class="btn btn-sm btn-subtle"
                     @click="copyCurrentPw(roomPasswordState.plainText)"
                   >
                     复制
@@ -1536,7 +1584,7 @@ onMounted(async () => {
                   <button
                     v-if="roomPasswordState.canClear"
                     type="button"
-                    class="text-[var(--pact)] hover:opacity-80 cursor-pointer"
+                    class="btn btn-sm btn-danger"
                     @click="clearRoomPassword"
                   >
                     清除
@@ -1548,7 +1596,7 @@ onMounted(async () => {
                 <button
                   v-if="roomPasswordState.canClear"
                   type="button"
-                  class="text-[var(--pact)] hover:opacity-80 cursor-pointer shrink-0"
+                  class="btn btn-sm btn-danger shrink-0"
                   @click="clearRoomPassword"
                 >
                   清除
@@ -1562,8 +1610,8 @@ onMounted(async () => {
 
       <!-- 2b. 永久配置（variables.ini，独立子页签） -->
       <template v-else-if="activeSubTab === 'variables'">
-        <div class="rounded-xl bg-[var(--accent-soft)] px-3 py-2.5 flex items-start gap-2 text-[11px] text-[var(--accent-text)]">
-          <FileText class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+        <div class="alert-banner is-info">
+          <FileText class="w-3.5 h-3.5 shrink-0" />
           <span>
             独立于「实时参数」的永久配置：直接读写服务器真实 <code>variables.ini</code>。
             保存后默认<strong>下次重启房间生效</strong>，与 RCON 实时参数彻底分开，避免误触写盘。
@@ -1572,16 +1620,16 @@ onMounted(async () => {
 
         <div
           v-if="!canEditConfig"
-          class="rounded-xl bg-[var(--warn-soft)] px-3 py-2.5 flex items-start gap-2 text-[11px] text-[var(--ink)]"
+          class="alert-banner is-warn"
         >
-          <AlertTriangle class="w-3.5 h-3.5 text-[var(--warn)] shrink-0 mt-0.5" />
+          <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
           <span>
             只读视图：当前账号缺少「永久配置 (variables.ini)」权限（<code>config_edit</code>），无法修改或保存；密码等敏感字段已脱敏。
           </span>
         </div>
 
         <!-- 文件信息 -->
-        <div class="rounded-xl bg-[var(--bg-subtle)]/70 p-3 space-y-1.5">
+        <div class="surface-subtle p-3 space-y-1.5">
           <div class="flex items-center justify-between gap-2">
             <span class="font-medium text-[var(--ink)] flex items-center gap-1.5">
               <FileText class="w-3 h-3" />variables.ini 文件信息
@@ -1589,7 +1637,7 @@ onMounted(async () => {
             <button
               type="button"
               :disabled="varsLoading"
-              class="inline-flex items-center gap-1 rounded-lg surface-control px-2 py-1 text-[11px] text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer disabled:opacity-40"
+              class="btn btn-sm btn-subtle"
               @click="refreshVariables"
             >
               <RefreshCw class="w-3 h-3" :class="varsLoading ? 'animate-spin' : ''" />刷新
@@ -1601,31 +1649,31 @@ onMounted(async () => {
           <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
             <span
               v-if="varsResp"
-              class="px-1.5 py-0.5 rounded"
+              class="status-tag"
               :class="
                 varsResp.writable
-                  ? 'bg-[var(--ok-soft)] text-[var(--ok)]'
-                  : 'bg-[var(--warn-soft)] text-[var(--warn)]'
+                  ? 'is-ok'
+                  : 'is-warn'
               "
             >
               {{ varsResp.writable ? "可写" : "不可写 / 只读" }}
             </span>
             <span
               v-if="varsResp"
-              class="font-mono px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-2)]"
+              class="status-tag is-neutral font-mono"
               :title="varsSha"
             >
               sha256: {{ varsSha ? varsSha.slice(0, 8) : "-" }}
             </span>
             <span
               v-if="varsResp && varsResp.exists === false"
-              class="px-1.5 py-0.5 rounded bg-[var(--warn-soft)] text-[var(--warn)]"
+              class="status-tag is-warn"
             >
               文件不存在（保存后新建）
             </span>
             <span
               v-if="varsDirty"
-              class="px-1.5 py-0.5 rounded bg-[var(--warn-soft)] text-[var(--warn)] font-medium"
+              class="status-tag is-warn"
             >
               有未保存修改
             </span>
@@ -1640,15 +1688,15 @@ onMounted(async () => {
         </div>
         <div
           v-else-if="varsError && !varsResp"
-          class="rounded-xl bg-[var(--pact-soft)] px-3 py-2.5 text-[11px] text-[var(--pact)] space-y-2"
+          class="alert-banner is-danger flex-col items-start gap-2"
         >
           <div class="flex items-start gap-2">
-            <AlertTriangle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
             <span>读取失败：{{ varsError }}</span>
           </div>
           <button
             type="button"
-            class="btn-tactile rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] cursor-pointer"
+            class="btn btn-sm btn-subtle"
             @click="loadRoomVariables()"
           >
             重试读取
@@ -1659,10 +1707,10 @@ onMounted(async () => {
           <!-- 409 冲突 -->
           <div
             v-if="varsConflict"
-            class="rounded-xl bg-[var(--pact-soft)] px-3 py-2.5 text-[11px] text-[var(--pact)] space-y-2"
+            class="alert-banner is-danger flex-col items-start gap-2"
           >
             <div class="flex items-start gap-2">
-              <AlertTriangle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
               <span>
                 保存冲突：{{ varsConflictMessage || "variables.ini 已被其他操作修改" }}（sha256
                 不匹配，本次未写盘）。请先重新加载最新配置，再决定是否重新修改。
@@ -1671,7 +1719,7 @@ onMounted(async () => {
             <button
               type="button"
               :disabled="varsLoading"
-              class="btn-tactile inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--ink)] cursor-pointer disabled:opacity-40"
+              class="btn btn-sm btn-subtle"
               @click="loadRoomVariables()"
             >
               <RefreshCw class="w-3 h-3" :class="varsLoading ? 'animate-spin' : ''" />重新加载最新配置
@@ -1680,15 +1728,15 @@ onMounted(async () => {
 
           <div
             v-if="varsError && varsResp"
-            class="rounded-xl bg-[var(--pact-soft)] px-3 py-2 text-[11px] text-[var(--pact)] flex items-start gap-2"
+            class="alert-banner is-danger"
           >
-            <AlertTriangle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
             <span>操作失败：{{ varsError }}</span>
           </div>
 
           <div
             v-if="varsResp.warnings && varsResp.warnings.length"
-            class="rounded-xl bg-[var(--warn-soft)] px-3 py-2 text-[11px] text-[var(--ink)] space-y-1"
+            class="alert-banner is-warn flex-col items-start gap-1.5"
           >
             <div class="font-medium">服务端校验提醒</div>
             <ul class="list-disc pl-4 space-y-0.5">
@@ -1696,39 +1744,15 @@ onMounted(async () => {
             </ul>
           </div>
 
-          <!-- 一键快捷预设 -->
-          <div class="space-y-1.5">
-            <div class="text-[11px] font-medium text-[var(--ink-2)] flex items-center gap-1">
-              <Zap class="w-3 h-3" />一键快捷预设（仅修改下方草稿，点击保存后才会写盘）
-            </div>
-            <div class="grid grid-cols-2 gap-1.5">
-              <button
-                v-for="p in VARIABLE_PRESETS"
-                :key="p.key"
-                type="button"
-                :disabled="!varsCanEdit || !!varsSaving || varsLoading"
-                :title="p.description"
-                class="btn-tactile rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent)] px-2 py-1.5 text-[11px] font-medium text-[var(--accent-text)] hover:text-white cursor-pointer transition disabled:opacity-40 disabled:cursor-not-allowed"
-                @click="applyPreset(p.key)"
-              >
-                {{ p.label }}
-              </button>
-            </div>
-            <div
-              v-if="presetNotice"
-              class="rounded-lg bg-[var(--warn-soft)] px-2.5 py-1.5 text-[11px] text-[var(--warn)]"
-            >
-              {{ presetNotice }}
-            </div>
-          </div>
+          <!-- 按具体参数名逐行编辑 variables.ini（已移除通用 10v10 一键预设，防止误覆盖） -->
 
           <!-- 有序键值对表格 -->
           <div class="rounded-xl border border-[var(--border)] overflow-hidden">
-            <div class="max-h-[360px] overflow-y-auto divide-y divide-[var(--border)]">
+            <div class="max-h-[560px] overflow-y-auto grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 p-3">
               <div
                 v-for="(r, idx) in varsRows"
                 :key="r.uid"
-                class="p-2.5 space-y-1.5"
+                class="field-group rounded-xl p-3 border border-[var(--border)]/60"
                 :class="
                   varMeta(r.key)?.risky
                     ? 'bg-[var(--pact-soft)]'
@@ -1739,33 +1763,33 @@ onMounted(async () => {
               >
                 <div class="flex items-start justify-between gap-2">
                   <div class="min-w-0">
-                    <div class="flex items-center gap-1.5 flex-wrap">
+                    <div class="field-label flex-wrap justify-start">
                       <span class="font-medium text-[var(--ink)]">
                         {{ varMeta(r.key)?.label || r.key }}
                       </span>
                       <span class="font-mono text-[10px] text-[var(--ink-3)]">{{ r.key }}</span>
                       <span
                         v-if="varMeta(r.key)?.risky"
-                        class="px-1 py-0.5 rounded bg-[var(--pact-soft)] text-[var(--pact)] text-[10px] font-medium"
+                        class="status-tag is-pact"
                       >
                         高危
                       </span>
                       <span
                         v-if="!varMeta(r.key)"
-                        class="px-1 py-0.5 rounded bg-[var(--warn-soft)] text-[var(--warn)] text-[10px]"
+                        class="status-tag is-warn"
                       >
                         自定义键
                       </span>
                       <span
                         v-if="varsValidation.autoQuoteKeys.includes(r.key)"
-                        class="px-1 py-0.5 rounded bg-[var(--warn-soft)] text-[var(--warn)] text-[10px]"
+                        class="status-tag is-warn"
                       >
                         将自动加双引号
                       </span>
                     </div>
                     <div
                       v-if="varMeta(r.key)?.hint"
-                      class="text-[10px] text-[var(--ink-3)] mt-0.5 leading-relaxed"
+                      class="field-hint mt-1"
                     >
                       {{ varMeta(r.key)?.hint }}
                     </div>
@@ -1773,7 +1797,7 @@ onMounted(async () => {
                   <button
                     v-if="varsCanEdit"
                     type="button"
-                    class="shrink-0 rounded-lg p-1 text-[var(--ink-3)] hover:text-[var(--pact)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
+                    class="btn btn-sm btn-danger btn-icon shrink-0"
                     :title="`删除 ${r.key}（可撤销）`"
                     :aria-label="`删除 ${r.key}`"
                     @click="removeVarRow(idx)"
@@ -1786,13 +1810,13 @@ onMounted(async () => {
                   type="text"
                   :disabled="!varsCanEdit"
                   :placeholder="r.key === 'Password' && !varsCanEdit ? '（只读 / 已脱敏）' : '参数值'"
-                  class="w-full rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink)] focus:outline-none disabled:opacity-60"
+                  class="field-input w-full text-xs disabled:opacity-60"
                   :class="r.key === 'Password' ? 'font-mono' : ''"
                 />
               </div>
               <div
                 v-if="!varsRows.length"
-                class="p-4 text-center text-[11px] text-[var(--ink-3)]"
+                class="p-4 text-center text-[11px] text-[var(--ink-3)] col-span-full"
               >
                 当前没有任何参数条目，请通过下方「新增自定义参数」添加，或使用上方快捷预设。
               </div>
@@ -1801,14 +1825,14 @@ onMounted(async () => {
 
           <div
             v-if="varsDeleted.length"
-            class="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11px]"
+            class="surface-subtle flex items-center justify-between gap-2 px-2.5 py-2 text-[11px]"
           >
             <span class="text-[var(--ink-2)] truncate">
               已删除 {{ varsDeleted.length }} 项（最近：{{ varsDeleted[varsDeleted.length - 1].row.key }}）
             </span>
             <button
               type="button"
-              class="inline-flex items-center gap-1 text-[var(--accent-text)] hover:underline cursor-pointer shrink-0"
+              class="btn btn-sm btn-subtle shrink-0"
               @click="undoRemoveVarRow"
             >
               <Undo2 class="w-3 h-3" />撤销删除
@@ -1818,9 +1842,9 @@ onMounted(async () => {
           <!-- 新增自定义参数 -->
           <div
             v-if="varsCanEdit"
-            class="rounded-xl border border-dashed border-[var(--border)] p-2.5 space-y-2"
+            class="field-group rounded-xl border border-dashed border-[var(--border)] p-3"
           >
-            <div class="text-[11px] font-medium text-[var(--ink-2)] flex items-center gap-1">
+            <div class="field-label justify-start gap-1">
               <Plus class="w-3 h-3" />新增自定义参数
             </div>
             <div class="flex items-center gap-1.5">
@@ -1828,26 +1852,26 @@ onMounted(async () => {
                 v-model="newVarKey"
                 type="text"
                 placeholder="变量名（如 CustomKey）"
-                class="surface-control flex-1 min-w-0 rounded-lg px-2.5 py-1.5 text-xs font-mono text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+                class="field-input flex-1 min-w-0 text-xs font-mono"
                 @keyup.enter="addCustomVar"
               />
               <input
                 v-model="newVarValue"
                 type="text"
                 placeholder="参数值"
-                class="surface-control flex-1 min-w-0 rounded-lg px-2.5 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+                class="field-input flex-1 min-w-0 text-xs"
                 @keyup.enter="addCustomVar"
               />
               <button
                 type="button"
-                class="btn-tactile inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent-text)] hover:text-white cursor-pointer shrink-0"
+                class="btn btn-sm btn-primary shrink-0"
                 @click="addCustomVar"
               >
                 <Plus class="w-3 h-3" />添加
               </button>
             </div>
-            <div v-if="newVarError" class="text-[11px] text-[var(--pact)]">{{ newVarError }}</div>
-            <div class="text-[10px] text-[var(--ink-3)] leading-relaxed">
+            <div v-if="newVarError" class="field-error">{{ newVarError }}</div>
+            <div class="field-hint">
               键名规则：字母开头，仅字母/数字/下划线，最长 64 位；不限制白名单，未知键仅作温和提醒，保存前请确认拼写。
             </div>
           </div>
@@ -1865,7 +1889,7 @@ onMounted(async () => {
           >
             <div
               v-if="varsValidation.errors.length"
-              class="rounded-xl bg-[var(--pact-soft)] px-3 py-2 text-[11px] text-[var(--pact)] space-y-1"
+              class="alert-banner is-danger flex-col items-start gap-1"
             >
               <div class="font-medium flex items-center gap-1">
                 <AlertTriangle class="w-3.5 h-3.5" />校验未通过（修复后才能保存）
@@ -1877,9 +1901,9 @@ onMounted(async () => {
 
             <div
               v-if="varsValidation.autoQuoteKeys.length"
-              class="rounded-xl bg-[var(--warn-soft)] px-3 py-2 text-[11px] text-[var(--ink)] flex items-start gap-2"
+              class="alert-banner is-warn"
             >
-              <AlertTriangle class="w-3.5 h-3.5 text-[var(--warn)] shrink-0 mt-0.5" />
+              <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
               <span>
                 含 <code>=</code> / 首尾空格 / 双引号的值保存时会自动套用外层双引号：
                 <code>{{ varsValidation.autoQuoteKeys.join(", ") }}</code>
@@ -1888,9 +1912,9 @@ onMounted(async () => {
 
             <div
               v-if="varsValidation.unknownKeys.length"
-              class="rounded-xl bg-[var(--bg-subtle)] px-3 py-2 text-[11px] text-[var(--ink-2)] flex items-start gap-2"
+              class="alert-banner is-info"
             >
-              <AlertTriangle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
               <span>
                 以下自定义参数不在内置已知列表，请确认拼写无误后保存：
                 <code>{{ varsValidation.unknownKeys.join(", ") }}</code>
@@ -1899,10 +1923,10 @@ onMounted(async () => {
 
             <div
               v-if="varsValidation.missingMapForFixedRotation"
-              class="rounded-xl bg-[var(--pact-soft)] px-3 py-2.5 text-[11px] text-[var(--pact)] space-y-1.5"
+              class="alert-banner is-danger flex-col items-start gap-1.5"
             >
               <div class="flex items-start gap-2">
-                <AlertTriangle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
                 <span>
                   MapRotationType=0（关闭轮换）但未设置 Map，重启后房间初始地图可能为空。
                 </span>
@@ -1910,7 +1934,7 @@ onMounted(async () => {
               <button
                 v-if="varsCanEdit"
                 type="button"
-                class="btn-tactile inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] cursor-pointer"
+                class="btn btn-sm btn-subtle"
                 @click="fillCurrentMap"
               >
                 <MapIcon class="w-3 h-3" />一键填入当前图
@@ -1919,10 +1943,10 @@ onMounted(async () => {
 
             <div
               v-if="extraValidationWarnings.length"
-              class="rounded-xl bg-[var(--warn-soft)] px-3 py-2 text-[11px] text-[var(--ink)] space-y-1"
+              class="alert-banner is-warn flex-col items-start gap-1"
             >
               <div class="font-medium flex items-center gap-1">
-                <AlertTriangle class="w-3.5 h-3.5 text-[var(--warn)]" />提醒（不阻止保存）
+                <AlertTriangle class="w-3.5 h-3.5" />提醒（不阻止保存）
               </div>
               <ul class="list-disc pl-4 space-y-0.5">
                 <li v-for="(w, i) in extraValidationWarnings" :key="i">{{ w }}</li>
@@ -1983,7 +2007,7 @@ onMounted(async () => {
               <button
                 type="button"
                 :disabled="!varsValidation.ok || !varsDirty || !!varsSaving"
-                class="btn-tactile w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-3 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer transition disabled:opacity-40 disabled:cursor-not-allowed"
+                class="btn btn-primary w-full"
                 @click="saveVariables(false)"
               >
                 <Save class="w-3.5 h-3.5" />
@@ -1992,26 +2016,26 @@ onMounted(async () => {
               <button
                 type="button"
                 :disabled="!varsValidation.ok || !varsDirty || !!varsSaving"
-                class="btn-tactile w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent)] px-3 py-2 text-xs font-semibold text-[var(--accent-text)] hover:text-white cursor-pointer transition disabled:opacity-40 disabled:cursor-not-allowed"
+                class="btn btn-subtle w-full"
                 @click="saveVariables(true)"
               >
                 <Zap class="w-3.5 h-3.5" />
                 {{ varsSaving === "save_rcon" ? "保存并同步中..." : "保存并同步到当前局 (RCON)" }}
               </button>
-              <div class="text-[10px] text-[var(--ink-3)] leading-relaxed">
+              <div class="field-hint">
                 同步说明：仅已知安全参数通过 RCON <code>setsvar</code> 下发；高危参数
                 <code>MaxTeamSize</code> / <code>DeltaMaxTeamSize</code> 与未知自定义键不走 RCON，且绝不自动重启有人房间。
               </div>
-              <div v-if="!varsDirty && varsValidation.ok" class="text-[10px] text-[var(--ink-3)]">
+              <div v-if="!varsDirty && varsValidation.ok" class="field-hint">
                 当前没有未保存的改动。
               </div>
-              <div v-if="!varsResp.writable" class="text-[10px] text-[var(--warn)]">
+              <div v-if="!varsResp.writable" class="field-hint text-[var(--warn)]">
                 当前文件不可写（只读/权限不足），保存可能失败，请检查服务器文件权限。
               </div>
             </template>
             <div
               v-else
-              class="rounded-xl bg-[var(--bg-subtle)] px-3 py-2 text-[11px] text-[var(--ink-2)]"
+              class="alert-banner is-info"
             >
               只读视图：需要「永久配置 (variables.ini)」权限（<code>config_edit</code>）才能修改并保存。
             </div>
@@ -2021,6 +2045,8 @@ onMounted(async () => {
 
       <!-- 3. 卡组保安 -->
       <template v-else-if="activeSubTab === 'guard'">
+        <div class="grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-6">
+        <div class="space-y-4 min-w-0">
         <div class="flex items-center justify-between gap-2 pb-3 border-b border-[var(--border)]">
           <div>
             <div class="font-semibold text-[var(--ink)] flex items-center gap-1.5">
@@ -2033,14 +2059,11 @@ onMounted(async () => {
             type="button"
             role="switch"
             :aria-checked="guardEnabled"
-            class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors"
-            :class="guardEnabled ? 'bg-[var(--ok)]' : 'bg-[var(--border-strong)]'"
+            class="switch-btn shrink-0"
+            :class="guardEnabled ? 'is-on' : ''"
             @click="guardEnabled = !guardEnabled"
           >
-            <span
-              class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition"
-              :class="guardEnabled ? 'translate-x-5' : 'translate-x-0'"
-            />
+            <span class="switch-thumb" />
           </button>
         </div>
 
@@ -2053,13 +2076,13 @@ onMounted(async () => {
             <span
               v-for="b in guardBanned"
               :key="b.id"
-              class="inline-flex items-center gap-1 rounded-lg bg-[var(--pact-soft)] px-2 py-1 text-[11px] text-[var(--pact)]"
+              class="status-tag is-pact"
             >
               <span>{{ b.name }}</span>
               <button
                 v-if="can('guard', currentRoom.id)"
                 type="button"
-                class="cursor-pointer hover:opacity-70"
+                class="btn btn-sm btn-subtle px-1.5"
                 @click="removeBanned(b.id)"
               >
                 ×
@@ -2068,8 +2091,9 @@ onMounted(async () => {
           </div>
           <div v-else class="text-[11px] text-[var(--ink-3)]">暂无禁用单位</div>
         </div>
+        </div>
 
-        <div class="space-y-2">
+        <div class="space-y-2 min-w-0">
           <div class="segmented-track grid grid-cols-3 gap-0.5 text-[11px]">
             <button
               v-for="c in UNIT_CATS"
@@ -2094,13 +2118,13 @@ onMounted(async () => {
               v-model="unitSearch"
               type="text"
               placeholder="搜单位名 / 兵种中英文 / ID..."
-              class="surface-control w-full rounded-lg pl-9 pr-8 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+              class="field-input w-full pl-9 pr-11 text-xs"
             />
             <button
               v-if="unitSearch"
               type="button"
               aria-label="清空单位搜索"
-              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer"
+              class="btn btn-sm btn-subtle btn-icon absolute right-1 top-1/2 -translate-y-1/2"
               @click="unitSearch = ''"
             >
               <X class="w-3.5 h-3.5" />
@@ -2109,11 +2133,11 @@ onMounted(async () => {
           <div class="text-[11px] text-[var(--ink-3)]">
             命中 {{ unitMatches.length }} 个单位<template v-if="unitMatches.length > UNIT_RESULT_LIMIT">（显示前 {{ UNIT_RESULT_LIMIT }}）</template>
           </div>
-          <div class="max-h-68 overflow-y-auto divide-y divide-[var(--border)] rounded-xl bg-[var(--bg-subtle)]/40">
+          <div class="max-h-68 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-2 pr-0.5">
             <div
               v-for="u in unitResults"
               :key="u.id"
-              class="px-3 py-2 flex items-center justify-between gap-2"
+              class="surface-subtle px-3 py-2 flex items-center justify-between gap-2"
             >
               <div class="flex items-center gap-2 min-w-0">
                 <UnitThumb
@@ -2133,8 +2157,8 @@ onMounted(async () => {
                 v-if="can('guard', currentRoom.id)"
                 type="button"
                 :disabled="bannedIds.has(u.id)"
-                class="btn-tactile rounded-md px-2 py-1 text-[11px] shrink-0 cursor-pointer disabled:opacity-40"
-                :class="bannedIds.has(u.id) ? 'bg-[var(--bg-subtle)] text-[var(--ink-3)]' : 'bg-[var(--pact-soft)] text-[var(--pact)]'"
+                class="btn btn-sm shrink-0"
+                :class="bannedIds.has(u.id) ? 'btn-subtle' : 'btn-danger'"
                 @click="addBanned(u.id, u.name)"
               >
                 {{ bannedIds.has(u.id) ? "已禁" : "+禁用" }}
@@ -2142,19 +2166,20 @@ onMounted(async () => {
             </div>
           </div>
         </div>
+        </div>
 
         <button
           v-if="can('guard', currentRoom.id)"
           type="button"
           :disabled="guardSaving"
-          class="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] disabled:opacity-50 px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer transition"
+          class="btn btn-primary w-full"
           @click="saveGuard"
         >
           <Save class="w-3.5 h-3.5" />
           {{ guardSaving ? "复扫推送中..." : "保存并全房复扫推送" }}
         </button>
 
-        <div v-if="lastRescan" class="rounded-xl bg-[var(--ok-soft)] p-3 text-[11px] text-[var(--ok)] space-y-1">
+        <div v-if="lastRescan" class="status-tag is-ok block w-full p-3 text-[11px] space-y-1">
           <div class="font-semibold flex items-center gap-1">
             <CheckCircle2 class="w-3.5 h-3.5" />
             扫描 {{ lastRescan.scanned }} 人，回推 {{ lastRescan.pushed?.length || 0 }} 人
@@ -2164,73 +2189,79 @@ onMounted(async () => {
 
       <!-- 4. RCON 控制台 -->
       <template v-else-if="activeSubTab === 'rcon'">
-        <div class="space-y-1.5">
-          <div class="text-[11px] font-medium text-[var(--ink-2)]">常用实测指令模板（点击填入）</div>
-          <div class="grid grid-cols-1 gap-1 max-h-48 overflow-y-auto pr-0.5">
-            <button
-              v-for="tpl in TEMPLATES"
-              :key="tpl.cmd"
-              type="button"
-              class="btn-tactile rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-2.5 py-1.5 text-left flex items-center justify-between gap-2 cursor-pointer"
-              @click="applyRconTemplate(tpl)"
-            >
-              <span class="font-mono text-[11px] text-[var(--ink)] truncate">{{ tpl.cmd }}</span>
-              <span class="text-[10px] text-[var(--ink-3)] shrink-0">{{ tpl.note }}</span>
-            </button>
-          </div>
-        </div>
-
-        <div class="flex gap-1.5">
-          <input
-            ref="rconInputRef"
-            v-model="command"
-            type="text"
-            placeholder="输入 WARNO RCON 指令（6 类白名单）..."
-            class="surface-control flex-1 rounded-lg px-3 py-1.5 text-xs font-mono text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
-            @keyup.enter="sendCmd"
-          />
-          <button
-            type="button"
-            :disabled="rconBusy || !command.trim()"
-            class="btn-tactile inline-flex items-center gap-1 rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)] disabled:opacity-40 px-3 py-1.5 text-xs font-semibold cursor-pointer"
-            @click="sendCmd"
-          >
-            <Send class="w-3 h-3" />执行
-          </button>
-        </div>
-
-        <div class="flex items-center justify-between gap-2">
-          <span class="font-semibold text-[var(--ink)] flex items-center gap-1.5">
-            <Terminal class="w-3.5 h-3.5 text-[var(--ink-2)]" />原始指令流水（{{ currentRconLogs.length }}）
-          </span>
-          <button
-            type="button"
-            :disabled="rconLoading"
-            class="text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
-            title="重新读取本房间 RCON 历史"
-            @click="refreshRconHistory"
-          >
-            <RefreshCw class="w-3.5 h-3.5" :class="rconLoading ? 'animate-spin' : ''" />
-          </button>
-        </div>
-
-        <div class="rounded-xl bg-[var(--bg-subtle)] p-3 font-mono text-[11px] min-h-[220px] max-h-[340px] overflow-y-auto space-y-2">
-          <div v-for="(item, idx) in currentRconLogs" :key="item.id ?? idx" class="border-b border-[var(--border)] pb-2 last:border-0">
-            <div class="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--ink-3)]">
-              <span>{{ formatRconAt(item.at) }}</span>
-              <span class="rounded bg-[var(--bg-surface)] px-1 py-0.5 text-[var(--ink-2)]">{{ sourceLabel(item.source) }}</span>
-              <span v-if="item.username">· {{ item.username }}</span>
+        <div class="grid grid-cols-1 lg:grid-cols-[1fr_420px] gap-6">
+          <div class="space-y-4 min-w-0">
+            <div class="flex gap-1.5">
+              <input
+                ref="rconInputRef"
+                v-model="command"
+                type="text"
+                placeholder="输入 WARNO RCON 指令（6 类白名单）..."
+                class="field-input flex-1 min-w-0 text-xs font-mono"
+                @keyup.enter="sendCmd"
+              />
+              <button
+                type="button"
+                :disabled="rconBusy || !command.trim()"
+                class="btn btn-primary shrink-0"
+                @click="sendCmd"
+              >
+                <Send class="w-3 h-3" />执行
+              </button>
             </div>
-            <div class="text-[var(--ink-2)] break-all mt-0.5">$ {{ item.command }}</div>
-            <pre
-              v-if="item.reply"
-              class="mt-1 whitespace-pre-wrap break-words"
-              :class="item.ok ? 'text-[var(--ok)]' : 'text-[var(--pact)]'"
-            >{{ item.reply }}</pre>
+
+            <div class="space-y-1.5">
+              <div class="text-[11px] font-medium text-[var(--ink-2)]">常用实测指令模板（点击填入）</div>
+              <div class="grid grid-cols-1 gap-1 max-h-64 overflow-y-auto pr-0.5">
+                <button
+                  v-for="tpl in TEMPLATES"
+                  :key="tpl.cmd"
+                  type="button"
+                  class="btn btn-sm btn-subtle w-full text-left justify-between gap-2"
+                  @click="applyRconTemplate(tpl)"
+                >
+                  <span class="font-mono text-[11px] text-[var(--ink)] truncate">{{ tpl.cmd }}</span>
+                  <span class="text-[10px] text-[var(--ink-3)] shrink-0">{{ tpl.note }}</span>
+                </button>
+              </div>
+            </div>
           </div>
-          <div v-if="!currentRconLogs.length" class="py-12 text-center text-[var(--ink-3)] flex flex-col items-center gap-1.5">
-            <Terminal class="w-4 h-4" />
-            <span>暂无 RCON 指令记录</span>
+
+          <div class="space-y-2 min-w-0">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-[var(--ink)] flex items-center gap-1.5">
+                <Terminal class="w-3.5 h-3.5 text-[var(--ink-2)]" />原始指令流水（{{ currentRconLogs.length }}）
+              </span>
+              <button
+                type="button"
+                :disabled="rconLoading"
+                class="btn btn-sm btn-subtle btn-icon"
+                title="重新读取本房间 RCON 历史"
+                @click="refreshRconHistory"
+              >
+                <RefreshCw class="w-3.5 h-3.5" :class="rconLoading ? 'animate-spin' : ''" />
+              </button>
+            </div>
+
+            <div class="rcon-log min-h-[220px]">
+              <div v-for="(item, idx) in currentRconLogs" :key="item.id ?? idx" class="rcon-log-line">
+                <div class="flex flex-wrap items-center gap-1.5 text-[10px] text-white/55">
+                  <span>{{ formatRconAt(item.at) }}</span>
+                  <span class="rounded bg-white/10 px-1 py-0.5 text-white/75">{{ sourceLabel(item.source) }}</span>
+                  <span v-if="item.username">· {{ item.username }}</span>
+                </div>
+                <div class="text-[#e5e7eb] break-all mt-0.5">$ {{ item.command }}</div>
+                <pre
+                  v-if="item.reply"
+                  class="mt-1 whitespace-pre-wrap break-words"
+                  :class="item.ok ? 'text-[#5bc878]' : 'text-[#e86b6b]'"
+                >{{ item.reply }}</pre>
+              </div>
+              <div v-if="!currentRconLogs.length" class="py-12 text-center text-white/45 flex flex-col items-center gap-1.5">
+                <Terminal class="w-4 h-4" />
+                <span>暂无 RCON 指令记录</span>
+              </div>
+            </div>
           </div>
         </div>
       </template>
@@ -2245,13 +2276,13 @@ onMounted(async () => {
             <button
               type="button"
               :disabled="banSyncBusy"
-              class="rounded-lg bg-[var(--pact-soft)] hover:opacity-85 px-2.5 py-1 text-[11px] font-semibold text-[var(--pact)] cursor-pointer disabled:opacity-40"
+              class="btn btn-sm btn-danger"
               title="读取全部授权房间 banned_clients.ini，清理过期/注释/溢出并全量重写对齐"
               @click="doBanSyncAll"
             >
               {{ banSyncBusy ? "同步中..." : "全服合并重写" }}
             </button>
-            <button type="button" class="text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer" @click="loadBans">
+            <button type="button" class="btn btn-sm btn-subtle btn-icon" @click="loadBans">
               <RefreshCw class="w-3.5 h-3.5" :class="bansLoading ? 'animate-spin' : ''" />
             </button>
           </div>
@@ -2263,13 +2294,13 @@ onMounted(async () => {
             v-model="banSearch"
             type="text"
             placeholder="搜原名 / 欧根ID / SteamID / 理由..."
-            class="surface-control w-full rounded-lg pl-9 pr-8 py-1.5 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+            class="field-input w-full pl-9 pr-11 text-xs"
           />
           <button
             v-if="banSearch"
             type="button"
             aria-label="清空封禁搜索"
-            class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer"
+            class="btn btn-sm btn-subtle btn-icon absolute right-1 top-1/2 -translate-y-1/2"
             @click="banSearch = ''"
           >
             <X class="w-3.5 h-3.5" />
@@ -2279,42 +2310,53 @@ onMounted(async () => {
         <div v-if="!filteredBanEntries.length" class="py-10 text-center text-[var(--ink-3)]">
           {{ Object.keys(bansMap).length ? "没有匹配的封禁记录" : "当前封禁名单为空" }}
         </div>
-        <div v-else class="space-y-2 max-h-[360px] overflow-y-auto">
+        <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 max-h-[560px] overflow-y-auto">
           <div
             v-for="item in filteredBanEntries"
             :key="item.pid"
-            class="rounded-xl bg-[var(--bg-subtle)] px-3 py-2.5 space-y-1"
+            class="surface-subtle px-3 py-2.5 space-y-1"
           >
             <div class="flex items-center justify-between gap-2">
-              <div class="min-w-0">
-                <div class="flex items-center gap-1.5 flex-wrap">
-                  <span v-if="item.detail?.original_name" class="font-semibold text-[var(--ink)] truncate max-w-[130px]">
-                    {{ item.detail.original_name }}
-                  </span>
-                  <button
-                    type="button"
-                    class="font-mono text-[11px] text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
-                    title="点击复制欧根 ID"
-                    @click="copyBanId(item.pid, '欧根 ID')"
-                  >
-                    #{{ item.pid }}
-                  </button>
-                </div>
-                <div v-if="item.detail?.steam_id" class="font-mono text-[10px] text-[var(--ink-3)]">
-                  <button
-                    type="button"
-                    class="hover:text-[var(--ink)] cursor-pointer"
-                    title="点击复制 SteamID"
-                    @click="copyBanId(item.detail.steam_id, 'SteamID')"
-                  >
-                    Steam: {{ item.detail.steam_id }}
-                  </button>
+              <div class="flex items-center gap-2.5 min-w-0">
+                <SteamAvatar
+                  :steam-id="item.detail?.steam_id"
+                  :avatar-url="item.detail?.avatar_url"
+                  :name="item.detail?.last_name || item.detail?.original_name || item.pid"
+                  size="sm"
+                />
+                <div class="min-w-0">
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    <span
+                      v-if="item.detail?.last_name || item.detail?.original_name"
+                      class="font-semibold text-[var(--ink)] truncate max-w-[140px]"
+                    >
+                      {{ item.detail.last_name || item.detail.original_name }}
+                    </span>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-subtle font-mono"
+                      title="点击复制欧根 ID"
+                      @click="copyBanId(item.pid, '欧根 ID')"
+                    >
+                      #{{ item.pid }}
+                    </button>
+                  </div>
+                  <div v-if="item.detail?.steam_id" class="font-mono text-[10px] text-[var(--ink-3)]">
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-subtle font-mono"
+                      title="点击复制 SteamID"
+                      @click="copyBanId(item.detail.steam_id, 'SteamID')"
+                    >
+                      Steam: {{ item.detail.steam_id }}
+                    </button>
+                  </div>
                 </div>
               </div>
               <div class="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
-                  class="rounded-lg bg-[var(--ok-soft)] px-2 py-1 text-[11px] font-medium text-[var(--ok)] cursor-pointer"
+                  class="btn btn-sm btn-subtle"
                   @click="doUnban(item.pid, false)"
                 >
                   解封
@@ -2322,7 +2364,7 @@ onMounted(async () => {
                 <button
                   v-if="rooms.filter((rm) => can('ban', rm.id)).length > 1"
                   type="button"
-                  class="surface-control rounded-lg px-2 py-1 text-[11px] text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+                  class="btn btn-sm btn-subtle"
                   title="从所有授权房间同时解封"
                   @click="doUnban(item.pid, true)"
                 >
@@ -2332,12 +2374,12 @@ onMounted(async () => {
             </div>
             <div class="text-[11px] text-[var(--ink-3)] flex flex-wrap items-center gap-x-2">
               <span
-                class="rounded px-1.5 py-0.5 font-semibold"
+                class="status-tag"
                 :class="{
-                  'bg-[var(--pact-soft)] text-[var(--pact)]': formatRemainingDays(item.endTs).tone === 'permanent',
-                  'bg-[var(--bg-subtle)] text-[var(--ink-3)]': formatRemainingDays(item.endTs).tone === 'expired',
-                  'bg-[var(--warn-soft)] text-[var(--warn)]': formatRemainingDays(item.endTs).tone === 'soon',
-                  'bg-[var(--ok-soft)] text-[var(--ok)]': formatRemainingDays(item.endTs).tone === 'normal',
+                  'is-pact': formatRemainingDays(item.endTs).tone === 'permanent',
+                  'is-neutral': formatRemainingDays(item.endTs).tone === 'expired',
+                  'is-warn': formatRemainingDays(item.endTs).tone === 'soon',
+                  'is-ok': formatRemainingDays(item.endTs).tone === 'normal',
                 }"
               >
                 {{ formatRemainingDays(item.endTs).text }}
@@ -2350,5 +2392,5 @@ onMounted(async () => {
         </div>
       </template>
     </div>
-  </aside>
+  </section>
 </template>

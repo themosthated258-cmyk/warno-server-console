@@ -18,6 +18,7 @@ import {
 import { api } from "../api";
 import { useAppState } from "../composables/useAppState";
 import type { DecodedDeck, DivisionCatalog, DivisionUnit, Player } from "../types";
+import SteamAvatar from "./SteamAvatar.vue";
 import UnitThumb from "./UnitThumb.vue";
 import VetIcon from "./VetIcon.vue";
 
@@ -684,8 +685,15 @@ onUnmounted(() => {
 
         <div class="min-w-0 space-y-1">
           <div class="flex items-center gap-2 flex-wrap">
+            <SteamAvatar :steam-id="player.steam_id" :name="player.name" :coalition="player.coalition" size="sm" />
             <h2 class="text-base font-semibold text-[var(--ink)]">{{ player.name }}</h2>
             <span class="font-mono text-xs text-[var(--ink-3)]">#{{ player.id }}</span>
+            <span
+              v-if="player.level != null"
+              class="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] font-mono text-[11px] text-[var(--ink-2)] tabular-nums"
+            >
+              Lv.{{ player.level }}
+            </span>
             <span
               v-if="catalog"
               class="px-2 py-0.5 rounded-md text-[11px] font-medium"

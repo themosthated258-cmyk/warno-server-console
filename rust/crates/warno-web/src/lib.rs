@@ -1,6 +1,7 @@
 //! `warno-web` 库入口：供统一单文件 `warno`（`warno-cli`）复用。
 
 pub mod agent_client;
+pub mod avatars;
 pub mod data_sync;
 pub mod db;
 pub mod ops;

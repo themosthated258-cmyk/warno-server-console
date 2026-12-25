@@ -5,9 +5,19 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
     <title>WARNO 战术控制台</title>
-    <script type="module" crossorigin src="./assets/index-Ddz8c_XA.js"></script>
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem("warno_theme");
+          var d = t === "dark";
+          document.documentElement.classList.toggle("dark", d);
+          document.documentElement.style.colorScheme = d ? "dark" : "light";
+        } catch (_) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="./assets/index-CHQ27Fbe.js"></script>
     <link rel="modulepreload" crossorigin href="./assets/vue-ByWiiu8A.js">
-    <link rel="stylesheet" crossorigin href="./assets/index-ZFKxqFnJ.css">
+    <link rel="stylesheet" crossorigin href="./assets/index-Hy-5jnxV.css">
   </head>
   <body class="antialiased">
     <div id="app"></div>

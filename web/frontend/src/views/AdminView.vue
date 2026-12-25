@@ -1,14 +1,89 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, reactive, ref } from "vue";
-import { Activity, Camera, Edit2, History, Plus, RefreshCw, RotateCcw, ScrollText, Shield, Terminal, Trash2, Users } from "lucide-vue-next";
+import {
+  Activity,
+  Camera,
+  CheckCircle2,
+  CloudDownload,
+  Edit2,
+  History,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  ScrollText,
+  Shield,
+  Terminal,
+  Trash2,
+  Users,
+} from "lucide-vue-next";
 import { api } from "../api";
 import { useAppState } from "../composables/useAppState";
 import { formatBytes } from "../model";
-import type { AuditLogItem, ConfigSnapshotItem, PermKey, RconHistoryItem, RoleKey, TrafficSnapshot, UserInfo } from "../types";
+import type {
+  AuditLogItem,
+  ConfigSnapshotItem,
+  DataSyncCheckResponse,
+  PermKey,
+  RconHistoryItem,
+  RoleKey,
+  TrafficSnapshot,
+  UserInfo,
+} from "../types";
 
 const { rooms, roomDisplayName, roleLabels, permLabels, roleDefaults, toast, confirmDialog, askConfirm } = useAppState();
 
-const subTab = ref<"users" | "audit" | "snapshots" | "traffic">("users");
+const subTab = ref<"users" | "audit" | "snapshots" | "traffic" | "sync">("users");
+
+// 游戏数据增量热更（只读检查补丁差异 + 一键 SHA-256 增量拉取）
+const syncFeedUrl = ref("");
+const syncChecking = ref(false);
+const syncPulling = ref(false);
+const syncCheckResult = ref<DataSyncCheckResponse | null>(null);
+const syncPullResult = ref<string>("");
+
+async function checkDataPatch() {
+  syncChecking.value = true;
+  syncPullResult.value = "";
+  try {
+    syncCheckResult.value = await api.checkDataSync(syncFeedUrl.value.trim() || undefined);
+    if (syncCheckResult.value.up_to_date) {
+      toast(`当前已是最新版本 ${syncCheckResult.value.current_version}`, "info");
+    } else {
+      toast(
+        `检测到新补丁 ${syncCheckResult.value.remote_version}（变动 ${syncCheckResult.value.changed_files} 项，跳过 ${syncCheckResult.value.unchanged_files} 项）`,
+        "info"
+      );
+    }
+  } catch (e: any) {
+    toast(e?.message || "只读检查补丁失败", "error");
+  } finally {
+    syncChecking.value = false;
+  }
+}
+
+async function pullDataPatch() {
+  if (
+    !(await askConfirm({
+      title: "一键 SHA-256 增量热更",
+      message: "将仅下载 SHA-256 有变化的游戏元数据与图片资源，原子校验切换并自动热推到所有在线节点（绝不重启游戏容器）。确认执行？",
+      confirmText: "开始增量热更",
+    }))
+  ) {
+    return;
+  }
+  syncPulling.value = true;
+  syncPullResult.value = "";
+  try {
+    const res = await api.pullDataSync(syncFeedUrl.value.trim() || undefined);
+    syncPullResult.value = `已切换至 ${res.data_version || "最新版"} · 增量下载 ${res.downloaded ?? 0} 项 · 跳过未变 ${res.skipped ?? 0} 项`;
+    toast("游戏数据增量热更完成！", "success");
+    await checkDataPatch();
+  } catch (e: any) {
+    toast(e?.message || "增量热更失败", "error");
+  } finally {
+    syncPulling.value = false;
+  }
+}
 
 const users = ref<UserInfo[]>([]);
 const userModalOpen = ref(false);
@@ -338,6 +413,14 @@ onUnmounted(() => {
           @click="subTab = 'traffic'; loadTraffic()"
         >
           <Activity class="w-3.5 h-3.5" />VPS1 出站流量监控
+        </button>
+        <button
+          type="button"
+          class="segmented-item inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium cursor-pointer"
+          :class="subTab === 'sync' ? 'segmented-item-active' : ''"
+          @click="subTab = 'sync'"
+        >
+          <CloudDownload class="w-3.5 h-3.5" />游戏数据增量热更
         </button>
       </div>
     </div>
@@ -743,6 +826,109 @@ onUnmounted(() => {
           <div v-for="(stat, uname) in traffic.by_user" :key="uname" class="flex justify-between text-xs py-1.5 border-b border-[var(--border)] last:border-0">
             <span class="text-[var(--ink)] font-medium">{{ uname }}</span>
             <span class="font-mono text-[var(--ok)] tabular-nums">{{ formatBytes(stat.bytes) }} · {{ stat.requests }} 次</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="subTab === 'sync'" class="space-y-4">
+      <div class="surface-card rounded-2xl p-5 space-y-4">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 class="text-sm font-semibold text-[var(--ink)]">游戏元数据与师徽/兵牌 SHA-256 增量热更</h2>
+            <p class="text-xs text-[var(--ink-2)] mt-0.5">
+              先点「只读检查更新补丁」比对本地与远端清单差异，再决定是否「一键增量热更」；未变动的文件直接跳过零下载，完成后自动热推到所有在线节点且不重启任何房间。
+            </p>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2.5 text-xs">
+          <input
+            v-model="syncFeedUrl"
+            type="text"
+            placeholder="留空使用服务端默认 manifest.json 订阅源（可选填入自定义 HTTPS URL）"
+            class="surface-control flex-1 min-w-[260px] rounded-xl px-3.5 py-2 text-xs font-mono text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+          />
+          <button
+            type="button"
+            :disabled="syncChecking || syncPulling"
+            class="btn-tactile surface-control inline-flex items-center gap-1.5 rounded-xl hover:bg-[var(--bg-hover)] px-4 py-2 text-xs font-medium text-[var(--ink)] cursor-pointer disabled:opacity-50"
+            @click="checkDataPatch"
+          >
+            <RefreshCw class="w-3.5 h-3.5" :class="syncChecking ? 'animate-spin' : ''" />
+            <span>{{ syncChecking ? "比对中..." : "只读检查更新补丁" }}</span>
+          </button>
+          <button
+            type="button"
+            :disabled="syncPulling || syncChecking"
+            class="btn-tactile inline-flex items-center gap-1.5 rounded-xl bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer disabled:opacity-50"
+            @click="pullDataPatch"
+          >
+            <CloudDownload class="w-3.5 h-3.5" />
+            <span>{{ syncPulling ? "增量热更中..." : "一键 SHA-256 增量热更" }}</span>
+          </button>
+        </div>
+
+        <div
+          v-if="syncPullResult"
+          class="rounded-xl bg-[var(--ok-soft)] px-3.5 py-2.5 text-xs text-[var(--ok)] flex items-center gap-2 font-medium"
+        >
+          <CheckCircle2 class="w-4 h-4 shrink-0" />
+          <span>{{ syncPullResult }}</span>
+        </div>
+
+        <div v-if="syncCheckResult" class="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+          <div class="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border)] p-3.5">
+            <div class="text-[11px] text-[var(--ink-3)]">当前版本 → 远端版本</div>
+            <div class="mt-1 font-mono text-xs font-semibold text-[var(--ink)]">
+              {{ syncCheckResult.current_version }} → {{ syncCheckResult.remote_version }}
+            </div>
+            <div
+              class="mt-1 text-[11px] font-medium"
+              :class="syncCheckResult.up_to_date ? 'text-[var(--ok)]' : 'text-[var(--warn)]'"
+            >
+              {{ syncCheckResult.up_to_date ? "已是最新，无需下载" : "发现可增量更新补丁" }}
+            </div>
+          </div>
+
+          <div class="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border)] p-3.5">
+            <div class="text-[11px] text-[var(--ink-3)]">跳过未变文件</div>
+            <div class="mt-1 font-mono text-lg font-semibold text-[var(--ok)] tabular-nums">
+              {{ syncCheckResult.unchanged_files }}
+            </div>
+            <div class="text-[11px] text-[var(--ink-3)]">本地 SHA-256 一致</div>
+          </div>
+
+          <div class="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border)] p-3.5">
+            <div class="text-[11px] text-[var(--ink-3)]">变动元数据 / 图片</div>
+            <div class="mt-1 font-mono text-lg font-semibold text-[var(--ink)] tabular-nums">
+              {{ syncCheckResult.changed_meta?.length || 0 }} / {{ syncCheckResult.changed_images_count }}
+            </div>
+            <div class="text-[11px] text-[var(--ink-3)]">共需拉取 {{ syncCheckResult.changed_files }} 项</div>
+          </div>
+
+          <div class="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border)] p-3.5">
+            <div class="text-[11px] text-[var(--ink-3)]">预计增量下载</div>
+            <div class="mt-1 font-mono text-lg font-semibold text-[var(--ink)] tabular-nums">
+              {{ syncCheckResult.estimated_download_bytes != null ? formatBytes(syncCheckResult.estimated_download_bytes) : "按需计算" }}
+            </div>
+            <div class="text-[11px] text-[var(--ink-3)]">总计清单 {{ syncCheckResult.total_files }} 项</div>
+          </div>
+        </div>
+
+        <div
+          v-if="syncCheckResult?.changed_meta?.length"
+          class="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border)] p-3.5 space-y-1.5 text-xs"
+        >
+          <div class="font-medium text-[var(--ink-2)]">变动元数据文件列表</div>
+          <div class="flex flex-wrap gap-1.5">
+            <span
+              v-for="f in syncCheckResult.changed_meta"
+              :key="f"
+              class="rounded-md bg-[var(--bg-surface)] border border-[var(--border)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink)]"
+            >
+              {{ f }}
+            </span>
           </div>
         </div>
       </div>

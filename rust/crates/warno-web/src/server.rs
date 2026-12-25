@@ -30,6 +30,7 @@ use warno_core::crypto::{
 use warno_core::deck::{DeckCard, DeckEngine, category_label, coalition_label};
 
 use crate::agent_client::AgentError;
+use crate::avatars::SteamAvatarService;
 use crate::data_sync::DataSyncManager;
 use crate::db::{
     AuthDB, AuthUser, CreateUserInput, LoginRateLimiter, UpdateUserInput, now_epoch,
@@ -78,6 +79,7 @@ pub struct WebCtx {
     pub store: Arc<Store>,
     pub db: Option<Arc<AuthDB>>,
     pub stats: Option<Arc<StatsDB>>,
+    pub avatars: SteamAvatarService,
     pub ops: OpsBridge,
     pub sync: DataSyncManager,
     pub deck_engine: Arc<RwLock<DeckEngine>>,
@@ -1128,6 +1130,27 @@ async fn handle_api_get(
 
     // 1.5) 历史统计、玩家双身份证档案与节点遥测接口
     match path {
+        "/api/avatars" => {
+            let (user, _) = match auth_check(ctx, headers, "view", None, true) {
+                Ok(v) => v,
+                Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+            };
+            let raw_ids = query.get("ids").map(String::as_str).unwrap_or("");
+            let ids: Vec<String> = raw_ids
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let map = ctx.avatars.lookup_batch(&ids);
+            return json_resp(
+                ctx,
+                headers,
+                user.as_ref(),
+                200,
+                json!({ "ok": true, "avatars": map }),
+                &[],
+            );
+        }
         "/api/stats/players" => {
             let (user, _) = match auth_check(ctx, headers, "view", None, true) {
                 Ok(v) => v,
@@ -1155,11 +1178,23 @@ async fn handle_api_get(
                 .get("offset")
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
-            let include_ip = user
-                .as_ref()
-                .is_some_and(|u| matches!(u.role.as_str(), "admin" | "superadmin"));
+            let include_ip = ctx.db.is_none()
+                || user
+                    .as_ref()
+                    .is_some_and(|u| matches!(u.role.as_str(), "admin" | "superadmin"));
             return match stats.search_players(q, div_filter, lim, off, include_ip) {
-                Ok(v) => json_resp(ctx, headers, user.as_ref(), 200, v, &[]),
+                Ok(v) => {
+                    if let Some(items) = v.get("items").and_then(Value::as_array) {
+                        for item in items {
+                            let s64 = item.get("steam64").and_then(Value::as_str).unwrap_or("");
+                            let av = item.get("avatar_url").and_then(Value::as_str).unwrap_or("");
+                            if !s64.is_empty() && av.is_empty() {
+                                ctx.avatars.enqueue(s64);
+                            }
+                        }
+                    }
+                    json_resp(ctx, headers, user.as_ref(), 200, v, &[])
+                }
                 Err(e) => json_resp(
                     ctx,
                     headers,
@@ -1245,9 +1280,10 @@ async fn handle_api_get(
                 Ok(v) => v,
                 Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
             };
-            let is_admin = user
-                .as_ref()
-                .is_some_and(|u| matches!(u.role.as_str(), "admin" | "superadmin"));
+            let is_admin = ctx.db.is_none()
+                || user
+                    .as_ref()
+                    .is_some_and(|u| matches!(u.role.as_str(), "admin" | "superadmin"));
             if !is_admin {
                 return json_resp(
                     ctx,
@@ -1268,6 +1304,33 @@ async fn handle_api_get(
             );
         }
         _ => {}
+    }
+
+    if let Some(steam64) = path.strip_prefix("/api/avatar/") {
+        let (user, _) = match auth_check(ctx, headers, "view", None, true) {
+            Ok(v) => v,
+            Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+        };
+        return match ctx.avatars.fetch_avatar_image_bytes(steam64).await {
+            Ok((bytes, ct)) => {
+                let ukey = user.as_ref().map(|u| u.username.as_str());
+                ctx.traffic.record("images", bytes.len() as u64, ukey, true);
+                let mut resp = Response::new(Body::from(bytes));
+                *resp.status_mut() = StatusCode::OK;
+                let h = resp.headers_mut();
+                h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+                h.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=604800, immutable"),
+                );
+                resp
+            }
+            Err(_) => {
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::NOT_FOUND;
+                resp
+            }
+        };
     }
 
     // 2) superadmin 管理接口
@@ -1484,7 +1547,90 @@ async fn handle_api_get(
                     Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
                 };
                 return match ctx.ops.get_bans(&room).await {
-                    Ok(v) => json_resp(ctx, headers, user.as_ref(), 200, v, &[]),
+                    Ok(mut v) => {
+                        // 用 warno_stats.db 补全被封玩家的 steam_id / 名字 / Steam 头像 URL
+                        if let Some(ref st_db) = ctx.stats {
+                            let ban_pairs: Vec<(String, String)> = v
+                                .get("bans")
+                                .and_then(Value::as_object)
+                                .map(|m| {
+                                    m.iter()
+                                        .map(|(k, val)| {
+                                            (k.clone(), val.as_str().unwrap_or("").to_string())
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if !ban_pairs.is_empty() {
+                                let eids: Vec<String> =
+                                    ban_pairs.iter().map(|(k, _)| k.clone()).collect();
+                                let exp_map: HashMap<String, String> =
+                                    ban_pairs.into_iter().collect();
+                                let profiles = st_db.lookup_profiles_by_eugnet(&eids);
+                                let details_map = v
+                                    .as_object_mut()
+                                    .expect("bans object")
+                                    .entry("details".to_string())
+                                    .or_insert_with(|| Value::Object(Map::new()));
+                                if let Some(dmap) = details_map.as_object_mut() {
+                                    for (eid, prof) in profiles {
+                                        let p_s64 = prof
+                                            .get("steam_id")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        let p_name = prof
+                                            .get("last_name")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        let p_av = prof
+                                            .get("avatar_url")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        if !p_s64.is_empty() && p_av.is_empty() {
+                                            ctx.avatars.enqueue(p_s64);
+                                        }
+                                        let exp_str =
+                                            exp_map.get(&eid).cloned().unwrap_or_default();
+                                        let entry = dmap.entry(eid.clone()).or_insert_with(|| {
+                                            json!({
+                                                "expires_at": exp_str,
+                                                "original_name": "",
+                                                "last_name": "",
+                                                "steam_id": "",
+                                                "reason": "",
+                                                "banned_by": "",
+                                                "banned_at": 0,
+                                            })
+                                        });
+                                        if let Some(em) = entry.as_object_mut() {
+                                            if em
+                                                .get("steam_id")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("")
+                                                .is_empty()
+                                                && !p_s64.is_empty()
+                                            {
+                                                em.insert("steam_id".to_string(), json!(p_s64));
+                                            }
+                                            if em
+                                                .get("last_name")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("")
+                                                .is_empty()
+                                                && !p_name.is_empty()
+                                            {
+                                                em.insert("last_name".to_string(), json!(p_name));
+                                            }
+                                            if !p_av.is_empty() {
+                                                em.insert("avatar_url".to_string(), json!(p_av));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        json_resp(ctx, headers, user.as_ref(), 200, v, &[])
+                    }
                     Err(e) => agent_err_resp(ctx, headers, user.as_ref(), e),
                 };
             }
@@ -2658,7 +2804,117 @@ fn load_optional_tls(
 }
 
 #[allow(deprecated)]
+fn seed_demo_stats(stats: &StatsDB) {
+    use crate::stats_db::{MatchRecordInput, PlayerSighting};
+    let now = now_epoch();
+    let samples = [
+        (
+            "881042",
+            "76561198011223344",
+            "OldZhang_ARM",
+            "198.51.100.14",
+            Some(11),
+            "3rd Armored Division",
+            now - 25.0 * 86400.0,
+        ),
+        (
+            "881042",
+            "76561198011223344",
+            "铁甲洪流·老张",
+            "198.51.100.14",
+            Some(11),
+            "3rd Armored Division",
+            now - 120.0,
+        ),
+        (
+            "881099",
+            "76561198111223301",
+            "TankRush_CN",
+            "203.0.113.28",
+            Some(404),
+            "79-ya Gv. Tankovaya",
+            now - 40.0 * 86400.0,
+        ),
+        (
+            "881099",
+            "76561198111223301",
+            "近卫第79师政委",
+            "203.0.113.28",
+            Some(404),
+            "79-ya Gv. Tankovaya",
+            now - 240.0,
+        ),
+        (
+            "882018",
+            "76561198122334402",
+            "VDV_35",
+            "198.51.100.47",
+            Some(405),
+            "35-ya OGDsB",
+            now - 15.0 * 86400.0,
+        ),
+        (
+            "882018",
+            "76561198122334402",
+            "空突旅老兵",
+            "198.51.100.47",
+            Some(405),
+            "35-ya OGDsB",
+            now - 90.0,
+        ),
+        (
+            "889104",
+            "76561198990011223",
+            "ArtyTroll_99",
+            "203.0.113.91",
+            Some(95),
+            "39-ya Gv. Motostrelkovaya",
+            now - 7200.0,
+        ),
+    ];
+    for (eid, s64, name, ip, div_id, div_name, seen) in samples {
+        let _ = stats.record_player_sighting(&PlayerSighting {
+            eugnet_id: eid,
+            steam64: s64,
+            name,
+            ip,
+            division_id: div_id,
+            division_name: div_name,
+            seen_at: seen,
+        });
+    }
+    let _ = stats.record_ban(
+        "889104",
+        now - 3600.0,
+        Some(now + 20.0 * 3600.0),
+        "开局恶意炮击队友基地",
+    );
+    let _ = stats.record_match(&MatchRecordInput {
+        room_id: "VPS1-DEMO/warno-10v10-1".to_string(),
+        map: "_3x2_Airport_CONQ_10vs10".to_string(),
+        started_at: now - 3800.0,
+        ended_at: now - 1200.0,
+        peak_players: 20,
+        divisions: vec![11, 404, 422, 405],
+        db_timeout: true,
+    });
+    let _ = stats.record_match(&MatchRecordInput {
+        room_id: "VPS1-DEMO/warno-4v4-1".to_string(),
+        map: "_2x2_Urban_Frontlines_CONQ_4vs4".to_string(),
+        started_at: now - 7600.0,
+        ended_at: now - 5400.0,
+        peak_players: 8,
+        divisions: vec![11, 404],
+        db_timeout: false,
+    });
+    for i in 0..14 {
+        let ts = now - ((13 - i) as f64) * 12.0 * 3600.0;
+        let _ = stats.record_occupancy(ts, 12 + (i % 5) * 6, 2, 4);
+    }
+}
+
 pub async fn run_web(cfg: WebConfig) -> i32 {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let sites = if cfg.demo {
@@ -2732,7 +2988,13 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
         .and_then(|p| p.parent().map(|dir| dir.join("warno_stats.db")))
         .unwrap_or_else(|| cfg.data_root.join("data").join("warno_stats.db"));
     let stats: Option<Arc<StatsDB>> = if cfg.demo {
-        None
+        match StatsDB::open_in_memory() {
+            Ok(s) => {
+                seed_demo_stats(&s);
+                Some(Arc::new(s))
+            }
+            Err(_) => None,
+        }
     } else {
         match StatsDB::open(&stats_path) {
             Ok(s) => Some(Arc::new(s)),
@@ -2742,6 +3004,7 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
             }
         }
     };
+    let avatars = SteamAvatarService::new(stats.clone(), cfg.demo);
 
     if !cfg.demo {
         spawn_site_pollers(
@@ -2757,6 +3020,7 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
         store,
         db,
         stats,
+        avatars,
         ops,
         sync,
         deck_engine,

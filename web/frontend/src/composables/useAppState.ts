@@ -31,8 +31,25 @@ export interface ConfirmOptions {
   danger?: boolean;
 }
 
-export type NavTab = "rooms" | "players" | "maps" | "settings" | "guard" | "rcon" | "admin";
-export type LobbySideTab = "maps" | "settings" | "variables" | "guard" | "rcon" | "bans";
+export type NavTab =
+  | "rooms"
+  | "archive"
+  | "telemetry"
+  | "players"
+  | "maps"
+  | "settings"
+  | "guard"
+  | "rcon"
+  | "admin";
+export type LobbySideTab =
+  | "players"
+  | "offline"
+  | "maps"
+  | "settings"
+  | "variables"
+  | "guard"
+  | "rcon"
+  | "bans";
 export type MobileLobbyPane = "lobby" | "panel";
 export type ThemeMode = "light" | "dark";
 
@@ -74,6 +91,7 @@ function readInitialTheme(): ThemeMode {
 function applyThemeClass(mode: ThemeMode) {
   if (typeof document !== "undefined") {
     document.documentElement.classList.toggle("dark", mode === "dark");
+    document.documentElement.style.colorScheme = mode;
   }
 }
 
@@ -88,7 +106,7 @@ const permLabels = ref<Record<PermKey, string>>(PERM_LABELS_DEFAULT);
 const roleDefaults = ref<Record<RoleKey, PermKey[]>>(ROLE_DEFAULTS_FALLBACK);
 
 const activeTab = ref<NavTab>("rooms");
-const lobbySideTab = ref<LobbySideTab>("maps");
+const lobbySideTab = ref<LobbySideTab>("players");
 const mobileLobbyPane = ref<MobileLobbyPane>("lobby");
 const selectedRoomId = ref<string>("");
 const pendingPlayerFocus = ref<string>("");
@@ -197,7 +215,10 @@ function can(perm: PermKey | "superadmin", room?: string): boolean {
   return true;
 }
 
-const isSuperAdmin = computed(() => authEnabled.value && user.value?.role === "superadmin");
+const isSuperAdmin = computed(() => !authEnabled.value || user.value?.role === "superadmin");
+const isAdminPlus = computed(
+  () => !authEnabled.value || user.value?.role === "superadmin" || user.value?.role === "admin"
+);
 const rooms = computed<Room[]>(() => allRooms(state.value));
 const totalOnline = computed(() => onlineTotal(state.value));
 const currentRoom = computed<Room | null>(() => {
@@ -217,19 +238,29 @@ function roomDisplayName(roomIdOrContainer: string): string {
   return (hit?.name || key).trim();
 }
 
-function selectRoom(roomId: string, tab?: NavTab, focusPlayer?: string) {
+function selectRoom(roomId: string, tab?: NavTab | LobbySideTab, focusPlayer?: string) {
   selectedRoomId.value = roomId;
   if (focusPlayer !== undefined) {
     pendingPlayerFocus.value = focusPlayer;
   }
-  if (tab === "maps" || tab === "settings" || tab === "guard" || tab === "rcon") {
+  if (
+    tab === "players" ||
+    tab === "offline" ||
+    tab === "maps" ||
+    tab === "settings" ||
+    tab === "variables" ||
+    tab === "guard" ||
+    tab === "rcon" ||
+    tab === "bans"
+  ) {
     lobbySideTab.value = tab;
-    mobileLobbyPane.value = "panel";
+    mobileLobbyPane.value = tab === "players" || tab === "offline" ? "lobby" : "panel";
     activeTab.value = "players";
   } else if (tab) {
     mobileLobbyPane.value = "lobby";
     activeTab.value = tab;
   } else {
+    lobbySideTab.value = "players";
     mobileLobbyPane.value = "lobby";
     activeTab.value = "players";
   }
@@ -585,6 +616,7 @@ export function useAppState() {
     askConfirm,
     resolveConfirm,
     isSuperAdmin,
+    isAdminPlus,
     can,
     toast,
     dismissToast,

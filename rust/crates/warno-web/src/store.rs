@@ -186,6 +186,12 @@ pub fn project_room(room: &Value) -> Value {
         if let Some(Value::Array(arr)) = out.get_mut(list_key) {
             for p in arr.iter_mut() {
                 if let Value::Object(pm) = p {
+                    if !pm.contains_key("steam_id")
+                        && let Some(s64) = pm.get("steam64").and_then(Value::as_str)
+                        && !s64.is_empty()
+                    {
+                        pm.insert("steam_id".to_string(), Value::String(s64.to_string()));
+                    }
                     pm.remove("ip");
                     pm.remove("deck");
                     pm.remove("steam64");
@@ -194,6 +200,185 @@ pub fn project_room(room: &Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+fn json_i64(v: Option<&Value>, fallback: i64) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(fallback),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(fallback),
+        _ => fallback,
+    }
+}
+
+/// 把 `project_room` 后的采集器房间快照投影成浏览器前端使用的扁平 `Room` 对象（对齐 Python `public_room`）。
+pub fn public_room_json(site_id: &str, cname: &str, raw: &Value) -> Value {
+    let server = raw.get("server").and_then(Value::as_object);
+    let settings_obj = server
+        .and_then(|s| s.get("settings"))
+        .and_then(Value::as_object)
+        .or_else(|| raw.get("settings").and_then(Value::as_object));
+
+    let pw_set = raw
+        .get("password_set")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || server
+            .and_then(|s| s.get("password_set"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+    let mut safe_settings = Map::new();
+    if let Some(st) = settings_obj {
+        for (k, v) in st {
+            let kl = k.trim().to_ascii_lowercase();
+            if kl == "password" || kl == "password_plain" {
+                continue;
+            }
+            safe_settings.insert(k.clone(), v.clone());
+        }
+    }
+    safe_settings.insert(
+        "Password".to_string(),
+        Value::String(if pw_set { "已设置" } else { "" }.to_string()),
+    );
+
+    let src_players = raw
+        .get("online_players")
+        .and_then(Value::as_array)
+        .or_else(|| raw.get("players").and_then(Value::as_array));
+    let mut players = Vec::new();
+    if let Some(arr) = src_players {
+        for p in arr {
+            let Some(pm) = p.as_object() else { continue };
+            let id = pm
+                .get("id")
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    _ => String::new(),
+                })
+                .unwrap_or_default();
+            let name = pm
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let orig = pm
+                .get("original_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let steam = pm
+                .get("steam_id")
+                .or_else(|| pm.get("steam64"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            players.push(json!({
+                "id": id,
+                "name": name,
+                "original_name": orig,
+                "steam_id": steam,
+                "level": pm.get("level").cloned().unwrap_or(Value::Null),
+                "elo": pm.get("elo").cloned().unwrap_or(Value::Null),
+                "division": pm.get("division").cloned().unwrap_or(Value::Null),
+                "coalition": pm.get("coalition").cloned().unwrap_or(Value::Null),
+                "ready": pm.get("ready").and_then(Value::as_bool).unwrap_or(false),
+                "hits": pm.get("hits").cloned().unwrap_or(Value::Null),
+            }));
+        }
+    }
+
+    let mut rotation = Vec::new();
+    if let Some(arr) = server
+        .and_then(|s| s.get("rotation"))
+        .and_then(Value::as_array)
+        .or_else(|| raw.get("rotation").and_then(Value::as_array))
+    {
+        for item in arr {
+            if let Some(code) = item.as_str()
+                && !code.is_empty()
+                && !rotation.iter().any(|x| x == code)
+            {
+                rotation.push(code.to_string());
+            }
+        }
+    }
+
+    let room_name = safe_settings
+        .get("ServerName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let map_code = server
+        .and_then(|s| s.get("map"))
+        .and_then(Value::as_str)
+        .or_else(|| raw.get("map").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    let phase = server
+        .and_then(|s| s.get("game_phase_label"))
+        .and_then(Value::as_str)
+        .or_else(|| raw.get("phase").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    let phase_key = server
+        .and_then(|s| s.get("game_phase"))
+        .cloned()
+        .or_else(|| raw.get("phase_key").cloned())
+        .unwrap_or(Value::Null);
+    let players_max = json_i64(safe_settings.get("NbMaxPlayer"), 0);
+    let boot_count = json_i64(server.and_then(|s| s.get("boot_count")), 0);
+    let launching = server
+        .and_then(|s| s.get("launching"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let launch_cancel_count = json_i64(server.and_then(|s| s.get("launch_cancel_count")), 0);
+    let db_timeout_count = json_i64(server.and_then(|s| s.get("db_timeout_count")), 0);
+    let last_db_timeout_at = server
+        .and_then(|s| s.get("last_db_timeout_at"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let banlist_reloaded_at = server
+        .and_then(|s| s.get("banlist_reloaded_at"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let observers_count = json_i64(raw.get("observers_count"), 0);
+    let recent_conn_anomalies = json_i64(raw.get("recent_conn_anomalies"), 0);
+
+    json!({
+        "id": format!("{site_id}/{cname}"),
+        "site": site_id,
+        "container": cname,
+        "name": room_name,
+        "map": map_code,
+        "phase": phase,
+        "phase_key": phase_key,
+        "running": raw.get("container_running").and_then(Value::as_bool).unwrap_or(false),
+        "log_ok": raw.get("log_ok").and_then(Value::as_bool).unwrap_or(false),
+        "players_max": players_max,
+        "players_online": players.len(),
+        "source": raw.get("online_source").and_then(Value::as_str).unwrap_or(""),
+        "checked_at": raw.get("rcon_at").cloned().unwrap_or(Value::Null),
+        "updated_at": now_epoch(),
+        "players": players,
+        "settings": Value::Object(safe_settings),
+        "password_set": pw_set,
+        "boot_count": boot_count,
+        "rotation": rotation,
+        "rotation_source": server.and_then(|s| s.get("rotation_source")).and_then(Value::as_str).unwrap_or(""),
+        "rotation_at": server.and_then(|s| s.get("rotation_at")).cloned().unwrap_or(Value::Null),
+        "maps_ini_ok": server.and_then(|s| s.get("maps_ini_ok")).and_then(Value::as_bool).unwrap_or(true),
+        "maps_ini_error": server.and_then(|s| s.get("maps_ini_error")).and_then(Value::as_str).unwrap_or(""),
+        "maps_file": server.and_then(|s| s.get("maps_file")).and_then(Value::as_str).unwrap_or(""),
+        "observers_count": observers_count,
+        "launching": launching,
+        "launch_cancel_count": launch_cancel_count,
+        "db_timeout_count": db_timeout_count,
+        "last_db_timeout_at": last_db_timeout_at,
+        "banlist_reloaded_at": banlist_reloaded_at,
+        "recent_conn_anomalies": recent_conn_anomalies,
+    })
 }
 
 #[derive(Clone, Default)]
@@ -575,12 +760,13 @@ impl Store {
                 let projected = project_room(&rdata);
                 let prev_proj = prev_rooms.get(&cname);
                 if prev_proj != Some(&projected) {
+                    let pub_room = public_room_json(site_id, &cname, &projected);
                     events_to_emit.push(json!({
                         "kind": "room_upsert",
                         "site": site_id,
                         "room": cname,
                         "room_id": canon_id,
-                        "data": projected,
+                        "room_data": pub_room,
                     }));
                 }
                 enriched_rooms.insert(cname, projected);
@@ -598,12 +784,21 @@ impl Store {
                 }
             }
 
+            let ver_warn = agent_version_warning(&agent_version);
             if !prev_ok {
                 events_to_emit.push(json!({
                     "kind": "site_status",
                     "site": site_id,
-                    "ok": true,
-                    "agent_version": agent_version,
+                    "status": {
+                        "ok": true,
+                        "error": "",
+                        "rooms": enriched_rooms.len(),
+                        "latency_ms": Value::Null,
+                        "at": now,
+                        "last_ok_at": now,
+                        "agent_version": agent_version,
+                        "version_warning": ver_warn,
+                    },
                 }));
             }
 
@@ -611,7 +806,7 @@ impl Store {
             entry.site_id = site_id.to_string();
             entry.ok = true;
             entry.error.clear();
-            entry.version_warning = agent_version_warning(&agent_version);
+            entry.version_warning = ver_warn;
             entry.agent_version = agent_version;
             entry.last_ok_at = Some(now);
             entry.rooms = enriched_rooms;
@@ -691,40 +886,41 @@ impl Store {
     pub fn snapshot_for(&self, allowed_rooms: Option<&[String]>) -> Value {
         let g = self.inner.read().expect("store read");
         let mut sites_out = Map::new();
+        let mut status_out = Map::new();
         for (sid, s) in &g.sites {
-            let mut rooms_out = Map::new();
-            for (cname, rdata) in &s.rooms {
+            let mut room_names: Vec<&String> = s.rooms.keys().collect();
+            room_names.sort();
+            let mut rooms_arr = Vec::new();
+            for cname in room_names {
                 let canon_id = format!("{sid}/{cname}");
                 if let Some(allowed) = allowed_rooms
                     && !room_in_scope(&canon_id, allowed)
                 {
                     continue;
                 }
-                rooms_out.insert(cname.clone(), rdata.clone());
+                if let Some(rdata) = s.rooms.get(cname) {
+                    rooms_arr.push(public_room_json(sid, cname, rdata));
+                }
             }
-            sites_out.insert(
+            sites_out.insert(sid.clone(), Value::Array(rooms_arr));
+            status_out.insert(
                 sid.clone(),
                 json!({
-                    "site": sid,
                     "ok": s.ok,
                     "error": s.error,
+                    "rooms": s.rooms.len(),
+                    "latency_ms": Value::Null,
+                    "at": g.updated_at,
+                    "last_ok_at": s.last_ok_at,
                     "agent_version": s.agent_version,
                     "version_warning": s.version_warning,
-                    "last_ok_at": s.last_ok_at,
-                    "rooms": rooms_out,
-                    "deckguard": s.deckguard_config,
                 }),
             );
         }
-        let status = if g.sites.values().any(|s| s.ok) {
-            "ok"
-        } else {
-            "offline"
-        };
         json!({
             "seq": g.seq,
-            "sites": sites_out,
-            "status": status,
+            "sites": Value::Object(sites_out),
+            "status": Value::Object(status_out),
             "updated_at": g.updated_at,
             "data_version": g.data_version,
         })
@@ -822,28 +1018,100 @@ impl Store {
     }
 
     pub fn load_demo_data(&self) {
-        let mut rooms = HashMap::new();
-        rooms.insert(
-            "demo-room-1".to_string(),
+        let now = now_epoch();
+        let mut vps1_rooms = HashMap::new();
+        vps1_rooms.insert(
+            "warno-10v10-1".to_string(),
             json!({
-                "container": "demo-room-1",
-                "agent_version": "0.2.7",
+                "container": "warno-10v10-1",
+                "agent_version": "0.3.5",
                 "log_ok": true,
                 "container_running": true,
+                "online_source": "rcon",
+                "rcon_at": now,
+                "observers_count": 3,
+                "recent_conn_anomalies": 0,
                 "server": {
-                    "map": "_2x2_Urban_01",
+                    "map": "_3x2_Airport_CONQ_10vs10",
                     "game_state": 0,
                     "game_phase": "lobby",
-                    "game_phase_label": "等待玩家",
-                    "players_count": 2,
-                    "settings": { "ServerName": "WARNO Demo 演示房", "NbMaxPlayer": "4" },
-                    "rotation": ["_2x2_Urban_01"],
+                    "game_phase_label": "等待大厅",
+                    "launching": true,
+                    "launch_cancel_count": 0,
+                    "db_timeout_count": 2,
+                    "last_db_timeout_at": now - 90.0,
+                    "players_count": 6,
+                    "settings": {
+                        "ServerName": "【演示】10v10 机场征服 · 禁洗地",
+                        "NbMaxPlayer": "20",
+                        "InitMoney": "1500",
+                        "IncomeRate": "2",
+                        "CombatRule": "2",
+                        "WarmupCountdown": "15",
+                        "LoadingTimeMax": "120",
+                        "DeploiementTimeMax": "90",
+                        "TimeLimit": "3600",
+                        "ScoreLimit": "2500",
+                        "MapRotationType": "1"
+                    },
+                    "rotation": [
+                        "_3x2_Airport_CONQ_10vs10",
+                        "_4x2_Two_Lakes_CONQ_10vs10",
+                        "_3x2_Urban_Frontlines_CONQ_10vs10"
+                    ],
+                    "rotation_source": "demo",
+                    "maps_file": "maps.txt",
+                    "maps_ini_ok": true,
                     "password_set": false,
-                    "boot_count": 1
+                    "boot_count": 4
                 },
                 "online_players": [
-                    { "id": "10001", "name": "DemoAlice", "level": 12, "ready": true, "online": true },
-                    { "id": "10002", "name": "DemoBob", "level": 8, "ready": false, "online": true }
+                    { "id": "881042", "name": "铁甲洪流·老张", "original_name": "OldZhang_ARM", "steam64": "76561198011223344", "level": 34, "elo": 1500, "division": 11, "coalition": 0, "ready": true, "online": true, "hits": 1 },
+                    { "id": "881045", "name": "FuldaGap_Ace", "original_name": "NorthGuard", "steam64": "76561198022334455", "level": 29, "elo": 1500, "division": 422, "coalition": 0, "ready": true, "online": true, "hits": 0 },
+                    { "id": "881049", "name": "莱茵防空塔", "original_name": "莱茵防空塔", "steam64": "76561198033445566", "level": 22, "elo": 1500, "division": 91, "coalition": 0, "ready": false, "online": true, "hits": 0 },
+                    { "id": "881099", "name": "近卫第79师政委", "original_name": "TankRush_CN", "steam64": "76561198111223301", "level": 36, "elo": 1500, "division": 404, "coalition": 1, "ready": true, "online": true, "hits": 1 },
+                    { "id": "882018", "name": "空突旅老兵", "original_name": "VDV_35", "steam64": "76561198122334402", "level": 28, "elo": 1500, "division": 405, "coalition": 1, "ready": true, "online": true, "hits": 0 },
+                    { "id": "882024", "name": "T80BV_Rush", "original_name": "T80BV_Rush", "steam64": "76561198144556604", "level": 18, "elo": 1500, "division": 95, "coalition": 1, "ready": true, "online": true, "hits": 0 }
+                ],
+                "online_count": 6
+            }),
+        );
+        vps1_rooms.insert(
+            "warno-4v4-1".to_string(),
+            json!({
+                "container": "warno-4v4-1",
+                "agent_version": "0.3.5",
+                "log_ok": true,
+                "container_running": true,
+                "online_source": "rcon",
+                "rcon_at": now,
+                "observers_count": 2,
+                "server": {
+                    "map": "_2x2_Urban_Frontlines_CONQ_4vs4",
+                    "game_state": 2,
+                    "game_phase": "playing",
+                    "game_phase_label": "战斗中",
+                    "launching": false,
+                    "db_timeout_count": 0,
+                    "players_count": 2,
+                    "settings": {
+                        "ServerName": "【演示】4v4 城市前线",
+                        "NbMaxPlayer": "8",
+                        "InitMoney": "1000",
+                        "IncomeRate": "3",
+                        "CombatRule": "2",
+                        "WarmupCountdown": "15"
+                    },
+                    "rotation": ["_2x2_Urban_Frontlines_CONQ_4vs4"],
+                    "rotation_source": "demo",
+                    "maps_file": "maps.txt",
+                    "maps_ini_ok": true,
+                    "password_set": true,
+                    "boot_count": 2
+                },
+                "online_players": [
+                    { "id": "884001", "name": "Pro_F15_Cap", "original_name": "AirDominance", "steam64": "76561198300112201", "level": 41, "elo": 1500, "division": 11, "coalition": 0, "ready": true, "online": true, "hits": 0 },
+                    { "id": "884005", "name": "Guards_T80U", "original_name": "SovietArmor", "steam64": "76561198300112205", "level": 39, "elo": 1500, "division": 404, "coalition": 1, "ready": true, "online": true, "hits": 0 }
                 ],
                 "online_count": 2
             }),
@@ -851,13 +1119,38 @@ impl Store {
         let dummy_client =
             AgentClient::new("http://127.0.0.1:27960", "", "", 2).expect("dummy client");
         self.apply_site_success(
-            "DEMO",
+            "VPS1-DEMO",
             &dummy_client,
-            "0.2.7".to_string(),
-            rooms,
+            "0.3.5".to_string(),
+            vps1_rooms,
             HashMap::new(),
             None,
             None,
+        );
+        self.apply_site_telemetry(
+            "VPS1-DEMO",
+            json!({
+                "ok": true,
+                "collected_at": now,
+                "host": {
+                    "cpu_pct": 18.4,
+                    "mem_used_mb": 2140.0,
+                    "mem_total_mb": 11671.0,
+                    "mem_pct": 18.3,
+                    "load1": 0.42,
+                    "load5": 0.38,
+                    "load15": 0.31,
+                    "uptime_s": 864200,
+                    "disks": [{ "mount": "/", "free_gb": 72.4, "total_gb": 95.8, "used_pct": 24.4 }]
+                },
+                "containers": {
+                    "warno-10v10-1": { "running": true, "mem_mb": 1480.0, "restarts": 0, "oom": false, "ext_conns": 9, "observers": 3, "db_timeout_count": 2 },
+                    "warno-4v4-1": { "running": true, "mem_mb": 980.0, "restarts": 0, "oom": false, "ext_conns": 4, "observers": 2, "db_timeout_count": 0 }
+                },
+                "alerts": [
+                    { "level": "warn", "room": "warno-10v10-1", "code": "eugen_db_timeout", "message": "战绩库写入超时 ×2（不影响对局）" }
+                ]
+            }),
         );
     }
 }
