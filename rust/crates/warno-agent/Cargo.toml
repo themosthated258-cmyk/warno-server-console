@@ -5,3 +5,25 @@ edition.workspace = true
 
 [dependencies]
 warno-core = { path = "../warno-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+indexmap.workspace = true
+regex.workspace = true
+hex.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tower.workspace = true
+http-body-util.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

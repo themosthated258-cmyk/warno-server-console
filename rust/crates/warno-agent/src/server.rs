@@ -1,0 +1,1625 @@
+//! HTTP/HTTPS 服务端（26 路由、每连接独立 10s TLS 握手防半开扫描、鉴权、内存与自检守护）。
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::State as AxumState;
+use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
+use axum::routing::any;
+use http_body_util::BodyExt;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as HyperBuilder;
+use indexmap::IndexMap;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs;
+use std::io::BufReader;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use tokio_rustls::TlsAcceptor;
+use tower::ServiceExt;
+use warno_core::crypto::{
+    cert_der_sha256_fingerprint, generate_self_signed_cert, pem_cert_to_der, redact_detail,
+};
+use warno_core::deck::guard_filter;
+use warno_core::eugen::{MAX_RCON_LEN, READONLY_RCON_HEADS};
+use warno_core::ini::VALID_ROOM_RE;
+use warno_core::rcon::RconClient;
+
+use crate::docker::{DockerClient, read_json_log_backfill, read_log_tail_incremental};
+use crate::ops::{
+    AuditLogger, MetaStore, apply_guard_cfg, apply_maps_ini_to_state, apply_settings_ini_to_state,
+    load_empty_restart_cfg, load_guard_cfg, now_unix_secs, op_admins_dir, op_ban_dir,
+    op_ban_sync_dirs, op_bans_dir, op_get_variables_dir, op_maps_dir, op_set_variables_dir,
+    op_unban_dir, save_empty_restart_cfg, save_guard_cfg, should_empty_restart,
+    validate_guard_entry, validate_ids,
+};
+use crate::parser::parse_line;
+use crate::state::{AGENT_BUILD, AGENT_VERSION, RoomState, SharedStates, now_epoch_f64};
+
+pub const HTTP_IDLE_TIMEOUT_S: u64 = 90;
+pub const TLS_HANDSHAKE_TIMEOUT_S: u64 = 10;
+pub const MAX_POST_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const CONTAINER_CHECK_INTERVAL_S: u64 = 120;
+pub const RCON_POLL_INTERVAL_S: u64 = 60;
+pub const MEM_GC_LIMIT_MB: f64 = 120.0;
+
+#[derive(Clone)]
+pub struct AppCtx {
+    pub states: SharedStates,
+    pub token: String,
+    pub allow_write: bool,
+    pub docker: DockerClient,
+    pub meta: MetaStore,
+    pub audit: AuditLogger,
+    pub guard_cfg_path: PathBuf,
+    pub empty_restart_path: PathBuf,
+    pub empty_restart_enabled: Arc<StdMutex<bool>>,
+    pub selfprobe_ok: Arc<StdMutex<bool>>,
+    pub selfprobe_fails: Arc<StdMutex<u64>>,
+}
+
+impl AppCtx {
+    pub fn new(
+        states: SharedStates,
+        token: String,
+        allow_write: bool,
+        meta_dir: PathBuf,
+        audit: AuditLogger,
+    ) -> Self {
+        let guard_cfg_path = meta_dir.join("deck_guard.json");
+        let empty_restart_path = meta_dir.join("empty_restart.json");
+        let empty_enabled = load_empty_restart_cfg(&empty_restart_path);
+        Self {
+            states,
+            token,
+            allow_write,
+            docker: DockerClient::new(),
+            meta: MetaStore::load(meta_dir),
+            audit,
+            guard_cfg_path,
+            empty_restart_path,
+            empty_restart_enabled: Arc::new(StdMutex::new(empty_enabled)),
+            selfprobe_ok: Arc::new(StdMutex::new(true)),
+            selfprobe_fails: Arc::new(StdMutex::new(0)),
+        }
+    }
+
+    fn auth_ok(&self, headers: &HeaderMap) -> bool {
+        if self.token.is_empty() {
+            return true;
+        }
+        let Some(provided) = headers.get("x-agent-token").and_then(|v| v.to_str().ok()) else {
+            return false;
+        };
+        let a = provided.as_bytes();
+        let b = self.token.as_bytes();
+        if a.len() != b.len() {
+            return false;
+        }
+        bool::from(a.ct_eq(b))
+    }
+}
+
+fn json_resp(status: u16, body: Value) -> Response<Body> {
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::SERVER,
+        HeaderValue::from_str(&format!("WarnoAgent/{AGENT_VERSION}"))
+            .unwrap_or_else(|_| HeaderValue::from_static("WarnoAgent")),
+    );
+    resp
+}
+
+fn parse_query_map(query: Option<&str>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(q) = query else { return map };
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode(k), percent_decode(v));
+    }
+    map
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.replace('+', " ").into_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_truthy_full(v: Option<&String>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        None => false,
+        Some(s) => !matches!(s.as_str(), "" | "0" | "false" | "no"),
+    }
+}
+
+fn read_vm_rss_mb() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = fs::read_to_string("/proc/self/status") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:")
+                    && let Some(kb_str) = rest.split_whitespace().next()
+                    && let Ok(kb) = kb_str.parse::<f64>()
+                {
+                    return (kb / 1024.0 * 10.0).round() / 10.0;
+                }
+            }
+        }
+        -1.0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        -1.0
+    }
+}
+
+pub fn build_router(ctx: AppCtx) -> Router {
+    Router::new()
+        .route("/", any(dispatch))
+        .route("/{*path}", any(dispatch))
+        .with_state(ctx)
+}
+
+async fn dispatch(AxumState(ctx): AxumState<AppCtx>, req: Request<Body>) -> Response<Body> {
+    let method = req.method().clone();
+    let raw_path = req.uri().path().to_string();
+    let path = {
+        let trimmed = raw_path.trim_end_matches('/');
+        if trimmed.is_empty() { "/" } else { trimmed }
+    };
+    let query = parse_query_map(req.uri().query());
+    let headers = req.headers().clone();
+
+    if method == Method::GET {
+        // 仅 /health 免鉴权
+        if path == "/health" {
+            return handle_health(&ctx).await;
+        }
+        if !ctx.auth_ok(&headers) {
+            return json_resp(401, json!({ "ok": false, "error": "token 无效" }));
+        }
+        return handle_get(&ctx, path, &query).await;
+    }
+
+    if method == Method::POST {
+        // 先安全排空少量请求体，避免提前返回 401/403 时在 Windows keep-alive 下触发 RST (10053)
+        let drain_small_body = |cl: Option<&HeaderValue>| -> bool {
+            match cl
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+            {
+                Some(n) => n <= 64 * 1024,
+                None => false,
+            }
+        };
+        if !ctx.auth_ok(&headers) {
+            if drain_small_body(headers.get(header::CONTENT_LENGTH)) {
+                let _ = req.into_body().collect().await;
+            }
+            return json_resp(401, json!({ "ok": false, "error": "token 无效" }));
+        }
+        if !ctx.allow_write {
+            if drain_small_body(headers.get(header::CONTENT_LENGTH)) {
+                let _ = req.into_body().collect().await;
+            }
+            return json_resp(
+                403,
+                json!({
+                    "ok": false,
+                    "error": "写操作没开。需要采集器以 --allow-write 启动"
+                }),
+            );
+        }
+        // Content-Length 预检
+        if let Some(cl_val) = headers.get(header::CONTENT_LENGTH)
+            && let Ok(cl_str) = cl_val.to_str()
+            && let Ok(cl) = cl_str.trim().parse::<i64>()
+            && (cl < 0 || (cl as usize) > MAX_POST_BODY_BYTES)
+        {
+            return json_resp(413, json!({ "ok": false, "error": "请求体超过 2MB 上限" }));
+        }
+        let body_bytes: Bytes = match req.into_body().collect().await {
+            Ok(collected) => collected.to_bytes(),
+            Err(_) => {
+                return json_resp(400, json!({ "ok": false, "error": "读取请求体失败" }));
+            }
+        };
+        if body_bytes.len() > MAX_POST_BODY_BYTES {
+            return json_resp(413, json!({ "ok": false, "error": "请求体超过 2MB 上限" }));
+        }
+        let body: Value = if body_bytes.is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_slice::<Value>(&body_bytes) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return json_resp(
+                        400,
+                        json!({ "ok": false, "error": "请求体必须是合法 JSON 对象" }),
+                    );
+                }
+            }
+        };
+        return handle_post(&ctx, path, &body).await;
+    }
+
+    json_resp(405, json!({ "ok": false, "error": "不支持的 HTTP 方法" }))
+}
+
+async fn handle_health(ctx: &AppCtx) -> Response<Body> {
+    let rooms: Vec<(String, Arc<Mutex<RoomState>>)> = {
+        let g = ctx.states.read().await;
+        g.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    let mut containers = serde_json::Map::new();
+    let mut total_mismatches = 0u64;
+    for (name, st_arc) in rooms {
+        let st = st_arc.lock().await;
+        total_mismatches += st.roster_mismatches;
+        let uptime_s = (now_epoch_f64() - st.started_at).max(0.0).round() as u64;
+        containers.insert(
+            name,
+            json!({
+                "lines": st.line_count,
+                "log_ok": st.log_ok,
+                "uptime_s": uptime_s,
+            }),
+        );
+    }
+    let docker_ver = ctx.docker.version().await;
+    let sp_ok = *ctx.selfprobe_ok.lock().expect("sp lock");
+    let sp_fails = *ctx.selfprobe_fails.lock().expect("sp lock");
+    json_resp(
+        200,
+        json!({
+            "ok": true,
+            "agent": AGENT_VERSION,
+            "build": AGENT_BUILD,
+            "docker": docker_ver,
+            "rss_mb": read_vm_rss_mb(),
+            "selfprobe_ok": sp_ok,
+            "selfprobe_fails": sp_fails,
+            "roster_mismatches": total_mismatches,
+            "containers": containers,
+        }),
+    )
+}
+
+async fn first_or_selected_room(
+    ctx: &AppCtx,
+    requested: Option<&String>,
+) -> Result<(String, Arc<Mutex<RoomState>>), Response<Body>> {
+    let g = ctx.states.read().await;
+    if let Some(name) = requested.filter(|s| !s.is_empty()) {
+        if let Some(st) = g.get(name) {
+            return Ok((name.clone(), st.clone()));
+        }
+        return Err(json_resp(
+            404,
+            json!({ "ok": false, "error": format!("未知容器 {name}") }),
+        ));
+    }
+    if let Some((name, st)) = g.first() {
+        return Ok((name.clone(), st.clone()));
+    }
+    Err(json_resp(
+        404,
+        json!({ "ok": false, "error": "没有托管容器" }),
+    ))
+}
+
+async fn handle_get(ctx: &AppCtx, path: &str, query: &HashMap<String, String>) -> Response<Body> {
+    match path {
+        "/servers" => {
+            let names: Vec<String> = ctx.states.read().await.keys().cloned().collect();
+            json_resp(200, json!({ "ok": true, "containers": names }))
+        }
+        "/state" => {
+            let full = is_truthy_full(query.get("full"));
+            if let Some(name) = query.get("container").filter(|s| !s.is_empty()) {
+                let st_opt = ctx.states.read().await.get(name).cloned();
+                let Some(st_arc) = st_opt else {
+                    return json_resp(
+                        404,
+                        json!({ "ok": false, "error": format!("未知容器 {name}") }),
+                    );
+                };
+                let st = st_arc.lock().await;
+                return json_resp(200, st.snapshot(full));
+            }
+            let rooms: Vec<(String, Arc<Mutex<RoomState>>)> = {
+                let g = ctx.states.read().await;
+                g.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            };
+            let mut containers = serde_json::Map::new();
+            for (name, st_arc) in rooms {
+                let st = st_arc.lock().await;
+                containers.insert(name, st.summary());
+            }
+            json_resp(
+                200,
+                json!({
+                    "ok": true,
+                    "agent_version": AGENT_VERSION,
+                    "build": AGENT_BUILD,
+                    "containers": containers,
+                }),
+            )
+        }
+        "/states" => {
+            let full = is_truthy_full(query.get("full"));
+            let rooms: Vec<(String, Arc<Mutex<RoomState>>)> = {
+                let g = ctx.states.read().await;
+                g.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            };
+            let mut containers = serde_json::Map::new();
+            let mut guard_cfg = serde_json::Map::new();
+            for (name, st_arc) in rooms {
+                let st = st_arc.lock().await;
+                containers.insert(name.clone(), st.snapshot(full));
+                guard_cfg.insert(
+                    name,
+                    json!({ "enabled": st.guard.enabled, "banned": st.guard.banned }),
+                );
+            }
+            json_resp(
+                200,
+                json!({
+                    "ok": true,
+                    "agent_version": AGENT_VERSION,
+                    "build": AGENT_BUILD,
+                    "containers": containers,
+                    "deckguard": { "ok": true, "config": guard_cfg },
+                }),
+            )
+        }
+        "/events" => {
+            let since = query
+                .get("since")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let filter_room = query.get("container").filter(|s| !s.is_empty());
+            let rooms: Vec<(String, Arc<Mutex<RoomState>>)> = {
+                let g = ctx.states.read().await;
+                g.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            };
+            let mut events = Vec::new();
+            let mut last_seq = 0u64;
+            for (name, st_arc) in rooms {
+                if let Some(target) = filter_room
+                    && &name != target
+                {
+                    continue;
+                }
+                let st = st_arc.lock().await;
+                last_seq = last_seq.max(st.event_seq);
+                events.extend(st.events_since(since));
+            }
+            events.sort_by(|a, b| {
+                let ta = a.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+                let tb = b.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+                ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            json_resp(
+                200,
+                json!({ "ok": true, "events": events, "last_seq": last_seq }),
+            )
+        }
+        "/log" => {
+            let limit = query
+                .get("lines")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(200)
+                .clamp(1, 2000);
+            let (name, st_arc) = match first_or_selected_room(ctx, query.get("container")).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let st = st_arc.lock().await;
+            let skip = st.raw_lines.len().saturating_sub(limit);
+            let lines: Vec<_> = st.raw_lines.iter().skip(skip).cloned().collect();
+            json_resp(
+                200,
+                json!({
+                    "ok": true,
+                    "container": name,
+                    "count": lines.len(),
+                    "lines": lines,
+                }),
+            )
+        }
+        "/debug" => {
+            let (name, st_arc) = match first_or_selected_room(ctx, query.get("container")).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let docker_ver = ctx.docker.version().await;
+            let st = st_arc.lock().await;
+            let skip = st.raw_lines.len().saturating_sub(25);
+            let tail: Vec<_> = st.raw_lines.iter().skip(skip).cloned().collect();
+            json_resp(
+                200,
+                json!({
+                    "ok": true,
+                    "container": name,
+                    "agent": AGENT_VERSION,
+                    "build": AGENT_BUILD,
+                    "docker": docker_ver,
+                    "log_ok": st.log_ok,
+                    "lines_parsed": st.line_count,
+                    "backfill": json!({}),
+                    "tail": tail,
+                }),
+            )
+        }
+        "/maps" => {
+            let (name, st_arc) = match first_or_selected_room(ctx, query.get("container")).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let sdir = ctx.docker.settings_dir(&name).await;
+            let mut st = st_arc.lock().await;
+            let (source, err) = if let Some(ref d) = sdir {
+                if apply_maps_ini_to_state(&mut st, d, false) {
+                    (st.server.maps_file.clone(), String::new())
+                } else {
+                    ("log".to_string(), st.server.maps_ini_error.clone())
+                }
+            } else {
+                ("log".to_string(), "找不到 settings 目录".to_string())
+            };
+            json_resp(
+                200,
+                json!({
+                    "ok": true,
+                    "container": name,
+                    "agent": AGENT_VERSION,
+                    "maps": st.server.rotation,
+                    "source": source,
+                    "maps_file": st.server.maps_file,
+                    "maps_ini_ok": st.server.maps_ini_ok,
+                    "error": err,
+                }),
+            )
+        }
+        "/variables" => {
+            let (name, _) = match first_or_selected_room(ctx, query.get("container")).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let sdir = ctx.docker.settings_dir(&name).await;
+            match op_get_variables_dir(sdir.as_deref()) {
+                Ok(mut val) => {
+                    val["container"] = json!(name);
+                    val["agent"] = json!(AGENT_VERSION);
+                    json_resp(200, val)
+                }
+                Err(e) => json_resp(500, json!({ "ok": false, "error": e, "container": name })),
+            }
+        }
+        "/deckguard" => {
+            let rooms: Vec<(String, Arc<Mutex<RoomState>>)> = {
+                let g = ctx.states.read().await;
+                g.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            };
+            let mut cfg = serde_json::Map::new();
+            for (name, st_arc) in rooms {
+                let st = st_arc.lock().await;
+                cfg.insert(
+                    name,
+                    json!({ "enabled": st.guard.enabled, "banned": st.guard.banned }),
+                );
+            }
+            json_resp(200, json!({ "ok": true, "config": cfg }))
+        }
+        "/emptyrestart" => {
+            let enabled = *ctx.empty_restart_enabled.lock().expect("er lock");
+            json_resp(
+                200,
+                json!({
+                    "ok": true,
+                    "enabled": enabled,
+                    "path": ctx.empty_restart_path.to_string_lossy(),
+                }),
+            )
+        }
+        "/" | "/index.html" => json_resp(
+            200,
+            json!({
+                "ok": true,
+                "agent": AGENT_VERSION,
+                "note": "WARNO Rust agent is running; use warno-web UI to view rooms."
+            }),
+        ),
+        "/api" => json_resp(
+            200,
+            json!({
+                "ok": true,
+                "agent": AGENT_VERSION,
+                "build": AGENT_BUILD,
+                "endpoints": [
+                    "GET /health", "GET /servers", "GET /state", "GET /states",
+                    "GET /events", "GET /log", "GET /debug", "GET /maps",
+                    "GET /variables", "GET /deckguard", "GET /emptyrestart",
+                    "POST /ban", "POST /unban", "POST /ban-sync", "POST /admins",
+                    "POST /maps", "POST /vars (410)", "POST /variables", "POST /rcon",
+                    "POST /bans", "POST /restart", "POST /audit", "POST /deckguard",
+                    "POST /emptyrestart", "POST /meta"
+                ]
+            }),
+        ),
+        _ => json_resp(404, json!({ "ok": false, "error": "未知接口" })),
+    }
+}
+
+async fn check_rooms(ctx: &AppCtx, raw: Option<&Value>) -> Result<Vec<String>, String> {
+    let Some(arr) = raw.and_then(Value::as_array) else {
+        return Err("rooms 必须是非空数组".to_string());
+    };
+    if arr.is_empty() {
+        return Err("rooms 必须是非空数组".to_string());
+    }
+    let g = ctx.states.read().await;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(name) = item.as_str() else {
+            return Err("房间名必须是字符串".to_string());
+        };
+        if !VALID_ROOM_RE.is_match(name) {
+            return Err(format!("房间名不合法: {name}"));
+        }
+        if !g.contains_key(name) {
+            return Err(format!("未知房间: {name}"));
+        }
+        out.push(name.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_string_array(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
+    let who = "token";
+    match path {
+        // BUG-022：永久禁用 /vars
+        "/vars" => json_resp(
+            410,
+            json!({
+                "ok": false,
+                "error": "安全红线(BUG-022)：已禁用写入 variables.ini，请改用 RCON setsvar"
+            }),
+        ),
+        "/ban" => {
+            let rooms = match check_rooms(ctx, body.get("rooms")).await {
+                Ok(r) => r,
+                Err(e) => return json_resp(400, json!({ "ok": false, "error": e })),
+            };
+            let ids_raw = parse_string_array(body.get("ids"));
+            let ids = match validate_ids(&ids_raw) {
+                Ok(i) => i,
+                Err(e) => return json_resp(400, json!({ "ok": false, "error": e })),
+            };
+            let hours = body.get("hours").and_then(Value::as_f64).unwrap_or(-1.0);
+            if !hours.is_finite() || hours <= 0.0 || hours > 1_000_000.0 {
+                return json_resp(
+                    400,
+                    json!({ "ok": false, "error": "hours 必须在 (0, 1000000] 内" }),
+                );
+            }
+            let now = now_unix_secs();
+            let mut results = IndexMap::new();
+            let mut end_ts = 0i64;
+            for room in &rooms {
+                let Some(dir) = ctx.docker.settings_dir(room).await else {
+                    results.insert(room.clone(), "找不到 settings 目录".to_string());
+                    continue;
+                };
+                match op_ban_dir(&dir, &ids, hours, now) {
+                    Ok(ts) => {
+                        end_ts = ts;
+                        results.insert(room.clone(), "ok".to_string());
+                        if let Some(st_arc) = ctx.states.read().await.get(room).cloned() {
+                            st_arc.lock().await.dirty = true;
+                        }
+                    }
+                    Err(e) => {
+                        results.insert(room.clone(), e);
+                    }
+                }
+            }
+            ctx.audit.record(
+                "ban",
+                json!({ "from": who, "rooms": rooms, "ids": ids, "hours": hours, "results": results }),
+            );
+            json_resp(
+                200,
+                json!({ "ok": true, "action": "ban", "end_timestamp": end_ts, "results": results }),
+            )
+        }
+        "/unban" => {
+            let rooms = match check_rooms(ctx, body.get("rooms")).await {
+                Ok(r) => r,
+                Err(e) => return json_resp(400, json!({ "ok": false, "error": e })),
+            };
+            let ids_raw = parse_string_array(body.get("ids"));
+            let ids = match validate_ids(&ids_raw) {
+                Ok(i) => i,
+                Err(e) => return json_resp(400, json!({ "ok": false, "error": e })),
+            };
+            let mut results = IndexMap::new();
+            for room in &rooms {
+                let Some(dir) = ctx.docker.settings_dir(room).await else {
+                    results.insert(room.clone(), "找不到 settings 目录".to_string());
+                    continue;
+                };
+                match op_unban_dir(&dir, &ids) {
+                    Ok(n) => {
+                        results.insert(room.clone(), format!("ok（删了 {n} 条）"));
+                        if let Some(st_arc) = ctx.states.read().await.get(room).cloned() {
+                            st_arc.lock().await.dirty = true;
+                        }
+                    }
+                    Err(e) => {
+                        results.insert(room.clone(), e);
+                    }
+                }
+            }
+            ctx.audit.record(
+                "unban",
+                json!({ "from": who, "rooms": rooms, "ids": ids, "results": results }),
+            );
+            json_resp(
+                200,
+                json!({ "ok": true, "action": "unban", "results": results }),
+            )
+        }
+        "/ban-sync" => {
+            let rooms = match check_rooms(ctx, body.get("rooms")).await {
+                Ok(r) => r,
+                Err(e) => return json_resp(400, json!({ "ok": false, "error": e })),
+            };
+            let add_ids = parse_string_array(body.get("add_ids"));
+            let remove_ids = parse_string_array(body.get("remove_ids"));
+            let hours = body.get("hours").and_then(Value::as_f64).unwrap_or(24.0);
+            let merge_all = body
+                .get("merge_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let mut add_map = IndexMap::new();
+            if let Some(obj) = body.get("add_map").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(ts) = v.as_i64() {
+                        add_map.insert(k.clone(), ts);
+                    }
+                }
+            }
+            let mut room_dirs = IndexMap::new();
+            for room in &rooms {
+                room_dirs.insert(room.clone(), ctx.docker.settings_dir(room).await);
+            }
+            let (res, dirty_rooms) = op_ban_sync_dirs(
+                &room_dirs,
+                &add_ids,
+                &remove_ids,
+                hours,
+                merge_all,
+                &add_map,
+                now_unix_secs(),
+            );
+            for room in dirty_rooms {
+                if let Some(st_arc) = ctx.states.read().await.get(&room).cloned() {
+                    st_arc.lock().await.dirty = true;
+                }
+            }
+            ctx.audit.record(
+                "ban_sync",
+                json!({ "from": who, "rooms": rooms, "add_ids": add_ids, "remove_ids": remove_ids, "hours": hours, "merge_all": merge_all, "res": res }),
+            );
+            json_resp(200, res)
+        }
+        "/admins" => {
+            let room = body.get("room").and_then(Value::as_str).unwrap_or("");
+            if !ctx.states.read().await.contains_key(room) {
+                return json_resp(400, json!({ "ok": false, "error": "room 未知" }));
+            }
+            let Some(entries_obj) = body.get("entries").and_then(Value::as_object) else {
+                return json_resp(400, json!({ "ok": false, "error": "entries 必须是对象" }));
+            };
+            let mut entries = IndexMap::new();
+            for (k, v) in entries_obj {
+                entries.insert(k.clone(), v.as_str().unwrap_or("").to_string());
+            }
+            let Some(dir) = ctx.docker.settings_dir(room).await else {
+                return json_resp(
+                    400,
+                    json!({ "ok": false, "action": "admins", "result": { "ok": false, "error": "找不到 settings 目录" } }),
+                );
+            };
+            let res = op_admins_dir(&dir, &entries);
+            let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            ctx.audit.record(
+                "admins",
+                json!({ "from": who, "room": room, "entries": entries, "result": res }),
+            );
+            json_resp(
+                if ok { 200 } else { 400 },
+                json!({ "ok": ok, "action": "admins", "result": res, "note": "改完要重启房间才生效" }),
+            )
+        }
+        "/maps" => {
+            let room = body.get("room").and_then(Value::as_str).unwrap_or("");
+            if !ctx.states.read().await.contains_key(room) {
+                return json_resp(400, json!({ "ok": false, "error": "room 未知" }));
+            }
+            let Some(dir) = ctx.docker.settings_dir(room).await else {
+                return json_resp(400, json!({ "ok": false, "error": "找不到 settings 目录" }));
+            };
+            let maps = parse_string_array(body.get("maps"));
+            let expect = body.get("expect").map(|v| parse_string_array(Some(v)));
+            let confirm_drop = body
+                .get("confirm_drop")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let (status, res) = op_maps_dir(&dir, &maps, expect.as_deref(), confirm_drop);
+            let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            if ok && let Some(st_arc) = ctx.states.read().await.get(room).cloned() {
+                let mut st = st_arc.lock().await;
+                apply_maps_ini_to_state(&mut st, &dir, false);
+            }
+            ctx.audit.record(
+                "maps",
+                json!({ "from": who, "room": room, "maps": maps, "expect": expect, "confirm_drop": confirm_drop, "result": res }),
+            );
+            json_resp(
+                status,
+                json!({ "ok": ok, "action": "maps", "result": res, "note": "改完要重启房间才生效" }),
+            )
+        }
+        "/variables" => {
+            let room = body
+                .get("room")
+                .or_else(|| body.get("container"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !ctx.states.read().await.contains_key(room) {
+                return json_resp(400, json!({ "ok": false, "error": "room 未知" }));
+            }
+            let Some(dir) = ctx.docker.settings_dir(room).await else {
+                return json_resp(400, json!({ "ok": false, "error": "找不到 settings 目录" }));
+            };
+            let Some(raw_arr) = body.get("entries").and_then(Value::as_array) else {
+                return json_resp(
+                    400,
+                    json!({ "ok": false, "error": "entries 必须是非空数组" }),
+                );
+            };
+            let mut entries = Vec::with_capacity(raw_arr.len());
+            for (idx, item) in raw_arr.iter().enumerate() {
+                let Some(obj) = item.as_object() else {
+                    return json_resp(
+                        400,
+                        json!({ "ok": false, "error": format!("entries[{idx}] 必须是含 key 和 value 的对象") }),
+                    );
+                };
+                let Some(k) = obj.get("key").and_then(Value::as_str) else {
+                    return json_resp(
+                        400,
+                        json!({ "ok": false, "error": format!("entries[{idx}] 必须是含 key 和 value 的对象") }),
+                    );
+                };
+                let v = match obj.get("value") {
+                    None | Some(Value::Null) => String::new(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                };
+                entries.push((k.to_string(), v));
+            }
+            let exp_sha = body.get("expected_sha256").and_then(Value::as_str);
+            let (status, res) = op_set_variables_dir(room, &dir, &entries, exp_sha);
+            if status == 200 {
+                if let Some(st_arc) = ctx.states.read().await.get(room).cloned() {
+                    let mut st = st_arc.lock().await;
+                    apply_settings_ini_to_state(&mut st, &dir, true);
+                }
+                let masked: IndexMap<String, String> = entries
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            if k.eq_ignore_ascii_case("password") {
+                                "<redacted>".to_string()
+                            } else {
+                                v.clone()
+                            },
+                        )
+                    })
+                    .collect();
+                ctx.audit.record(
+                    "variables",
+                    redact_detail(&json!({ "from": who, "room": room, "entries": masked })),
+                );
+            }
+            json_resp(status, res)
+        }
+        "/rcon" => {
+            let room = body.get("container").and_then(Value::as_str).unwrap_or("");
+            if !ctx.states.read().await.contains_key(room) {
+                return json_resp(400, json!({ "ok": false, "error": "container 未知" }));
+            }
+            let cmd = body
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if cmd.is_empty() {
+                return json_resp(400, json!({ "ok": false, "error": "command 不能为空" }));
+            }
+            if cmd.contains('\n') || cmd.contains('\r') || cmd.contains('\0') {
+                return json_resp(
+                    400,
+                    json!({ "ok": false, "error": "命令不能有换行或空字符" }),
+                );
+            }
+            let head = cmd.split(' ').next().unwrap_or("").to_ascii_lowercase();
+            let max_len = if head == "setpvar" { MAX_RCON_LEN } else { 400 };
+            if cmd.chars().count() > max_len {
+                return json_resp(
+                    400,
+                    json!({ "ok": false, "error": format!("命令太长（上限 {max_len} 字符）") }),
+                );
+            }
+            if !READONLY_RCON_HEADS.contains(&head.as_str()) && !ctx.allow_write {
+                return json_resp(403, json!({ "ok": false, "error": "需要 --allow-write" }));
+            }
+            let Some(ep) = ctx.docker.rcon_endpoint(room).await else {
+                return json_resp(
+                    400,
+                    json!({ "ok": false, "error": "读不到这个容器的 RCON 端口或口令" }),
+                );
+            };
+            let client =
+                RconClient::new(ep.host, ep.port, ep.password, Duration::from_secs(2), false);
+            match client.command(cmd).await {
+                Ok(reply) => {
+                    let preview: String = cmd.chars().take(200).collect();
+                    ctx.audit.record(
+                        "rcon",
+                        json!({ "from": who, "room": room, "command": warno_core::crypto::redact_rcon_password_command(&preview) }),
+                    );
+                    json_resp(
+                        200,
+                        json!({ "ok": true, "action": "rcon", "container": room, "command": cmd, "reply": reply }),
+                    )
+                }
+                Err(_) => json_resp(
+                    502,
+                    json!({ "ok": false, "error": format!("RCON 没响应（端口 {} 不通或口令不对）", ep.port) }),
+                ),
+            }
+        }
+        "/bans" => {
+            let room = body.get("room").and_then(Value::as_str).unwrap_or("");
+            if !ctx.states.read().await.contains_key(room) {
+                return json_resp(400, json!({ "ok": false, "error": "room 未知" }));
+            }
+            let Some(dir) = ctx.docker.settings_dir(room).await else {
+                return json_resp(400, json!({ "ok": false, "error": "找不到 settings 目录" }));
+            };
+            let res = op_bans_dir(&dir);
+            let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            json_resp(if ok { 200 } else { 400 }, res)
+        }
+        "/restart" => {
+            let rooms = match check_rooms(ctx, body.get("rooms")).await {
+                Ok(r) => r,
+                Err(e) => return json_resp(400, json!({ "ok": false, "error": e })),
+            };
+            let mut results = IndexMap::new();
+            for room in &rooms {
+                match ctx.docker.restart_container(room).await {
+                    Ok(()) => {
+                        results.insert(room.clone(), "ok".to_string());
+                        if let Some(st_arc) = ctx.states.read().await.get(room).cloned() {
+                            let sdir = ctx.docker.settings_dir(room).await;
+                            let mut st = st_arc.lock().await;
+                            st.server.settings.clear();
+                            st.server.password_set = false;
+                            st.server.password_plain.clear();
+                            st.dirty = false;
+                            st.empty_since = None;
+                            if let Some(ref d) = sdir {
+                                apply_settings_ini_to_state(&mut st, d, false);
+                                apply_maps_ini_to_state(&mut st, d, false);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        results.insert(room.clone(), e);
+                    }
+                }
+            }
+            ctx.audit.record(
+                "restart",
+                json!({ "from": who, "rooms": rooms, "results": results }),
+            );
+            json_resp(
+                200,
+                json!({ "ok": true, "action": "restart", "results": results }),
+            )
+        }
+        "/audit" => {
+            let n = body.get("lines").and_then(Value::as_u64).unwrap_or(100) as usize;
+            let lines = ctx.audit.tail(n);
+            json_resp(
+                200,
+                json!({
+                    "ok": true,
+                    "audit_path": ctx.audit.path().to_string_lossy(),
+                    "lines": lines,
+                }),
+            )
+        }
+        "/deckguard" => {
+            let room = body.get("container").and_then(Value::as_str).unwrap_or("");
+            if !ctx.states.read().await.contains_key(room) {
+                return json_resp(
+                    400,
+                    json!({ "ok": false, "error": format!("未知房间: {room}") }),
+                );
+            }
+            let entry_val = json!({
+                "enabled": body.get("enabled").cloned().unwrap_or(Value::Null),
+                "banned": body.get("banned").cloned().unwrap_or(Value::Null),
+            });
+            let unit_names = ctx.meta.unit_names_snapshot();
+            let parsed = match validate_guard_entry(&entry_val, &unit_names) {
+                Ok(p) => p,
+                Err(e) => return json_resp(400, json!({ "ok": false, "error": e })),
+            };
+            let mut cfg = load_guard_cfg(&ctx.guard_cfg_path);
+            cfg.insert(room.to_string(), entry_val);
+            if let Err(e) = save_guard_cfg(&ctx.guard_cfg_path, &cfg) {
+                return json_resp(
+                    500,
+                    json!({ "ok": false, "error": format!("保存 deck_guard.json 失败: {e}") }),
+                );
+            }
+            if let Some(st_arc) = ctx.states.read().await.get(room).cloned() {
+                st_arc.lock().await.guard = parsed.clone();
+            }
+            ctx.audit.record(
+                "deckguard",
+                json!({ "from": who, "room": room, "enabled": parsed.enabled, "banned": parsed.banned }),
+            );
+            json_resp(
+                200,
+                json!({ "ok": true, "action": "deckguard", "container": room }),
+            )
+        }
+        "/emptyrestart" => {
+            let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
+                return json_resp(400, json!({ "ok": false, "error": "enabled 必须是布尔" }));
+            };
+            if let Err(e) = save_empty_restart_cfg(&ctx.empty_restart_path, enabled) {
+                return json_resp(
+                    500,
+                    json!({ "ok": false, "error": format!("保存 empty_restart.json 失败: {e}") }),
+                );
+            }
+            *ctx.empty_restart_enabled.lock().expect("er lock") = enabled;
+            ctx.audit
+                .record("emptyrestart", json!({ "from": who, "enabled": enabled }));
+            json_resp(
+                200,
+                json!({ "ok": true, "action": "emptyrestart", "enabled": enabled }),
+            )
+        }
+        // 新增：元表热更新接口（供阶段 3/4 云端数据站一条龙自动分发）
+        "/meta" => {
+            let dm = body.get("divisions_meta");
+            let un = body.get("unit_names");
+            match ctx.meta.apply_meta_update(dm, un) {
+                Ok(mut res) => {
+                    apply_guard_cfg(&ctx.guard_cfg_path, &ctx.states, &ctx.meta).await;
+                    ctx.audit.record("meta_update", res.clone());
+                    res["action"] = json!("meta");
+                    json_resp(200, res)
+                }
+                Err(e) => json_resp(400, json!({ "ok": false, "error": e })),
+            }
+        }
+        _ => json_resp(
+            404,
+            json!({
+                "ok": false,
+                "error": "未知写接口。支持 /ban /unban /ban-sync /admins /maps /vars /variables /rcon /bans /restart /audit /deckguard /emptyrestart /meta"
+            }),
+        ),
+    }
+}
+
+// ============================================================
+//  TLS 证书加载与 --auto-cert 自动生证
+// ============================================================
+
+pub fn load_or_generate_tls(
+    cert_path: Option<&Path>,
+    key_path: Option<&Path>,
+    auto_cert_dir: Option<&Path>,
+) -> Result<Option<(Arc<rustls::ServerConfig>, String)>, String> {
+    let (cp, kp) = if let (Some(c), Some(k)) = (cert_path, key_path) {
+        (c.to_path_buf(), k.to_path_buf())
+    } else if let Some(dir) = auto_cert_dir {
+        fs::create_dir_all(dir).map_err(|e| format!("创建证书目录失败: {e}"))?;
+        let c = dir.join("cert.pem");
+        let k = dir.join("key.pem");
+        if !c.exists() || !k.exists() {
+            let bundle =
+                generate_self_signed_cert(&["127.0.0.1".to_string(), "localhost".to_string()])
+                    .map_err(|e| e.to_string())?;
+            fs::write(&c, &bundle.cert_pem).map_err(|e| format!("写入 cert.pem 失败: {e}"))?;
+            fs::write(&k, &bundle.key_pem).map_err(|e| format!("写入 key.pem 失败: {e}"))?;
+        }
+        (c, k)
+    } else {
+        return Ok(None);
+    };
+
+    let cert_pem = fs::read_to_string(&cp).map_err(|e| format!("读取证书失败: {e}"))?;
+    let der = pem_cert_to_der(&cert_pem).map_err(|e| e.to_string())?;
+    let fp = cert_der_sha256_fingerprint(&der);
+
+    let cert_file = fs::File::open(&cp).map_err(|e| format!("打开证书失败: {e}"))?;
+    let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("解析证书链失败: {e}"))?;
+
+    let key_file = fs::File::open(&kp).map_err(|e| format!("打开私钥失败: {e}"))?;
+    let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
+        .map_err(|e| format!("解析私钥失败: {e}"))?
+        .ok_or_else(|| "私钥文件中未找到有效私钥".to_string())?;
+
+    #[allow(deprecated)]
+    let mut config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("构建 TLS 配置失败: {e}"))?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Some((Arc::new(config), fp)))
+}
+
+// ============================================================
+//  容器日志追踪、RCON 轮询与后台守护协程
+// ============================================================
+
+pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
+    tokio::spawn(async move {
+        let st_arc = {
+            let g = ctx.states.read().await;
+            g.get(&room).cloned()
+        };
+        let Some(st_arc) = st_arc else { return };
+
+        let sdir = ctx.docker.settings_dir(&room).await;
+        if let Some(ref d) = sdir {
+            let mut st = st_arc.lock().await;
+            apply_settings_ini_to_state(&mut st, d, false);
+            apply_maps_ini_to_state(&mut st, d, false);
+        }
+
+        // 启动回扫
+        let log_info = ctx.docker.log_info(&room).await;
+        let mut log_path: Option<PathBuf> = None;
+        let mut offset = 0u64;
+        let mut last_id: Option<u64> = None;
+
+        if let Some((lp, started_at, running)) = log_info {
+            log_path = lp.clone();
+            let mut st = st_arc.lock().await;
+            st.server.container_running = running;
+            st.suppress_events = true;
+            st.historical = true;
+            if let Some(ref p) = lp
+                && p.is_file()
+                && let Some(lines) = read_json_log_backfill(p, started_at.as_deref(), tail)
+            {
+                st.log_ok = true;
+                for (line, ts) in lines {
+                    let _ = parse_line(
+                        &mut st,
+                        &line,
+                        ts.as_deref(),
+                        &ctx.meta,
+                        &ctx.audit,
+                        sdir.as_deref(),
+                    );
+                }
+                offset = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            } else {
+                drop(st);
+                let lines = ctx.docker.docker_logs_tail(&room, tail).await;
+                let mut st = st_arc.lock().await;
+                st.log_ok = !lines.is_empty();
+                for line in lines {
+                    let _ =
+                        parse_line(&mut st, &line, None, &ctx.meta, &ctx.audit, sdir.as_deref());
+                }
+            }
+            let mut st = st_arc.lock().await;
+            st.suppress_events = false;
+            st.historical = false;
+        }
+
+        // 启动 RCON 60s 轮询协程
+        let ctx_r = ctx.clone();
+        let room_r = room.clone();
+        let st_r = st_arc.clone();
+        tokio::spawn(async move {
+            let mut seeded = false;
+            loop {
+                if let Some(ep) = ctx_r.docker.rcon_endpoint(&room_r).await {
+                    let link = {
+                        let mut st = st_r.lock().await;
+                        match st.rcon_link.clone() {
+                            Some(existing) => existing,
+                            None => {
+                                let c = Arc::new(RconClient::new(
+                                    ep.host.clone(),
+                                    ep.port,
+                                    ep.password.clone(),
+                                    Duration::from_secs(2),
+                                    true,
+                                ));
+                                st.rcon_link = Some(c.clone());
+                                c
+                            }
+                        }
+                    };
+                    if let Ok(players) = link.online_players().await {
+                        let mut st = st_r.lock().await;
+                        if !seeded {
+                            st.seed_roster(&players);
+                            seeded = true;
+                        } else {
+                            let healed = st.reconcile_roster(&players);
+                            if !healed.is_empty() {
+                                ctx_r.audit.record(
+                                    "roster_reconcile",
+                                    json!({ "room": room_r, "healed": healed }),
+                                );
+                            }
+                        }
+                    }
+                }
+                let need_restart = {
+                    let enabled = *ctx_r.empty_restart_enabled.lock().expect("er lock");
+                    let mut st = st_r.lock().await;
+                    let up = now_epoch_f64() - st.started_at;
+                    should_empty_restart(&mut st, enabled, now_epoch_f64(), Some(up))
+                };
+                if need_restart {
+                    ctx_r.audit.record(
+                        "empty_restart",
+                        json!({ "room": room_r, "reason": "dirty and empty >= 300s" }),
+                    );
+                    if ctx_r.docker.restart_container(&room_r).await.is_ok() {
+                        let mut st = st_r.lock().await;
+                        st.dirty = false;
+                        st.empty_since = None;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(RCON_POLL_INTERVAL_S)).await;
+            }
+        });
+
+        // 自适应日志增量追踪循环
+        let mut last_activity = Instant::now();
+        let mut last_container_check = Instant::now();
+        loop {
+            let mut got_new = false;
+            if let Some(ref p) = log_path
+                && let Some((lines, _rotated)) =
+                    read_log_tail_incremental(p, &mut offset, &mut last_id)
+                && !lines.is_empty()
+            {
+                got_new = true;
+                let mut jobs = Vec::new();
+                {
+                    let mut st = st_arc.lock().await;
+                    st.log_ok = true;
+                    for (line, ts) in lines {
+                        let out = parse_line(
+                            &mut st,
+                            &line,
+                            ts.as_deref(),
+                            &ctx.meta,
+                            &ctx.audit,
+                            sdir.as_deref(),
+                        );
+                        if let Some(job) = out.guard_push {
+                            jobs.push(job);
+                        }
+                    }
+                }
+                // 锁外异步执行卡组保安 RCON 回推
+                for job in jobs {
+                    let cmd = format!("setpvar {} PlayerDeckContent {}", job.pid, job.new_code);
+                    if let Ok(resp) = job.rcon_link.command(&cmd).await {
+                        {
+                            let mut st = st_arc.lock().await;
+                            st.last_pushed.insert(job.pid.clone(), job.new_code);
+                        }
+                        let banned_ids = job
+                            .banned
+                            .iter()
+                            .filter_map(|b| u32::try_from(b.id).ok())
+                            .collect();
+                        let names = ctx.meta.unit_names_snapshot();
+                        let removed =
+                            guard_filter(&job.orig_code, &banned_ids, Some(&names)).removed;
+                        ctx.audit.record(
+                            "guard_push",
+                            json!({ "room": job.room, "player": job.pid, "removed": removed, "resp": resp }),
+                        );
+                    }
+                }
+            }
+            if got_new {
+                last_activity = Instant::now();
+            }
+            if last_container_check.elapsed() >= Duration::from_secs(CONTAINER_CHECK_INTERVAL_S) {
+                last_container_check = Instant::now();
+                let _ = ctx.meta.reload_if_changed(false);
+                if let Some((lp, _sa, running)) = ctx.docker.log_info(&room).await {
+                    log_path = lp;
+                    let mut st = st_arc.lock().await;
+                    if !running {
+                        st.mark_container_down();
+                    } else {
+                        st.server.container_running = true;
+                        if let Some(ref d) = sdir {
+                            apply_settings_ini_to_state(&mut st, d, true);
+                            apply_maps_ini_to_state(&mut st, d, false);
+                        }
+                    }
+                }
+            }
+            let idle = last_activity.elapsed();
+            let sleep_ms = if idle > Duration::from_secs(30) {
+                600
+            } else if idle > Duration::from_secs(5) {
+                350
+            } else {
+                200
+            };
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+        }
+    });
+}
+
+pub fn spawn_supervise_task(ctx: AppCtx, image_filter: String, tail: usize) {
+    tokio::spawn(async move {
+        loop {
+            let found = ctx.docker.discover_containers(&image_filter).await;
+            let mut to_spawn = Vec::new();
+            {
+                let mut g = ctx.states.write().await;
+                for name in &found {
+                    if !g.contains_key(name) {
+                        g.insert(name.clone(), Arc::new(Mutex::new(RoomState::new(name))));
+                        to_spawn.push(name.clone());
+                    }
+                }
+                for (name, st_arc) in g.iter() {
+                    let present = found.iter().any(|f| f == name);
+                    if let Ok(mut st) = st_arc.try_lock() {
+                        st.server.container_present = present;
+                    }
+                }
+            }
+            if !to_spawn.is_empty() {
+                apply_guard_cfg(&ctx.guard_cfg_path, &ctx.states, &ctx.meta).await;
+                for name in to_spawn {
+                    spawn_room_worker(ctx.clone(), name, tail);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+    });
+}
+
+pub fn spawn_mem_monitor(ctx: AppCtx) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let rss = read_vm_rss_mb();
+            if rss > MEM_GC_LIMIT_MB {
+                let rooms: Vec<Arc<Mutex<RoomState>>> =
+                    { ctx.states.read().await.values().cloned().collect() };
+                for st_arc in rooms {
+                    st_arc.lock().await.prune_offline_players(100);
+                }
+            }
+        }
+    });
+}
+
+/// 监听主循环（每连接独立 task + 10s TLS 握手超时 + 优雅退出）。
+pub async fn run_http_server(
+    ctx: AppCtx,
+    bind: &str,
+    port: u16,
+    tls: Option<(Arc<rustls::ServerConfig>, String)>,
+) -> Result<(), i32> {
+    let addr: SocketAddr = format!("{bind}:{port}").parse().unwrap_or_else(|_| {
+        eprintln!("[agent] 无效监听地址: {bind}:{port}");
+        std::process::exit(2);
+    });
+    let listener = match TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[agent] ✗ 端口 {port} 起不来：{e}");
+            return Err(2);
+        }
+    };
+
+    let acceptor = tls.as_ref().map(|(cfg, fp)| {
+        println!("\n  ┌─ 证书指纹（客户端要填这个）─────────────────");
+        println!("  │ {fp}");
+        println!("  └────────────────────────────────────────────\n");
+        TlsAcceptor::from(cfg.clone())
+    });
+
+    let scheme = if acceptor.is_some() { "https" } else { "http" };
+    println!(
+        "[agent] {scheme}://{bind}:{port}/ 已启动 (version {AGENT_VERSION}, write={}, token={})",
+        ctx.allow_write,
+        if ctx.token.is_empty() {
+            "未启用"
+        } else {
+            "已启用"
+        }
+    );
+
+    let router = build_router(ctx.clone());
+    spawn_mem_monitor(ctx);
+
+    let mut shutdown = std::pin::pin!(wait_shutdown_signal());
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                println!("[agent] 收到停止信号，优雅退出。");
+                break;
+            }
+            accepted = listener.accept() => {
+                let Ok((tcp, _peer)) = accepted else { continue };
+                let _ = tcp.set_nodelay(true);
+                let svc = router.clone();
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let hyper_svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let router = svc.clone();
+                        async move {
+                            let req = req.map(Body::new);
+                            Ok::<_, std::convert::Infallible>(router.oneshot(req).await.unwrap_or_else(|_| json_resp(500, json!({"ok": false, "error": "internal"}))))
+                        }
+                    });
+                    if let Some(tls_acc) = acc {
+                        // TLS 握手在每连接独立任务内进行并严格限时 10s（防半开扫描卡死 accept）
+                        let Ok(Ok(tls_stream)) = tokio::time::timeout(
+                            Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_S),
+                            tls_acc.accept(tcp),
+                        )
+                        .await else {
+                            return;
+                        };
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(HTTP_IDLE_TIMEOUT_S),
+                            HyperBuilder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(tls_stream), hyper_svc),
+                        )
+                        .await;
+                    } else {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(HTTP_IDLE_TIMEOUT_S),
+                            HyperBuilder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(tcp), hyper_svc),
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn wait_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("sigterm handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Request as HttpRequest;
+
+    fn test_ctx(allow_write: bool, token: &str) -> (AppCtx, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../meta");
+        // 复制两份 meta 到临时目录避免污染仓库
+        for fname in ["divisions_meta.json", "unit_names.json"] {
+            let _ = fs::copy(meta_dir.join(fname), dir.path().join(fname));
+        }
+        let states = crate::state::new_shared_states();
+        let audit = AuditLogger::new(dir.path().join("audit.log"));
+        let ctx = AppCtx::new(
+            states,
+            token.to_string(),
+            allow_write,
+            dir.path().to_path_buf(),
+            audit,
+        );
+        (ctx, dir)
+    }
+
+    async fn call(router: &Router, req: HttpRequest<Body>) -> (u16, Value) {
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val = serde_json::from_slice(&bytes).unwrap();
+        (status, val)
+    }
+
+    #[tokio::test]
+    async fn auth_readonly_and_bug022_vars_gone() {
+        let (ctx, _dir) = test_ctx(false, "tok123");
+        ctx.states
+            .write()
+            .await
+            .insert("r1".into(), Arc::new(Mutex::new(RoomState::new("r1"))));
+        let router = build_router(ctx);
+
+        // /health 免鉴权
+        let (s, v) = call(
+            &router,
+            HttpRequest::get("/health").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert_eq!(v["ok"], true);
+
+        // 无 token 或 ?token= 一律 401
+        let (s, _) = call(
+            &router,
+            HttpRequest::get("/servers?token=tok123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, 401);
+
+        // 正确 X-Agent-Token 放行 GET
+        let (s, v) = call(
+            &router,
+            HttpRequest::get("/servers")
+                .header("X-Agent-Token", "tok123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert_eq!(v["containers"], json!(["r1"]));
+
+        // 只读模式下 POST 返回 403
+        let (s, _) = call(
+            &router,
+            HttpRequest::post("/vars")
+                .header("X-Agent-Token", "tok123")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, 403);
+
+        // 写模式下 POST /vars 必须返回 410 Gone (BUG-022)
+        let (wctx, _wdir) = test_ctx(true, "tok123");
+        wctx.states
+            .write()
+            .await
+            .insert("r1".into(), Arc::new(Mutex::new(RoomState::new("r1"))));
+        let wrouter = build_router(wctx);
+        let (s, _) = call(
+            &wrouter,
+            HttpRequest::post("/vars")
+                .header("X-Agent-Token", "tok123")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, 410);
+
+        // POST /emptyrestart 正常落盘
+        let (s, v) = call(
+            &wrouter,
+            HttpRequest::post("/emptyrestart")
+                .header("X-Agent-Token", "tok123")
+                .body(Body::from(r#"{"enabled":false}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert_eq!(v["enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn auto_cert_generates_valid_tls_and_fingerprint() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let res = load_or_generate_tls(None, None, Some(dir.path()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.1.split(':').count(), 32);
+        assert!(dir.path().join("cert.pem").is_file());
+        assert!(dir.path().join("key.pem").is_file());
+    }
+}
