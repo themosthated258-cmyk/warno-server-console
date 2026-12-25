@@ -1,0 +1,533 @@
+//! `warno` 唯一服务端纯静态单文件入口：分发合一、运行多进程彻底隔离。
+//! 子命令：`web` / `agent` (`serve`) / `watchdog` / `probe` / `init-admin` / `doctor` / `install-service` / `run`。
+//! 支持 BusyBox `argv[0]` 自动识别（软链/改名为 `warno-agent` 或 `warno-web`）。
+
+use clap::{Args, Parser, Subcommand};
+use serde_json::json;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command as AsyncCommand;
+use warno_agent::{ProbeArgs, ServeArgs, WatchdogArgs};
+use warno_core::crypto::{cert_der_sha256_fingerprint, pem_cert_to_der};
+use warno_web::db::AuthDB;
+use warno_web::{WEB_VERSION, WebConfig, run_init_admin, run_web};
+
+#[derive(Parser)]
+#[command(
+    name = "warno",
+    version = WEB_VERSION,
+    about = "WARNO 统一服务端纯静态单文件（web / agent / watchdog / probe / init-admin / doctor / install-service / run）"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// 启动网页控制台后端（内置 Vue 3 + 28 个 API + SSE + SQLite）
+    Web(WebArgs),
+    /// 启动节点采集器（Logs + RCON + 卡组保安 + HTTPS）
+    #[command(alias = "serve")]
+    Agent(ServeArgs),
+    /// 启动看门狗（默认 ALERT_ONLY=1，直读 /proc/net/tcp 防误杀）
+    Watchdog(WatchdogArgs),
+    /// 纯只读容器体检与 6 类配置误区排雷
+    Probe(ProbeArgs),
+    /// 初始化或重置超级管理员账号
+    InitAdmin(InitAdminArgs),
+    /// 一站式全身检查（容器体检 + 数据库完整性 + 证书指纹 + 本机端口探测）
+    Doctor(DoctorArgs),
+    /// 生成彼此独立的 systemd 服务单元（支持 --dry-run 预览）
+    InstallService(InstallServiceArgs),
+    /// 保姆模式：以彼此独立的操作系统子进程运行多角色，谁崩只重启谁
+    Run(RunArgs),
+}
+
+#[derive(Args)]
+struct WebArgs {
+    #[arg(long, default_value = "config.json")]
+    config: PathBuf,
+    #[arg(long, default_value = "127.0.0.1")]
+    bind: String,
+    #[arg(long, default_value_t = 8765)]
+    port: u16,
+    #[arg(long, default_value_t = 0.5)]
+    interval: f64,
+    #[arg(long)]
+    demo: bool,
+    #[arg(long)]
+    db: Option<PathBuf>,
+    #[arg(long)]
+    secure_cookie: bool,
+    #[arg(long, default_value = "cloudflare")]
+    trust_proxy: String,
+    #[arg(long, default_value = "")]
+    image_base_url: String,
+    #[arg(long, default_value = ".")]
+    data_root: PathBuf,
+    #[arg(long)]
+    static_dir: Option<PathBuf>,
+    #[arg(long)]
+    images_dir: Option<PathBuf>,
+    #[arg(long, env = "DATA_FEED_URL", default_value = "")]
+    data_feed_url: String,
+    #[arg(long)]
+    cert: Option<PathBuf>,
+    #[arg(long)]
+    key: Option<PathBuf>,
+    #[arg(long)]
+    auto_cert: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct InitAdminArgs {
+    #[arg(long, default_value = "data/warno_web.db")]
+    db: PathBuf,
+    #[arg(long, default_value = "")]
+    user: String,
+    #[arg(long, default_value = "")]
+    name: String,
+    #[arg(long)]
+    reset: bool,
+    /// 非交互脚本用（可选，未传则交互输入两次）
+    #[arg(long)]
+    password: Option<String>,
+}
+
+#[derive(Args)]
+struct DoctorArgs {
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    db: Option<PathBuf>,
+    #[arg(long)]
+    cert: Option<PathBuf>,
+    #[arg(long, default_value_t = 8765)]
+    web_port: u16,
+    #[arg(long, default_value_t = 27960)]
+    agent_port: u16,
+}
+
+#[derive(Args)]
+struct InstallServiceArgs {
+    /// 逗号分隔的角色列表：web,agent,watchdog
+    #[arg(long, default_value = "agent,watchdog")]
+    roles: String,
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long, default_value = "/usr/local/bin/warno")]
+    bin_path: String,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// 逗号分隔的独立子进程角色：web,agent,watchdog
+    #[arg(long, default_value = "web,agent,watchdog")]
+    roles: String,
+    /// 传递给 `warno web` 的额外参数字符串
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
+    web_args: String,
+    /// 传递给 `warno agent` 的额外参数字符串
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
+    agent_args: String,
+    /// 传递给 `warno watchdog` 的额外参数字符串
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
+    watchdog_args: String,
+}
+
+/// 按 `argv[0]`（BusyBox 式软链）与老参数自动补全子命令。
+fn normalize_cli_args(mut args: Vec<String>) -> Vec<String> {
+    if args.len() >= 2 {
+        let first = &args[1];
+        if matches!(first.as_str(), "-h" | "--help" | "-V" | "--version") {
+            return args;
+        }
+        let known = [
+            "web",
+            "agent",
+            "serve",
+            "watchdog",
+            "probe",
+            "init-admin",
+            "doctor",
+            "install-service",
+            "run",
+        ];
+        if known.contains(&first.as_str()) {
+            return args;
+        }
+    }
+
+    let stem = args
+        .first()
+        .and_then(|p| Path::new(p).file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let inferred = if stem.contains("agent") {
+        Some("agent")
+    } else if stem.contains("watchdog") {
+        Some("watchdog")
+    } else if stem.contains("probe") {
+        Some("probe")
+    } else if stem.contains("web") {
+        Some("web")
+    } else if args.get(1).is_some_and(|a| {
+        matches!(
+            a.as_str(),
+            "--auto" | "--container" | "--replay" | "--allow-write"
+        )
+    }) {
+        Some("agent")
+    } else {
+        None
+    };
+
+    if let Some(sub) = inferred {
+        args.insert(1, sub.to_string());
+    }
+    args
+}
+
+#[tokio::main]
+async fn main() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let cli = Cli::parse_from(normalize_cli_args(std::env::args().collect()));
+    let code = match cli.command {
+        Commands::Web(a) => {
+            run_web(WebConfig {
+                config_path: a.config,
+                bind: a.bind,
+                port: a.port,
+                interval: a.interval,
+                demo: a.demo,
+                db_path: a.db,
+                secure_cookie: a.secure_cookie,
+                trust_proxy: a.trust_proxy,
+                image_base_url: a.image_base_url,
+                data_root: a.data_root,
+                static_dir: a.static_dir,
+                images_dir: a.images_dir,
+                data_feed_url: a.data_feed_url,
+                cert: a.cert,
+                key: a.key,
+                auto_cert: a.auto_cert,
+            })
+            .await
+        }
+        Commands::Agent(a) => warno_agent::run_serve(a).await,
+        Commands::Watchdog(a) => {
+            warno_agent::run_watchdog(a).await;
+            0
+        }
+        Commands::Probe(a) => {
+            warno_agent::run_probe(a).await;
+            0
+        }
+        Commands::InitAdmin(a) => {
+            run_init_admin(&a.db, &a.user, &a.name, a.reset, a.password.as_deref())
+        }
+        Commands::Doctor(a) => run_doctor(a).await,
+        Commands::InstallService(a) => run_install_service(a),
+        Commands::Run(a) => run_supervisor(a).await,
+    };
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+async fn check_tcp_open(port: u16) -> bool {
+    let addr = format!("127.0.0.1:{port}");
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(600),
+            tokio::net::TcpStream::connect(&addr)
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+async fn run_doctor(args: DoctorArgs) -> i32 {
+    let web_listening = check_tcp_open(args.web_port).await;
+    let agent_listening = check_tcp_open(args.agent_port).await;
+
+    let db_status = if let Some(ref p) = args.db {
+        match AuthDB::open(p) {
+            Ok(db) => match db.integrity_check() {
+                Ok(res) => {
+                    json!({ "ok": res == "ok", "integrity": res, "tables": db.list_tables().unwrap_or_default() })
+                }
+                Err(e) => json!({ "ok": false, "error": e }),
+            },
+            Err(e) => json!({ "ok": false, "error": e }),
+        }
+    } else {
+        json!({ "checked": false })
+    };
+
+    let cert_status = if let Some(ref p) = args.cert {
+        match fs::read_to_string(p).and_then(|s| {
+            pem_cert_to_der(&s)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+        }) {
+            Ok(der) => json!({ "ok": true, "fingerprint": cert_der_sha256_fingerprint(&der) }),
+            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        }
+    } else {
+        json!({ "checked": false })
+    };
+
+    let report = json!({
+        "ok": true,
+        "version": WEB_VERSION,
+        "agent_version": warno_agent::state::AGENT_VERSION,
+        "ports": {
+            "web": { "port": args.web_port, "listening": web_listening },
+            "agent": { "port": args.agent_port, "listening": agent_listening },
+        },
+        "database": db_status,
+        "certificate": cert_status,
+    });
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
+    } else {
+        println!("WARNO Doctor 自检 (version {WEB_VERSION})");
+        println!(
+            "  - 网页端口 {} : {}",
+            args.web_port,
+            if web_listening {
+                "监听中"
+            } else {
+                "未启动"
+            }
+        );
+        println!(
+            "  - 节点端口 {} : {}",
+            args.agent_port,
+            if agent_listening {
+                "监听中"
+            } else {
+                "未启动"
+            }
+        );
+        if args.db.is_some() {
+            println!("  - 数据库校验  : {}", db_status);
+        }
+        if args.cert.is_some() {
+            println!("  - TLS 证书    : {}", cert_status);
+        }
+    }
+    0
+}
+
+fn render_systemd_unit(role: &str, bin_path: &str) -> Option<(String, String)> {
+    let (name, desc, exec, mem_max) = match role {
+        "web" => (
+            "warno-web.service",
+            "WARNO Web Console (isolated)",
+            format!(
+                "{bin_path} web --config /etc/warno/config.json --db /var/lib/warno/warno_web.db"
+            ),
+            "512M",
+        ),
+        "agent" => (
+            "warno-agent.service",
+            "WARNO Node Agent (isolated)",
+            format!("{bin_path} agent --auto --allow-write --meta-dir /etc/warno"),
+            "256M",
+        ),
+        "watchdog" => (
+            "warno-watchdog.service",
+            "WARNO Watchdog (isolated, ALERT_ONLY=1 default)",
+            format!("{bin_path} watchdog"),
+            "128M",
+        ),
+        _ => return None,
+    };
+    let content = format!(
+        "[Unit]\nDescription={desc}\nAfter=network-online.target\nWants=network-online.target\n\n\
+         [Service]\nType=simple\nExecStart={exec}\nRestart=always\nRestartSec=2\n\
+         MemoryMax={mem_max}\nNoNewPrivileges=true\n\n\
+         [Install]\nWantedBy=multi-user.target\n"
+    );
+    Some((name.to_string(), content))
+}
+
+fn run_install_service(args: InstallServiceArgs) -> i32 {
+    let roles: Vec<String> = args
+        .roles
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if roles.is_empty() {
+        eprintln!("错误：--roles 不能为空");
+        return 2;
+    }
+    let out_dir = args
+        .output_dir
+        .unwrap_or_else(|| PathBuf::from("/etc/systemd/system"));
+    for role in roles {
+        let Some((fname, content)) = render_systemd_unit(&role, &args.bin_path) else {
+            eprintln!("错误：未知角色 {role}（支持 web / agent / watchdog）");
+            return 2;
+        };
+        if args.dry_run {
+            println!("===== {} =====\n{content}", out_dir.join(&fname).display());
+        } else {
+            if let Err(e) = fs::create_dir_all(&out_dir) {
+                eprintln!("创建目录失败: {e}");
+                return 1;
+            }
+            let target = out_dir.join(&fname);
+            if let Err(e) = fs::write(&target, content) {
+                eprintln!("写入 {} 失败: {e}", target.display());
+                return 1;
+            }
+            println!("已生成 {}", target.display());
+        }
+    }
+    0
+}
+
+fn split_shell_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// 保姆模式：把每个角色作为独立操作系统子进程拉起，崩哪个只重启哪个，绝不连坐。
+async fn run_supervisor(args: RunArgs) -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[run] 获取自身路径失败: {e}");
+            return 1;
+        }
+    };
+    let roles: Vec<String> = args
+        .roles
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if roles.is_empty() {
+        eprintln!("错误：--roles 不能为空");
+        return 2;
+    }
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut handles = Vec::new();
+
+    for role in roles {
+        let extra = match role.as_str() {
+            "web" => split_shell_args(&args.web_args),
+            "agent" => split_shell_args(&args.agent_args),
+            "watchdog" => split_shell_args(&args.watchdog_args),
+            other => {
+                eprintln!("错误：未知角色 {other}（支持 web / agent / watchdog）");
+                return 2;
+            }
+        };
+        let exe_c = exe.clone();
+        let mut rx = stop_rx.clone();
+        handles.push(tokio::spawn(async move {
+            let mut backoff_s = 1u64;
+            loop {
+                if *rx.borrow() {
+                    break;
+                }
+                let mut cmd = AsyncCommand::new(&exe_c);
+                cmd.arg(&role)
+                    .args(&extra)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("[run:{role}] 启动失败: {e}");
+                        tokio::select! {
+                            _ = rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_s)) => {}
+                        }
+                        backoff_s = (backoff_s * 2).min(5);
+                        continue;
+                    }
+                };
+                if let Some(pid) = child.id() {
+                    println!("[run:{role}] 已启动独立子进程 pid={pid}");
+                }
+                tokio::select! {
+                    _ = rx.changed() => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        println!("[run:{role}] 已停止");
+                        break;
+                    }
+                    status = child.wait() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                        eprintln!("[run:{role}] 子进程退出 ({status:?})，{backoff_s}s 后仅重启该角色");
+                        tokio::select! {
+                            _ = rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_s)) => {}
+                        }
+                        backoff_s = (backoff_s * 2).min(5);
+                    }
+                }
+            }
+        }));
+    }
+
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("sigterm");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+
+    let _ = stop_tx.send(true);
+    for h in handles {
+        let _ = h.await;
+    }
+    0
+}

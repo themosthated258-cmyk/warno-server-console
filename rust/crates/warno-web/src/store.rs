@@ -1,0 +1,964 @@
+//! 房间状态聚合、5000 条环形事件队列、多节点独立轮询与密码跨通道同步（对齐 `web/warno_web.py`）。
+
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::sync::Notify;
+use warno_core::deck::DeckEngine;
+
+use crate::agent_client::{AgentClient, DEFAULT_AGENT_TIMEOUT_S};
+use crate::db::{AuthDB, now_epoch, room_in_scope};
+
+pub const RING_SIZE: usize = 5000;
+pub const MIN_AGENT_VERSION: &str = "0.1.0";
+pub const REC_AGENT_VERSION: &str = "0.2.4";
+
+#[derive(Debug, Clone)]
+pub struct SiteConfig {
+    pub site_id: String,
+    pub group_name: String,
+    pub client: AgentClient,
+}
+
+pub fn load_config_sites(config_path: &Path) -> Result<Vec<SiteConfig>, String> {
+    let raw = std::fs::read_to_string(config_path)
+        .map_err(|e| format!("读取配置文件失败 ({}): {e}", config_path.display()))?;
+    let val: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("解析配置文件 JSON 失败: {e}"))?;
+    let groups = val
+        .get("groups")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut sites = Vec::new();
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+
+    for group in groups {
+        let gname = group
+            .get("name")
+            .or_else(|| group.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let servers = group
+            .get("servers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for srv in servers {
+            let url = srv
+                .get("agent_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if url.is_empty() {
+                continue;
+            }
+            let token = srv.get("agent_token").and_then(Value::as_str).unwrap_or("");
+            let fp = srv
+                .get("agent_fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let base_name = srv
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .or_else(|| {
+                    srv.get("id").and_then(|v| {
+                        v.as_str()
+                            .map(|s| s.trim().to_string())
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                })
+                .unwrap_or_else(|| url.to_string());
+
+            let cnt = name_counts.entry(base_name.clone()).or_insert(0);
+            *cnt += 1;
+            let site_id = if *cnt == 1 {
+                base_name
+            } else {
+                format!("{base_name}#{cnt}")
+            };
+
+            let client = AgentClient::new(url, token, fp, DEFAULT_AGENT_TIMEOUT_S)?;
+            sites.push(SiteConfig {
+                site_id,
+                group_name: gname.clone(),
+                client,
+            });
+        }
+    }
+    Ok(sites)
+}
+
+fn parse_ver_tuple(v: &str) -> (u32, u32, u32) {
+    let mut parts = v
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+pub fn agent_version_warning(ver: &str) -> String {
+    if ver.trim().is_empty() {
+        return String::new();
+    }
+    let cur = parse_ver_tuple(ver);
+    if cur < parse_ver_tuple(MIN_AGENT_VERSION) {
+        format!("过旧（当前 {ver}，最低需要 {MIN_AGENT_VERSION}）")
+    } else if cur < parse_ver_tuple(REC_AGENT_VERSION) {
+        format!("推荐升级（当前 {ver}，推荐 {REC_AGENT_VERSION}+）")
+    } else {
+        String::new()
+    }
+}
+
+/// 剥离敏感字段（`ip`/`deck`/`steam64`/`password_plain`），保留 `password_set` 与脱敏 `settings.Password`。
+pub fn project_room(room: &Value) -> Value {
+    let mut out = match room {
+        Value::Object(m) => m.clone(),
+        other => return other.clone(),
+    };
+    let pw_plain = out
+        .get("password_plain")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut pw_set = out
+        .get("password_set")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || !pw_plain.is_empty();
+    out.remove("password_plain");
+
+    if let Some(Value::Object(srv)) = out.get_mut("server") {
+        let spw = srv
+            .get("password_plain")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !spw.is_empty() || srv.get("password_set").and_then(Value::as_bool) == Some(true) {
+            pw_set = true;
+        }
+        srv.remove("password_plain");
+        srv.insert("password_set".to_string(), Value::Bool(pw_set));
+        if let Some(Value::Object(settings)) = srv.get_mut("settings") {
+            let has_val = settings
+                .get("Password")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                || pw_set;
+            if settings.contains_key("Password") || pw_set {
+                settings.insert(
+                    "Password".to_string(),
+                    Value::String(if has_val { "已设置" } else { "" }.to_string()),
+                );
+            }
+        }
+    }
+    if let Some(Value::Object(settings)) = out.get_mut("settings") {
+        let has_val = settings
+            .get("Password")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+            || pw_set;
+        if settings.contains_key("Password") || pw_set {
+            settings.insert(
+                "Password".to_string(),
+                Value::String(if has_val { "已设置" } else { "" }.to_string()),
+            );
+        }
+    }
+    out.insert("password_set".to_string(), Value::Bool(pw_set));
+
+    for list_key in ["online_players", "players", "recent_players"] {
+        if let Some(Value::Array(arr)) = out.get_mut(list_key) {
+            for p in arr.iter_mut() {
+                if let Value::Object(pm) = p {
+                    pm.remove("ip");
+                    pm.remove("deck");
+                    pm.remove("steam64");
+                }
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+#[derive(Clone, Default)]
+pub struct SiteSnapshot {
+    pub site_id: String,
+    pub ok: bool,
+    pub error: String,
+    pub agent_version: String,
+    pub version_warning: String,
+    pub last_ok_at: Option<f64>,
+    pub rooms: HashMap<String, Value>,
+    pub deckguard_config: HashMap<String, Value>,
+    pub boot_counts: HashMap<String, u64>,
+}
+
+struct StoreInner {
+    seq: u64,
+    events: VecDeque<Value>,
+    sites: HashMap<String, SiteSnapshot>,
+    room_passwords: HashMap<String, String>,
+    data_version: String,
+    updated_at: f64,
+    expected_sites: HashSet<String>,
+    migrated_bare_kv: bool,
+    /// canonical `site/container` -> (site_id, bare_container, client)
+    room_clients: HashMap<String, (String, String, AgentClient)>,
+    /// bare_container -> (site_id, client) — 仅当全局唯一时填入
+    bare_clients: HashMap<String, (String, AgentClient)>,
+    bare_conflict: HashSet<String>,
+}
+
+pub struct Store {
+    inner: RwLock<StoreInner>,
+    pub notify: Arc<Notify>,
+    pub site_pokes: HashMap<String, Arc<Notify>>,
+    pub sites_list: Vec<SiteConfig>,
+}
+
+impl Store {
+    pub fn new(sites: Vec<SiteConfig>, data_version: String) -> Self {
+        let expected_sites: HashSet<String> = sites.iter().map(|s| s.site_id.clone()).collect();
+        let mut site_pokes = HashMap::new();
+        let mut sites_map = HashMap::new();
+        for s in &sites {
+            site_pokes.insert(s.site_id.clone(), Arc::new(Notify::new()));
+            sites_map.insert(
+                s.site_id.clone(),
+                SiteSnapshot {
+                    site_id: s.site_id.clone(),
+                    ok: false,
+                    error: "等待首次拉取".to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        Self {
+            inner: RwLock::new(StoreInner {
+                seq: 0,
+                events: VecDeque::with_capacity(RING_SIZE),
+                sites: sites_map,
+                room_passwords: HashMap::new(),
+                data_version,
+                updated_at: now_epoch(),
+                expected_sites,
+                migrated_bare_kv: false,
+                room_clients: HashMap::new(),
+                bare_clients: HashMap::new(),
+                bare_conflict: HashSet::new(),
+            }),
+            notify: Arc::new(Notify::new()),
+            site_pokes,
+            sites_list: sites,
+        }
+    }
+
+    pub fn load_persisted_passwords(&self, db: &AuthDB) {
+        let saved = db.get_room_kv_all("Password");
+        let mut g = self.inner.write().expect("store write");
+        for (k, v) in saved {
+            if !v.is_empty() {
+                g.room_passwords.insert(k, v);
+            }
+        }
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.inner.read().expect("store read").seq
+    }
+
+    pub fn data_version(&self) -> String {
+        self.inner.read().expect("store read").data_version.clone()
+    }
+
+    pub fn set_data_version(&self, ver: String) {
+        {
+            let mut g = self.inner.write().expect("store write");
+            g.data_version = ver.clone();
+            g.updated_at = now_epoch();
+        }
+        self.push_event(json!({
+            "kind": "data_version",
+            "data_version": ver,
+        }));
+    }
+
+    pub fn site_ids(&self) -> Vec<String> {
+        self.sites_list.iter().map(|s| s.site_id.clone()).collect()
+    }
+
+    pub fn has_site(&self, seg: &str) -> bool {
+        self.inner
+            .read()
+            .expect("store read")
+            .sites
+            .contains_key(seg)
+    }
+
+    pub fn poke_room(&self, room: &str) {
+        if let Some((site, _)) = room.split_once('/')
+            && let Some(n) = self.site_pokes.get(site)
+        {
+            n.notify_one();
+            return;
+        }
+        if let Some((site, _)) = self
+            .inner
+            .read()
+            .expect("store read")
+            .bare_clients
+            .get(room)
+            && let Some(n) = self.site_pokes.get(site)
+        {
+            n.notify_one();
+        }
+    }
+
+    pub fn resolve_room_client(&self, room: &str) -> Option<(String, String, AgentClient)> {
+        let g = self.inner.read().expect("store read");
+        if let Some(entry) = g.room_clients.get(room) {
+            return Some(entry.clone());
+        }
+        if room.contains('/') {
+            return None;
+        }
+        if g.bare_conflict.contains(room) {
+            return None;
+        }
+        g.bare_clients
+            .get(room)
+            .map(|(site, cli)| (format!("{site}/{room}"), room.to_string(), cli.clone()))
+    }
+
+    pub fn all_canonical_rooms(&self) -> Vec<String> {
+        let g = self.inner.read().expect("store read");
+        let mut out: Vec<String> = g.room_clients.keys().cloned().collect();
+        out.sort();
+        out
+    }
+
+    pub fn set_room_password(&self, room: &str, pw: &str, db: Option<&AuthDB>) {
+        let canonical = self
+            .resolve_room_client(room)
+            .map(|(c, _, _)| c)
+            .unwrap_or_else(|| room.to_string());
+        let mut changed = false;
+        {
+            let mut g = self.inner.write().expect("store write");
+            let prev = g
+                .room_passwords
+                .get(&canonical)
+                .cloned()
+                .unwrap_or_default();
+            if prev != pw {
+                changed = true;
+                if pw.is_empty() {
+                    g.room_passwords.remove(&canonical);
+                    g.room_passwords.remove(room);
+                } else {
+                    g.room_passwords.insert(canonical.clone(), pw.to_string());
+                }
+            }
+        }
+        if let Some(d) = db {
+            if pw.is_empty() {
+                d.delete_room_kv(&canonical, "Password");
+                if canonical != room {
+                    d.delete_room_kv(room, "Password");
+                }
+            } else {
+                d.set_room_kv(&canonical, "Password", pw);
+            }
+        }
+        if changed {
+            let (site, bare) = canonical
+                .split_once('/')
+                .map(|(s, b)| (s.to_string(), b.to_string()))
+                .unwrap_or_else(|| (String::new(), canonical.clone()));
+            self.push_event(json!({
+                "kind": "room_password",
+                "site": site,
+                "room": bare,
+                "room_id": canonical,
+                "password": pw,
+            }));
+        }
+    }
+
+    pub fn room_passwords_for(&self, allowed_rooms: Option<&[String]>) -> Map<String, Value> {
+        let g = self.inner.read().expect("store read");
+        let mut out = Map::new();
+        for (k, v) in &g.room_passwords {
+            if let Some(allowed) = allowed_rooms
+                && !room_in_scope(k, allowed)
+            {
+                continue;
+            }
+            out.insert(k.clone(), Value::String(v.clone()));
+        }
+        out
+    }
+
+    pub fn push_event(&self, mut ev: Value) -> u64 {
+        let seq = {
+            let mut g = self.inner.write().expect("store write");
+            g.seq += 1;
+            let seq = g.seq;
+            if let Value::Object(ref mut m) = ev {
+                m.insert("seq".to_string(), json!(seq));
+                m.entry("at".to_string())
+                    .or_insert_with(|| json!(now_epoch()));
+            }
+            if g.events.len() >= RING_SIZE {
+                g.events.pop_front();
+            }
+            g.events.push_back(ev);
+            g.updated_at = now_epoch();
+            seq
+        };
+        self.notify.notify_waiters();
+        seq
+    }
+
+    pub fn apply_site_failure(&self, site_id: &str, err: String) {
+        let status_changed = {
+            let mut g = self.inner.write().expect("store write");
+            let entry = g.sites.entry(site_id.to_string()).or_default();
+            entry.site_id = site_id.to_string();
+            let was_ok = entry.ok;
+            entry.ok = false;
+            entry.error = err.clone();
+            g.updated_at = now_epoch();
+            was_ok
+        };
+        if status_changed {
+            self.push_event(json!({
+                "kind": "site_status",
+                "site": site_id,
+                "ok": false,
+                "error": err,
+            }));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_site_success(
+        &self,
+        site_id: &str,
+        client: &AgentClient,
+        agent_version: String,
+        new_rooms: HashMap<String, Value>,
+        guard_cfg: HashMap<String, Value>,
+        deck_engine: Option<&DeckEngine>,
+        db: Option<&AuthDB>,
+    ) {
+        let mut events_to_emit = Vec::new();
+        let mut pw_updates: Vec<(String, String)> = Vec::new();
+        let now = now_epoch();
+
+        {
+            let mut g = self.inner.write().expect("store write");
+            let prev_ok = g.sites.get(site_id).is_some_and(|s| s.ok);
+            let prev_rooms = g
+                .sites
+                .get(site_id)
+                .map(|s| s.rooms.clone())
+                .unwrap_or_default();
+            let prev_boots = g
+                .sites
+                .get(site_id)
+                .map(|s| s.boot_counts.clone())
+                .unwrap_or_default();
+
+            let mut enriched_rooms = HashMap::new();
+            let mut new_boots = HashMap::new();
+            for (cname, mut rdata) in new_rooms {
+                let canon_id = format!("{site_id}/{cname}");
+                // 卡组字段回填（不重过滤 agent 已给出的 online_players）
+                let banned_ids: HashSet<u32> = guard_cfg
+                    .get(&cname)
+                    .filter(|c| c.get("enabled").and_then(Value::as_bool) == Some(true))
+                    .and_then(|c| c.get("banned").and_then(Value::as_array))
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.get("id").and_then(Value::as_u64).map(|n| n as u32))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if let Some(eng) = deck_engine
+                    && let Some(Value::Array(players)) = rdata.get_mut("online_players")
+                {
+                    for p in players.iter_mut() {
+                        if let Value::Object(pm) = p {
+                            let code = pm
+                                .get("deck")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let need_div = pm.get("division").is_none_or(Value::is_null);
+                            let need_coal = pm.get("coalition").is_none_or(Value::is_null);
+                            if !code.is_empty()
+                                && (!banned_ids.is_empty() || need_div || need_coal)
+                                && let Ok(dec) = eng.decode_deck(&code, &banned_ids)
+                            {
+                                if need_div {
+                                    pm.insert("division".to_string(), json!(dec.division));
+                                }
+                                if need_coal && dec.modded == 0 && matches!(dec.coal, Some(0 | 1)) {
+                                    pm.insert("coalition".to_string(), json!(dec.coal));
+                                }
+                                if !banned_ids.is_empty() {
+                                    pm.insert("hits".to_string(), json!(dec.hits));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 跨通道密码同步（只认 password_plain，boot_count 变化时覆盖或清空）
+                let boot_cnt = rdata
+                    .get("server")
+                    .and_then(|s| s.get("boot_count"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                new_boots.insert(cname.clone(), boot_cnt);
+                let pw_plain = rdata
+                    .get("server")
+                    .and_then(|s| s.get("password_plain"))
+                    .and_then(Value::as_str)
+                    .or_else(|| rdata.get("password_plain").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_string();
+                let prev_boot = prev_boots.get(&cname).copied().unwrap_or(boot_cnt);
+                if !pw_plain.is_empty() {
+                    let prev_pw = g.room_passwords.get(&canon_id).cloned().unwrap_or_default();
+                    if prev_pw != pw_plain {
+                        g.room_passwords.insert(canon_id.clone(), pw_plain.clone());
+                        pw_updates.push((canon_id.clone(), pw_plain.clone()));
+                        events_to_emit.push(json!({
+                            "kind": "room_password",
+                            "site": site_id,
+                            "room": cname,
+                            "room_id": canon_id,
+                            "password": pw_plain,
+                        }));
+                    }
+                } else if boot_cnt > prev_boot && g.room_passwords.remove(&canon_id).is_some() {
+                    pw_updates.push((canon_id.clone(), String::new()));
+                    events_to_emit.push(json!({
+                        "kind": "room_password",
+                        "site": site_id,
+                        "room": cname,
+                        "room_id": canon_id,
+                        "password": "",
+                    }));
+                }
+
+                let projected = project_room(&rdata);
+                let prev_proj = prev_rooms.get(&cname);
+                if prev_proj != Some(&projected) {
+                    events_to_emit.push(json!({
+                        "kind": "room_upsert",
+                        "site": site_id,
+                        "room": cname,
+                        "room_id": canon_id,
+                        "data": projected,
+                    }));
+                }
+                enriched_rooms.insert(cname, projected);
+            }
+
+            // 删除已消失的房间
+            for old_name in prev_rooms.keys() {
+                if !enriched_rooms.contains_key(old_name) {
+                    events_to_emit.push(json!({
+                        "kind": "room_remove",
+                        "site": site_id,
+                        "room": old_name,
+                        "room_id": format!("{site_id}/{old_name}"),
+                    }));
+                }
+            }
+
+            if !prev_ok {
+                events_to_emit.push(json!({
+                    "kind": "site_status",
+                    "site": site_id,
+                    "ok": true,
+                    "agent_version": agent_version,
+                }));
+            }
+
+            let entry = g.sites.entry(site_id.to_string()).or_default();
+            entry.site_id = site_id.to_string();
+            entry.ok = true;
+            entry.error.clear();
+            entry.version_warning = agent_version_warning(&agent_version);
+            entry.agent_version = agent_version;
+            entry.last_ok_at = Some(now);
+            entry.rooms = enriched_rooms;
+            entry.deckguard_config = guard_cfg;
+            entry.boot_counts = new_boots;
+            g.updated_at = now;
+
+            // 重建 room_clients / bare_clients 路由表（冲突名进 bare_conflict）
+            g.room_clients.retain(|_, (s, _, _)| s != site_id);
+            let room_keys: Vec<String> = g.sites[site_id].rooms.keys().cloned().collect();
+            for cname in room_keys {
+                g.room_clients.insert(
+                    format!("{site_id}/{cname}"),
+                    (site_id.to_string(), cname, client.clone()),
+                );
+            }
+            let mut bare_seen: HashMap<String, Vec<(String, AgentClient)>> = HashMap::new();
+            for (s, b, c) in g.room_clients.values() {
+                bare_seen
+                    .entry(b.clone())
+                    .or_default()
+                    .push((s.clone(), c.clone()));
+            }
+            g.bare_clients.clear();
+            g.bare_conflict.clear();
+            for (b, list) in bare_seen {
+                if list.len() == 1 {
+                    let (s, c) = list.into_iter().next().expect("len 1");
+                    g.bare_clients.insert(b, (s, c));
+                } else {
+                    g.bare_conflict.insert(b);
+                }
+            }
+
+            // BUG-039: 所有 expected_sites 均报告过一次后，安全迁移无歧义的旧裸 room_kv 密码
+            if !g.migrated_bare_kv
+                && g.expected_sites
+                    .iter()
+                    .all(|sid| g.sites.get(sid).is_some_and(|s| s.last_ok_at.is_some()))
+            {
+                g.migrated_bare_kv = true;
+                let bare_keys: Vec<String> = g
+                    .room_passwords
+                    .keys()
+                    .filter(|k| !k.contains('/'))
+                    .cloned()
+                    .collect();
+                for bk in bare_keys {
+                    if let Some((sid, _)) = g.bare_clients.get(&bk).cloned()
+                        && let Some(val) = g.room_passwords.remove(&bk)
+                    {
+                        let canon = format!("{sid}/{bk}");
+                        g.room_passwords.entry(canon.clone()).or_insert_with(|| {
+                            pw_updates.push((canon.clone(), val.clone()));
+                            val
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(d) = db {
+            for (canon, pw) in pw_updates {
+                if pw.is_empty() {
+                    d.delete_room_kv(&canon, "Password");
+                } else {
+                    d.set_room_kv(&canon, "Password", &pw);
+                }
+            }
+        }
+
+        for ev in events_to_emit {
+            self.push_event(ev);
+        }
+    }
+
+    pub fn snapshot_for(&self, allowed_rooms: Option<&[String]>) -> Value {
+        let g = self.inner.read().expect("store read");
+        let mut sites_out = Map::new();
+        for (sid, s) in &g.sites {
+            let mut rooms_out = Map::new();
+            for (cname, rdata) in &s.rooms {
+                let canon_id = format!("{sid}/{cname}");
+                if let Some(allowed) = allowed_rooms
+                    && !room_in_scope(&canon_id, allowed)
+                {
+                    continue;
+                }
+                rooms_out.insert(cname.clone(), rdata.clone());
+            }
+            sites_out.insert(
+                sid.clone(),
+                json!({
+                    "site": sid,
+                    "ok": s.ok,
+                    "error": s.error,
+                    "agent_version": s.agent_version,
+                    "version_warning": s.version_warning,
+                    "last_ok_at": s.last_ok_at,
+                    "rooms": rooms_out,
+                    "deckguard": s.deckguard_config,
+                }),
+            );
+        }
+        let status = if g.sites.values().any(|s| s.ok) {
+            "ok"
+        } else {
+            "offline"
+        };
+        json!({
+            "seq": g.seq,
+            "sites": sites_out,
+            "status": status,
+            "updated_at": g.updated_at,
+            "data_version": g.data_version,
+        })
+    }
+
+    /// 原子读取 `(events, complete, locked_seq)`；`since > cur_seq` 或环形缓冲区已淘汰则返回 `complete=false`。
+    pub fn events_since(
+        &self,
+        since: u64,
+        allowed_rooms: Option<&[String]>,
+        can_rcon: bool,
+    ) -> (Vec<Value>, bool, u64) {
+        let g = self.inner.read().expect("store read");
+        let locked_seq = g.seq;
+        if since > locked_seq {
+            return (Vec::new(), false, locked_seq);
+        }
+        if let Some(oldest) = g
+            .events
+            .front()
+            .and_then(|e| e.get("seq"))
+            .and_then(Value::as_u64)
+            && since < oldest.saturating_sub(1)
+        {
+            return (Vec::new(), false, locked_seq);
+        }
+        let mut out = Vec::new();
+        for ev in &g.events {
+            let eseq = ev.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            if eseq <= since {
+                continue;
+            }
+            let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
+            if kind == "rcon_log" && !can_rcon {
+                continue;
+            }
+            if let Some(allowed) = allowed_rooms
+                && let Some(rid) = ev.get("room_id").and_then(Value::as_str)
+                && !rid.is_empty()
+                && !room_in_scope(rid, allowed)
+            {
+                continue;
+            }
+            out.push(ev.clone());
+        }
+        (out, true, locked_seq)
+    }
+
+    pub fn load_demo_data(&self) {
+        let mut rooms = HashMap::new();
+        rooms.insert(
+            "demo-room-1".to_string(),
+            json!({
+                "container": "demo-room-1",
+                "agent_version": "0.2.7",
+                "log_ok": true,
+                "container_running": true,
+                "server": {
+                    "map": "_2x2_Urban_01",
+                    "game_state": 0,
+                    "game_phase": "lobby",
+                    "game_phase_label": "等待玩家",
+                    "players_count": 2,
+                    "settings": { "ServerName": "WARNO Demo 演示房", "NbMaxPlayer": "4" },
+                    "rotation": ["_2x2_Urban_01"],
+                    "password_set": false,
+                    "boot_count": 1
+                },
+                "online_players": [
+                    { "id": "10001", "name": "DemoAlice", "level": 12, "ready": true, "online": true },
+                    { "id": "10002", "name": "DemoBob", "level": 8, "ready": false, "online": true }
+                ],
+                "online_count": 2
+            }),
+        );
+        let dummy_client =
+            AgentClient::new("http://127.0.0.1:27960", "", "", 2).expect("dummy client");
+        self.apply_site_success(
+            "DEMO",
+            &dummy_client,
+            "0.2.7".to_string(),
+            rooms,
+            HashMap::new(),
+            None,
+            None,
+        );
+    }
+}
+
+/// 为每台 VPS 节点启动完全独立的轮询任务（一台卡顿/掉线绝不影响其他节点）。
+pub fn spawn_site_pollers(
+    store: Arc<Store>,
+    interval_s: f64,
+    deck_engine: Arc<RwLock<DeckEngine>>,
+    db: Option<Arc<AuthDB>>,
+) {
+    let poll_dur = Duration::from_secs_f64(interval_s.clamp(0.2, 30.0));
+    for site in store.sites_list.clone() {
+        let store_c = store.clone();
+        let eng_c = deck_engine.clone();
+        let db_c = db.clone();
+        let poke = store
+            .site_pokes
+            .get(&site.site_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Notify::new()));
+        tokio::spawn(async move {
+            loop {
+                match fetch_site_once(&site.client).await {
+                    Ok((ver, rooms, guard_cfg)) => {
+                        let eng_guard = eng_c.read().expect("eng read");
+                        store_c.apply_site_success(
+                            &site.site_id,
+                            &site.client,
+                            ver,
+                            rooms,
+                            guard_cfg,
+                            Some(&eng_guard),
+                            db_c.as_deref(),
+                        );
+                    }
+                    Err(e) => {
+                        store_c.apply_site_failure(&site.site_id, e);
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(poll_dur) => {}
+                    _ = poke.notified() => {}
+                }
+            }
+        });
+    }
+}
+
+async fn fetch_site_once(
+    client: &AgentClient,
+) -> Result<(String, HashMap<String, Value>, HashMap<String, Value>), String> {
+    // 优先走批量 /states（单次请求拿到所有房间状态 + deckguard 配置）
+    if let Ok(val) = client.states(false).await
+        && val.get("ok").and_then(Value::as_bool) == Some(true)
+        && let Some(Value::Object(containers)) = val.get("containers")
+    {
+        let ver = val
+            .get("agent_version")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut rooms = HashMap::new();
+        for (k, v) in containers {
+            rooms.insert(k.clone(), v.clone());
+        }
+        let mut guard_cfg = HashMap::new();
+        if let Some(Value::Object(cfg)) = val.get("deckguard").and_then(|d| d.get("config")) {
+            for (k, v) in cfg {
+                guard_cfg.insert(k.clone(), v.clone());
+            }
+        }
+        return Ok((ver, rooms, guard_cfg));
+    }
+
+    // 兼容老节点：回退 /servers + /deckguard + 逐容器 /state
+    let srvs = client
+        .servers()
+        .await
+        .map_err(|e| format!("拉取 /servers 失败: {e}"))?;
+    let names: Vec<String> = srvs
+        .get("containers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut guard_cfg = HashMap::new();
+    if let Ok(dg) = client.deckguard().await
+        && let Some(Value::Object(cfg)) = dg.get("config")
+    {
+        for (k, v) in cfg {
+            guard_cfg.insert(k.clone(), v.clone());
+        }
+    }
+
+    let mut ver = String::new();
+    let mut rooms = HashMap::new();
+    for name in names {
+        if let Ok(st) = client.state(&name, false).await {
+            if ver.is_empty() {
+                ver = st
+                    .get("agent_version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+            }
+            rooms.insert(name, st);
+        }
+    }
+    Ok((ver, rooms, guard_cfg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_room_strips_secrets_and_pii() {
+        let raw = json!({
+            "container": "r1",
+            "password_plain": "supersecret",
+            "server": {
+                "password_plain": "supersecret",
+                "settings": { "Password": "supersecret", "ServerName": "Room1" }
+            },
+            "online_players": [
+                { "id": "1", "name": "Alice", "ip": "1.2.3.4", "deck": "Fh...", "steam64": "76561198" }
+            ]
+        });
+        let p = project_room(&raw);
+        assert!(p.get("password_plain").is_none());
+        assert!(p["server"].get("password_plain").is_none());
+        assert_eq!(p["password_set"], true);
+        assert_eq!(p["server"]["settings"]["Password"], "已设置");
+        assert!(p["online_players"][0].get("ip").is_none());
+        assert!(p["online_players"][0].get("deck").is_none());
+        assert!(p["online_players"][0].get("steam64").is_none());
+    }
+
+    #[test]
+    fn events_since_triggers_snapshot_on_future_cursor() {
+        let store = Store::new(Vec::new(), "r1".into());
+        store.push_event(json!({ "kind": "join", "room_id": "S1/r1" }));
+        let (evs, complete, seq) = store.events_since(999, None, true);
+        assert!(!complete);
+        assert!(evs.is_empty());
+        assert_eq!(seq, 1);
+    }
+}

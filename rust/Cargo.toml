@@ -4,6 +4,7 @@ members = [
     "crates/warno-core",
     "crates/warno-agent",
     "crates/warno-web",
+    "crates/warno-cli",
     "crates/warno-tools",
 ]
 
@@ -28,7 +29,7 @@ tokio = { version = "1", features = ["net", "io-util", "time", "sync", "rt", "rt
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 pem = "3"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
-hyper = { version = "1", features = ["http1", "server"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "server"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
@@ -37,6 +38,14 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pemfile = "2"
 clap = { version = "4", features = ["derive", "env"] }
 tempfile = "3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+flate2 = "1"
+brotli = "7"
+rustls-pki-types = "1"
+webpki-roots = "0.26"
+url = "2"
+futures-util = "0.3"
+tokio-stream = "0.1"
 
 [profile.release]
 lto = "thin"

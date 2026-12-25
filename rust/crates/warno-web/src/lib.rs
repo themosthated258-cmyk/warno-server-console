@@ -1,0 +1,12 @@
+//! `warno-web` 库入口：供统一单文件 `warno`（`warno-cli`）复用。
+
+pub mod agent_client;
+pub mod data_sync;
+pub mod db;
+pub mod ops;
+pub mod server;
+pub mod store;
+pub mod traffic;
+
+pub use db::run_init_admin;
+pub use server::{WEB_VERSION, WebConfig, run_web};

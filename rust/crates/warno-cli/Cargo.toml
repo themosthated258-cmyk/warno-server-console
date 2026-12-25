@@ -1,0 +1,17 @@
+[package]
+name = "warno-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "warno"
+path = "src/main.rs"
+
+[dependencies]
+warno-core = { path = "../warno-core" }
+warno-agent = { path = "../warno-agent" }
+warno-web = { path = "../warno-web" }
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+rustls.workspace = true
