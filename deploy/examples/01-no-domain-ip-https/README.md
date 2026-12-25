@@ -53,6 +53,8 @@ sudo nginx -t && sudo systemctl reload nginx
 
 > 请把上面 heredoc 中的 `<YOUR_PUBLIC_IP>` 替换为你的公网 IPv4（heredoc 用单引号 `'EOF'` 不会展开变量，需要你先手动替换后再执行，或先用编辑器写入文件）。
 
+> **避坑提示（Debian `nginx-light` 默认站点冲突）**：Debian 的 `nginx-light` 默认会同时加载 `/etc/nginx/conf.d/*.conf` 与 `/etc/nginx/sites-enabled/*`。动手前先检查 `ls -la /etc/nginx/sites-enabled/`，如存在占着 `default_server` 的旧站点（如 `default`），请先备份移除或确认不冲突，防止 ACME HTTP-01 验证撞到默认页报 `reader size limit exceeded`。
+
 ## 2. 安装 acme.sh
 
 使用 root 安装（安装到 `/root/.acme.sh`）：
@@ -62,7 +64,7 @@ curl -fsSL https://get.acme.sh | sudo sh -s email=<YOUR_EMAIL>
 sudo /root/.acme.sh/acme.sh --version
 ```
 
-如果已有旧版本，先升级到支持 `--certificate-profile shortlived` 的版本：
+如果已有旧版本，先升级到支持 `--cert-profile shortlived` 的版本（`--certificate-profile` 是等价别名）：
 
 ```bash
 sudo /root/.acme.sh/acme.sh --upgrade
@@ -73,7 +75,7 @@ sudo /root/.acme.sh/acme.sh --upgrade
 ```bash
 sudo /root/.acme.sh/acme.sh --issue \
   --server letsencrypt \
-  --certificate-profile shortlived \
+  --cert-profile shortlived \
   --days 3 \
   --keylength ec-384 \
   -d <YOUR_PUBLIC_IP> \
@@ -83,7 +85,7 @@ sudo /root/.acme.sh/acme.sh --issue \
 说明：
 
 - `--server letsencrypt` 指定 Let's Encrypt；
-- `--certificate-profile shortlived` + `--days 3`：IP 证书必须用 shortlived 配置，有效期约 160h，acme.sh 会在剩余约 3 天时安排续期；
+- `--cert-profile shortlived` + `--days 3`：IP 证书必须用 shortlived 配置，有效期约 160h，acme.sh 会在剩余约 3 天时安排续期（`--certificate-profile` 是等价别名，写法二选一即可）；
 - `--keylength ec-384`：EC-384；
 - 成功后会生成 `/root/.acme.sh/<YOUR_PUBLIC_IP>_ecc/` 目录。
 

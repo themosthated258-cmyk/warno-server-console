@@ -70,23 +70,18 @@ bantime = 1h
 
 ```ini
 [Definition]
-# WARNO Web 登录/改密失败过滤（Nginx combined 风格，含 $time_local 的 [dd/Mon/yyyy:HH:MM:SS +0800]）
-# 示例日志行（IP 为文档保留地址）：
-# 203.0.113.10 - - [24/Dec/2026:03:15:22 +0800] "POST /api/auth/login HTTP/1.1" 401 123 "-" "curl/8.0"
-#
-# 1) failregex 用 \[[^\]]+\] 匹配方括号时间；返回 401（认证失败）或 429（触发限流）
-failregex = ^<ADDR> - - \[[^\]]+\] "POST /api/auth/(?:login|change-password) HTTP/[0-9.]+" (?:401|429) 
+# WARNO Web 登录/改密失败过滤（Nginx combined 风格）
+# Fail2Ban 默认日期解析器会自动从 [dd/Mon/yyyy:HH:MM:SS +0800] 中剥离时间戳文本，留下空方括号 []
+failregex = ^<HOST> - \S+ \[\] "POST /api/auth/(?:login|change-password)(?:\?[^"]*)? HTTP/[0-9.]+" (?:401|429)\b
 ignoreregex =
-
-# 2) datepattern 中的 \[ \] 显式匹配方括号；fail2ban 配置里 % 需要写成 %%
-datepattern = ^[^\[]*\[%%d/%%b/%%Y:%%H:%%M:%%S %%z\]
 ```
 
 注意：
 
-- Nginx 的 `$time_local` 默认格式是 `24/Dec/2026:03:15:22 +0800`，外层有方括号；所以 `datepattern` 用 `\[...\]` 匹配方括号，`failregex` 用 `\[[^\]]+\]` 匹配整段方括号时间，不能漏掉正则转义。
+- **Fail2Ban 默认日期解析器会先把方括号里的日期剥离成空括号 `[]`，因此 `failregex` 必须匹配 `\[\]` 而不能写 `\[[^\]]+\]`**。旧写法 `^<ADDR> - - \[[^\]]+\] ...` 以及覆写单行 `datepattern`（未保留 `{DEFAULT}`）在 Debian 12 `fail2ban-regex` 实测均为 `0 matched`，拦截完全失效。
+- Nginx 默认的 `$time_local`（`24/Dec/2026:03:15:22 +0800`）已由 Fail2Ban 内置默认日期规则原生支持，**无需额外覆写 `datepattern`**；若你的 Nginx 自定义了非常规时间格式，才需要显式配置 `datepattern` 并用 `fail2ban-regex` 实测验证。
 - 如果你的 Nginx 自定义了 `log_format`，请相应调整 `failregex` 与 `datepattern`，否则 Fail2Ban 会解析不到时间或匹配不到 IP。
-- 只匹配 `POST /api/auth/login` 与 `POST /api/auth/change-password` 的失败响应，不要把普通 API 的 401（例如登录过期）计入，避免误封正常用户。
+- 只匹配 `POST /api/auth/login` 与 `POST /api/auth/change-password` 的失败响应（401/429），不要把普通 API 的 401（例如登录过期）计入，避免误封正常用户。
 
 ### 1.4 验收与启动
 
@@ -94,9 +89,20 @@ datepattern = ^[^\[]*\[%%d/%%b/%%Y:%%H:%%M:%%S %%z\]
 # 1) 先做静态/日志回放验收（日志不存在时用文档示例行测试）
 sudo fail2ban-regex /var/log/nginx/warno-access.log /etc/fail2ban/filter.d/warno-web-login.conf
 
-# 2) 没有真实日志时，用一行示例直接验证过滤器（输出应显示 Failregex 匹配到 1 行）
+# 2) 没有真实日志时，用三组正反样本直接验证过滤器（401/429 应各命中 1 条，200 应命中 0 条）
+#    401 认证失败样本：Failregex 必须匹配到 1 行
 sudo fail2ban-regex \
   '203.0.113.10 - - [24/Dec/2026:03:15:22 +0800] "POST /api/auth/login HTTP/1.1" 401 123 "-" "curl/8.0"' \
+  /etc/fail2ban/filter.d/warno-web-login.conf
+
+#    429 触发限流样本：Failregex 必须匹配到 1 行
+sudo fail2ban-regex \
+  '203.0.113.10 - - [24/Dec/2026:03:15:22 +0800] "POST /api/auth/login HTTP/1.1" 429 123 "-" "curl/8.0"' \
+  /etc/fail2ban/filter.d/warno-web-login.conf
+
+#    200 登录成功样本：Failregex 必须为 0 条（防误杀）
+sudo fail2ban-regex \
+  '203.0.113.10 - - [24/Dec/2026:03:15:22 +0800] "POST /api/auth/login HTTP/1.1" 200 123 "-" "curl/8.0"' \
   /etc/fail2ban/filter.d/warno-web-login.conf
 
 # 3) 配置语法检查与启动（fail2ban 重启会重新加载 jail.local）
@@ -111,7 +117,7 @@ sudo fail2ban-client status warno-web-login
 sudo journalctl -u fail2ban -n 60 --no-pager
 ```
 
-`fail2ban-regex` 验收应看到 `Failregex` 匹配数大于 0（示例行应为 1 条 matched），并且 `fail2ban-client status` 中 jail 处于 active 且 `Currently banned`/`Total banned` 字段存在。若 `[warno-web-login]` 报 `Unable to read log`，先确认 Nginx 已经按案例模板写 `/var/log/nginx/warno-access.log` 并有读取权限（`ls -l /var/log/nginx/warno-access.log`）。
+`fail2ban-regex` 验收应看到：401 样本 `Failregex` 匹配 1 条、429 样本匹配 1 条、200 样本匹配 0 条（防误杀），并且 `fail2ban-client status` 中 jail 处于 active 且 `Currently banned`/`Total banned` 字段存在。若 `[warno-web-login]` 报 `Unable to read log`，先确认 Nginx 已经按案例模板写 `/var/log/nginx/warno-access.log` 并有读取权限（`ls -l /var/log/nginx/warno-access.log`）。
 
 ### 1.5 常见坑
 
@@ -121,9 +127,9 @@ sudo journalctl -u fail2ban -n 60 --no-pager
 
 ---
 
-## 2. Nginx 日志限额 5M × 3（可选）与 logrotate 备份避坑
+## 2. 四源日志防爆盘闭环（可选）：Nginx / Docker / journald / Fail2Ban
 
-### 2.1 5M × 3 限额配置
+### 2.1 Nginx 日志限额 5M × 3
 
 Nginx 模板把访问/错误日志写在 `/var/log/nginx/warno-access.log`、`/var/log/nginx/warno-error.log`。可新增独立 logrotate 配置（仅作用于 `warno-*.log`，避免与系统自带配置重复匹配）：
 
@@ -158,7 +164,65 @@ Nginx 模板把访问/错误日志写在 `/var/log/nginx/warno-access.log`、`/v
 
 - 不要直接删掉系统 `/etc/logrotate.d/nginx`，也不要让两个配置同时匹配同一日志文件，否则会报 `duplicate log entry` 或重复切割；系统配置已覆盖 `/var/log/nginx/*.log` 时，合并调整原配置或把自定义配置只用于 `warno-*.log` 并确认无重叠。
 
-### 2.2 备份禁止放 `/etc/logrotate.d/`
+### 2.2 Docker 容器日志限额（`json-file`）
+
+编辑 `/etc/docker/daemon.json`（如已有其他字段请合并，不要盲目覆盖），限制所有容器日志总量：
+
+```json
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "50m",
+    "max-file": "3"
+  }
+}
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart docker
+sudo docker info --format '{{.LoggingDriver}}'
+```
+
+注意：`daemon.json` 只对**新建**容器生效；已有 WARNO 容器需重建后才会应用新的日志限额。
+
+### 2.3 journald 日志限额
+
+新增 `/etc/systemd/journald.conf.d/99-warno-limit.conf`（目录不存在先 `sudo install -d /etc/systemd/journald.conf.d`）：
+
+```ini
+[Journal]
+SystemMaxUse=1G
+MaxRetentionSec=30day
+```
+
+```bash
+sudo systemctl restart systemd-journald
+journalctl --disk-usage
+```
+
+### 2.4 Fail2Ban 日志限额（logrotate）
+
+检查系统是否已有 `/etc/logrotate.d/fail2ban`；若已有，确认其中包含 `maxsize 5M`、`rotate 3`、`compress`（可按需合并调整）；若没有，则新增独立配置：
+
+```conf
+/var/log/fail2ban.log {
+    maxsize 5M
+    rotate 3
+    compress
+    missingok
+    notifempty
+    create 0640 root adm
+}
+```
+
+验收（调试模式，不实际切割）：
+
+```bash
+sudo logrotate -d /etc/logrotate.d/fail2ban 2>&1 | head -40
+```
+
+### 2.5 备份禁止放 `/etc/logrotate.d/`
 
 - logrotate 会读取 `/etc/logrotate.d/` 目录下的配置；把备份文件（如 `nginx.bak`、`warno.conf.old`、`jail.local~`）放在该目录里，容易被当作有效配置加载，导致重复切割、语法报错或意外轮转。
 - **所有备份统一放到 `/root/backup/`（或 `/etc/logrotate.d-backup/` 等目录外位置）**：
@@ -168,7 +232,7 @@ Nginx 模板把访问/错误日志写在 `/var/log/nginx/warno-access.log`、`/v
   sudo cp -a /etc/logrotate.d/nginx /root/backup/nginx.logrotate.bak
   ```
 
-- 如需 journald 限额，可另查 `journalctl --disk-usage`，并通过 `/etc/systemd/journald.conf` 的 `SystemMaxUse=` 自行调整后 `systemctl restart systemd-journald`；这同样属于可选主机加固，不在三件套安装器职责内。
+- 上述四源（Nginx / Docker / journald / Fail2Ban）日志限额均为可选主机加固，三件套安装器不会自动修改；logrotate 切割与限额配置均需自行验证。
 
 ---
 
@@ -183,10 +247,13 @@ sudo install -d -m 755 /etc/ssh/sshd_config.d
 sudo tee /etc/ssh/sshd_config.d/99-warno-optional.conf >/dev/null <<'EOF'
 # 保留密码登录时，将每次连接的认证尝试限制为 5 次（避免暴力尝试）
 MaxAuthTries 5
+# 关闭 X11 转发，缩短登录宽限时间，减少攻击面
+X11Forwarding no
+LoginGraceTime 30
 EOF
 sudo sshd -t
 sudo systemctl reload ssh
-sudo sshd -T | grep -i '^maxauthtries'
+sudo sshd -T | grep -iE '^(maxauthtries|x11forwarding|logingracetime)'
 ```
 
 避坑要点：
@@ -242,6 +309,7 @@ ping -c 2 127.0.0.1
 注意：
 
 - 如果 `sysctl --system` 提示 `tcp_congestion_control` 无法设置，确认内核支持 BBR（`modprobe tcp_bbr` 或 `grep bbr /proc/sys/net/ipv4/tcp_available_congestion_control`）。
+- 部分云厂商 NAT VPC（如阿里云轻量/ECS）默认 `net.ipv4.conf.*.rp_filter=0`，不要盲目强行改为 `1`，以免影响多路径路由或 Docker 网桥通信。
 - 不要照搬网上“关闭 ping、降低 backlog、修改大量 `tcp_*` 魔数”的脚本；部分参数会明显影响 NAT/高延迟链路下的连接稳定性。
 - 这些修改只影响主机网络栈，**不在三件套安装器职责内**；改坏了可能导致网络异常，务必保留控制台救援并记录原始值（`sysctl -a > /root/backup/sysctl.before.txt`）。
 
