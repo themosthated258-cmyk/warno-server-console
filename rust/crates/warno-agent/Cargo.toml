@@ -1,0 +1,7 @@
+[package]
+name = "warno-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+warno-core = { path = "../warno-core" }

@@ -35,3 +35,6 @@ dist/
 node_modules/
 web/frontend/package-lock.json
 web/images/
+
+# Rust 编译产物
+rust/target/
