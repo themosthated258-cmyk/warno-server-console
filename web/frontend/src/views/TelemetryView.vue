@@ -71,12 +71,70 @@ async function loadAll() {
   }
 }
 
-function formatUptime(sec?: number): string {
+function formatUptime(sec?: number | null): string {
   if (!sec || sec <= 0) return "—";
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
   if (d > 0) return `${d} 天 ${h} 小时`;
   return `${h} 小时`;
+}
+
+function fmtNum(val: number | null | undefined, digits = 1): string {
+  if (val == null || !Number.isFinite(Number(val))) return "—";
+  return Number(val).toFixed(digits);
+}
+
+function hostLoadText(host?: {
+  load_1m?: number | null;
+  load_5m?: number | null;
+  load_15m?: number | null;
+  load1?: number | null;
+  load5?: number | null;
+  load15?: number | null;
+}): string {
+  if (!host) return "— / — / —";
+  const l1 = host.load_1m ?? host.load1;
+  const l5 = host.load_5m ?? host.load5;
+  const l15 = host.load_15m ?? host.load15;
+  return `${fmtNum(l1, 2)} / ${fmtNum(l5, 2)} / ${fmtNum(l15, 2)}`;
+}
+
+function normalizeContainers(raw: any): Array<{
+  name: string;
+  running: boolean;
+  mem_mb: number | null;
+  restarts: number;
+  oom: boolean;
+  ext_conns: number;
+  observers: number;
+  db_timeout_count: number;
+}> {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw.map((c: any) => ({
+      name: String(c?.name || ""),
+      running: Boolean(c?.running),
+      mem_mb: typeof c?.mem_mb === "number" ? c.mem_mb : null,
+      restarts: Number(c?.restart_count ?? c?.restarts ?? 0),
+      oom: Boolean(c?.oom_killed ?? c?.oom),
+      ext_conns: Number(c?.external_conns ?? c?.ext_conns ?? 0),
+      observers: Number(c?.observers_count ?? c?.observers ?? 0),
+      db_timeout_count: Number(c?.db_timeout_count ?? 0),
+    }));
+  }
+  if (typeof raw === "object") {
+    return Object.entries(raw).map(([cname, c]: [string, any]) => ({
+      name: cname,
+      running: Boolean(c?.running),
+      mem_mb: typeof c?.mem_mb === "number" ? c.mem_mb : null,
+      restarts: Number(c?.restart_count ?? c?.restarts ?? 0),
+      oom: Boolean(c?.oom_killed ?? c?.oom),
+      ext_conns: Number(c?.external_conns ?? c?.ext_conns ?? 0),
+      observers: Number(c?.observers_count ?? c?.observers ?? 0),
+      db_timeout_count: Number(c?.db_timeout_count ?? 0),
+    }));
+  }
+  return [];
 }
 
 function formatDuration(sec: number): string {
@@ -203,8 +261,7 @@ onUnmounted(() => {
               </span>
             </div>
             <div v-if="entry.telemetry?.host" class="mt-1 section-sub mono text-xs">
-              Load {{ entry.telemetry.host.load1.toFixed(2) }} / {{ entry.telemetry.host.load5.toFixed(2) }} /
-              {{ entry.telemetry.host.load15.toFixed(2) }} · 运行 {{ formatUptime(entry.telemetry.host.uptime_s) }}
+              Load {{ hostLoadText(entry.telemetry.host) }} · 运行 {{ formatUptime(entry.telemetry.host.uptime_s) }}
             </div>
           </div>
           <span class="status-tag" :class="entry.ok ? 'is-ok' : 'is-danger'">
@@ -234,39 +291,40 @@ onUnmounted(() => {
               <div class="flex items-center justify-between text-xs text-[var(--ink-2)]">
                 <span class="inline-flex items-center gap-1"><MemoryStick class="w-3.5 h-3.5" />内存</span>
                 <span class="mono font-semibold text-[var(--ink)]">
-                  {{ entry.telemetry.host.mem_pct.toFixed(1) }}%
+                  {{ entry.telemetry.host.mem_pct != null ? `${fmtNum(entry.telemetry.host.mem_pct, 1)}%` : "—" }}
                 </span>
               </div>
               <div class="progress-track">
                 <div
                   class="progress-fill"
-                  :class="barColor(entry.telemetry.host.mem_pct)"
-                  :style="{ width: `${Math.min(100, entry.telemetry.host.mem_pct)}%` }"
+                  :class="barColor(entry.telemetry.host.mem_pct || 0)"
+                  :style="{ width: `${Math.min(100, entry.telemetry.host.mem_pct || 0)}%` }"
                 />
               </div>
               <div class="text-[11px] mono text-[var(--ink-3)]">
-                {{ Math.round(entry.telemetry.host.mem_used_mb) }} / {{ Math.round(entry.telemetry.host.mem_total_mb) }} MB
+                {{ entry.telemetry.host.mem_used_mb != null ? Math.round(entry.telemetry.host.mem_used_mb) : "—" }} /
+                {{ entry.telemetry.host.mem_total_mb != null ? Math.round(entry.telemetry.host.mem_total_mb) : "—" }} MB
               </div>
             </div>
 
             <div
               v-for="d in (entry.telemetry.host.disks || []).slice(0, 1)"
-              :key="d.mount"
+              :key="d.path || d.mount || '/'"
               class="surface-subtle card-pad-sm space-y-1.5"
             >
               <div class="flex items-center justify-between text-xs text-[var(--ink-2)]">
-                <span class="inline-flex items-center gap-1"><HardDrive class="w-3.5 h-3.5" />磁盘 {{ d.mount }}</span>
-                <span class="mono font-semibold text-[var(--ink)]">{{ d.used_pct.toFixed(1) }}%</span>
+                <span class="inline-flex items-center gap-1"><HardDrive class="w-3.5 h-3.5" />磁盘 {{ d.path || d.mount || "/" }}</span>
+                <span class="mono font-semibold text-[var(--ink)]">{{ fmtNum(d.used_pct, 1) }}%</span>
               </div>
               <div class="progress-track">
                 <div
                   class="progress-fill"
-                  :class="barColor(d.used_pct)"
-                  :style="{ width: `${Math.min(100, d.used_pct)}%` }"
+                  :class="barColor(d.used_pct || 0)"
+                  :style="{ width: `${Math.min(100, d.used_pct || 0)}%` }"
                 />
               </div>
               <div class="text-[11px] mono text-[var(--ink-3)]">
-                余 {{ d.free_gb.toFixed(1) }} / {{ d.total_gb.toFixed(1) }} GB
+                余 {{ fmtNum(d.free_gb, 1) }} / {{ fmtNum(d.total_gb, 1) }} GB
               </div>
             </div>
           </div>
@@ -280,14 +338,14 @@ onUnmounted(() => {
             >
               <span class="inline-flex items-center gap-2">
                 <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
-                <span v-if="al.room" class="mono text-xs">[{{ al.room }}]</span>
+                <span v-if="al.target || al.room" class="mono text-xs">[{{ al.target || al.room }}]</span>
                 <span>{{ al.message }}</span>
               </span>
             </div>
           </div>
 
           <div
-            v-if="entry.telemetry.containers && Object.keys(entry.telemetry.containers).length"
+            v-if="normalizeContainers(entry.telemetry.containers).length"
             class="data-table-wrap surface-subtle"
           >
             <table class="data-table">
@@ -301,15 +359,15 @@ onUnmounted(() => {
                 </tr>
               </thead>
               <tbody class="mono">
-                <tr v-for="(c, cname) in entry.telemetry.containers" :key="cname">
-                  <td class="font-semibold text-[var(--ink)]">{{ cname }}</td>
+                <tr v-for="c in normalizeContainers(entry.telemetry.containers)" :key="c.name">
+                  <td class="font-semibold text-[var(--ink)]">{{ c.name }}</td>
                   <td>
                     <span class="status-tag" :class="c.running ? 'is-ok' : 'is-danger'">
                       {{ c.running ? "运行" : "停止" }}
                     </span>
                     <span v-if="c.oom" class="status-tag is-danger ml-1">OOM</span>
                   </td>
-                  <td class="text-right">{{ c.mem_mb != null ? `${c.mem_mb.toFixed(0)} MB` : "—" }}</td>
+                  <td class="text-right">{{ c.mem_mb != null ? `${fmtNum(c.mem_mb, 0)} MB` : "—" }}</td>
                   <td class="text-right text-[var(--ink-2)]">{{ c.ext_conns }} / {{ c.observers }}</td>
                   <td class="text-right">
                     <span :class="c.restarts > 0 ? 'text-[var(--warn)]' : 'text-[var(--ink-3)]'">{{ c.restarts }}</span>

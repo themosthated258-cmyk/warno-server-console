@@ -35,6 +35,7 @@ async function loadPlayers() {
   try {
     const res = await api.statsPlayers({
       q: query.value.trim() || undefined,
+      ban_only: banOnly.value,
       limit: 100,
       offset: 0,
     });
@@ -53,6 +54,10 @@ watch(query, () => {
   debounceTimer = setTimeout(() => {
     loadPlayers();
   }, 240);
+});
+
+watch(banOnly, () => {
+  loadPlayers();
 });
 
 const visibleItems = computed(() => {

@@ -463,6 +463,43 @@ pub struct DivisionPack {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct CategoryRule {
+    pub key: String,
+    pub label: &'static str,
+    pub slot_costs: Vec<i64>,
+    pub max_slots: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DivisionUnit {
+    pub uid: u32,
+    pub descriptor: String,
+    pub name: String,
+    pub cat: String,
+    pub cat_label: &'static str,
+    pub price: Option<i64>,
+    pub base_n: Option<f64>,
+    pub mult: Vec<f64>,
+    pub vet_counts: [i64; 4],
+    pub max_cards: Option<i64>,
+    pub transports: Option<Vec<u32>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DivisionCatalog {
+    pub id: u32,
+    pub name: String,
+    pub zh: String,
+    pub country: String,
+    pub coal: Option<i64>,
+    pub coal_label: &'static str,
+    pub playable: bool,
+    pub max_ap: i64,
+    pub categories: Vec<CategoryRule>,
+    pub units: Vec<DivisionUnit>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DecodedCard {
     pub index: usize,
     pub uid: u32,
@@ -568,6 +605,99 @@ impl DeckEngine {
             unit_desc,
             desc_to_uids,
         }
+    }
+
+    /// 返回某个师的完整规则与全部可选单位（含 8 大类格子 AP 与 4 级老练数量，对齐 Python `get_division_catalog`）。
+    pub fn division_catalog(&self, div_id: u32) -> Option<DivisionCatalog> {
+        let dp = self.div_packs.get(&div_id)?;
+        let dm = self.div_meta.get(&div_id);
+
+        let categories: Vec<CategoryRule> = CATEGORY_ORDER
+            .iter()
+            .map(|&cat| {
+                let arr = dp.costs.get(cat).cloned().unwrap_or_default();
+                let max_slots = arr.len();
+                CategoryRule {
+                    key: cat.to_string(),
+                    label: category_label(cat),
+                    slot_costs: arr,
+                    max_slots,
+                }
+            })
+            .collect();
+
+        let mut units: Vec<DivisionUnit> = Vec::new();
+        for (desc, pk) in &dp.packs {
+            let Some(uids) = self.desc_to_uids.get(desc) else {
+                continue;
+            };
+            let mult = if pk.mult.is_empty() {
+                vec![1.0, 1.0, 1.0, 1.0]
+            } else {
+                pk.mult.clone()
+            };
+            let vet_counts = [
+                calc_vet_qty(pk.n, &mult, 0),
+                calc_vet_qty(pk.n, &mult, 1),
+                calc_vet_qty(pk.n, &mult, 2),
+                calc_vet_qty(pk.n, &mult, 3),
+            ];
+            for &uid in uids {
+                let up = self.unit_prices.get(&uid);
+                let cat = up.map(|u| u.cat.clone()).unwrap_or_default();
+                let name = self
+                    .unit_names
+                    .get(&uid)
+                    .cloned()
+                    .unwrap_or_else(|| desc.clone());
+                units.push(DivisionUnit {
+                    uid,
+                    descriptor: desc.clone(),
+                    name,
+                    cat_label: category_label(&cat),
+                    cat,
+                    price: up.and_then(|u| u.price),
+                    base_n: pk.n,
+                    mult: mult.clone(),
+                    vet_counts,
+                    max_cards: pk.max_cards,
+                    transports: pk.transports.clone(),
+                });
+            }
+        }
+
+        units.sort_by(|a, b| {
+            let cat_idx = |c: &str| CATEGORY_ORDER.iter().position(|&x| x == c).unwrap_or(99);
+            cat_idx(&a.cat)
+                .cmp(&cat_idx(&b.cat))
+                .then_with(|| a.price.unwrap_or(9999).cmp(&b.price.unwrap_or(9999)))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let coal = dm.and_then(|m| m.coal);
+        let name = dp
+            .name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Division #{div_id}"));
+        let zh = dp
+            .zh
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| name.clone());
+
+        Some(DivisionCatalog {
+            id: div_id,
+            name,
+            zh,
+            country: dp.country.clone().unwrap_or_default(),
+            coal,
+            coal_label: coalition_label(coal),
+            playable: dm.is_some_and(|m| m.playable),
+            max_ap: dp.max.unwrap_or(50),
+            categories,
+            units,
+        })
     }
 
     pub fn decode_deck(&self, code: &str, banned_ids: &HashSet<u32>) -> CoreResult<DecodedDeck> {
@@ -912,5 +1042,17 @@ mod tests {
         let re = eng.validate_and_encode(parsed.division, &parsed.cards, 3, 0, "000010");
         assert!(re.ok, "{:?}", re.errors);
         assert!(re.deck_code.unwrap().starts_with("Fh"));
+
+        // 师团完整目录契约验证（含 8 大类格子与可选单位老练数量）
+        let cat = eng.division_catalog(422).expect("div 422 catalog");
+        assert_eq!(cat.id, 422);
+        assert_eq!(cat.max_ap, 50);
+        assert_eq!(cat.categories.len(), 8);
+        assert!(!cat.units.is_empty());
+        assert!(
+            cat.units
+                .iter()
+                .any(|u| u.uid == 4398 && u.vet_counts.iter().any(|&v| v > 0))
+        );
     }
 }

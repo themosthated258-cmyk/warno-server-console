@@ -423,9 +423,10 @@ export const api = {
     ),
 
   // 玩家身份证档案、对局流水、7天概览、节点遥测
-  statsPlayers: (params: { q?: string; limit?: number; offset?: number } = {}) => {
+  statsPlayers: (params: { q?: string; ban_only?: boolean; limit?: number; offset?: number } = {}) => {
     const q = new URLSearchParams();
     if (params.q) q.set("q", params.q);
+    if (params.ban_only) q.set("ban_only", "1");
     if (params.limit) q.set("limit", String(params.limit));
     if (params.offset) q.set("offset", String(params.offset));
     return req<{ ok: boolean; total_players: number; items: PlayerArchiveItem[] }>(

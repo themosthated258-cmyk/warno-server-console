@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 
-use crate::db::now_epoch;
+use crate::db::{LegacyBanRecord, LegacyPlayerProfile, now_epoch};
 
 pub const DEFAULT_RETENTION_DAYS: u64 = 90;
 const MAX_ALIASES_PER_PLAYER: usize = 30;
@@ -447,6 +447,140 @@ impl StatsDB {
         Ok(())
     }
 
+    /// 启动时一次性迁移老 `warno_web.db` 的玩家档案（双 ID + 曾用名）与封禁记录，不覆盖已有更丰富字段。
+    pub fn import_legacy_data(
+        &self,
+        profiles: &[LegacyPlayerProfile],
+        bans: &[LegacyBanRecord],
+    ) -> Result<(usize, usize), String> {
+        let now = now_epoch();
+        let mut conn = self.conn.lock().expect("stats db lock");
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut prof_n = 0usize;
+        for p in profiles {
+            let eid = p.player_id.trim();
+            if eid.is_empty() {
+                continue;
+            }
+            let mut aliases = Vec::new();
+            let orig = p.original_name.trim();
+            let last = p.last_name.trim();
+            let cur = if !last.is_empty() { last } else { orig };
+            let first_ts = if p.first_seen > 0.0 {
+                p.first_seen
+            } else {
+                now
+            };
+            let last_ts = if p.last_seen > 0.0 {
+                p.last_seen
+            } else {
+                first_ts
+            };
+            if !cur.is_empty() {
+                aliases.push(AliasRecord {
+                    name: cur.to_string(),
+                    first_at: first_ts,
+                    last_at: last_ts,
+                });
+            }
+            if !orig.is_empty() && orig != cur {
+                aliases.push(AliasRecord {
+                    name: orig.to_string(),
+                    first_at: first_ts,
+                    last_at: first_ts,
+                });
+            }
+            let aliases_str = serde_json::to_string(&aliases).unwrap_or_else(|_| "[]".to_string());
+            let _ = tx.execute(
+                "INSERT INTO players_profile
+                    (eugnet_id, steam64, current_name, aliases_json, divisions_json, first_seen_at, last_seen_at, last_ip)
+                 VALUES (?1, ?2, ?3, ?4, '{}', ?5, ?6, '')
+                 ON CONFLICT(eugnet_id) DO UPDATE SET
+                    steam64 = CASE WHEN players_profile.steam64 = '' THEN excluded.steam64 ELSE players_profile.steam64 END,
+                    current_name = CASE WHEN players_profile.current_name = '' THEN excluded.current_name ELSE players_profile.current_name END,
+                    aliases_json = CASE WHEN players_profile.aliases_json = '[]' THEN excluded.aliases_json ELSE players_profile.aliases_json END,
+                    first_seen_at = MIN(players_profile.first_seen_at, excluded.first_seen_at)",
+                params![eid, p.steam_id.trim(), cur, aliases_str, first_ts, last_ts],
+            );
+            prof_n += 1;
+        }
+
+        let mut ban_n = 0usize;
+        for b in bans {
+            let eid = b.player_id.trim();
+            if eid.is_empty() {
+                continue;
+            }
+            // 仅导入仍有效或永久的封禁
+            let ban_until: Option<f64> = if b.expires_at <= 0 || b.expires_at >= 2_147_483_647 {
+                None
+            } else {
+                let ts = b.expires_at as f64;
+                if ts <= now {
+                    continue;
+                }
+                Some(ts)
+            };
+            let cur = if !b.last_name.trim().is_empty() {
+                b.last_name.trim()
+            } else {
+                b.original_name.trim()
+            };
+            let bat = if b.banned_at > 0.0 { b.banned_at } else { now };
+            let _ = tx.execute(
+                "INSERT INTO players_profile
+                    (eugnet_id, steam64, current_name, first_seen_at, last_seen_at, ban_at, ban_until, ban_reason)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?4, ?5, ?6)
+                 ON CONFLICT(eugnet_id) DO UPDATE SET
+                    steam64 = CASE WHEN players_profile.steam64 = '' THEN excluded.steam64 ELSE players_profile.steam64 END,
+                    current_name = CASE WHEN players_profile.current_name = '' THEN excluded.current_name ELSE players_profile.current_name END,
+                    ban_at = COALESCE(players_profile.ban_at, excluded.ban_at),
+                    ban_until = excluded.ban_until,
+                    ban_reason = CASE WHEN players_profile.ban_reason = '' THEN excluded.ban_reason ELSE players_profile.ban_reason END",
+                params![eid, b.steam_id.trim(), cur, bat, ban_until, b.reason.trim()],
+            );
+            ban_n += 1;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((prof_n, ban_n))
+    }
+
+    /// 同步房间 `banned_clients.ini` 里的有效封禁（即使玩家从未在本服留下历史档案，也完整写入并在「仅封禁中」显示）。
+    pub fn upsert_active_ban_from_ini(
+        &self,
+        eugnet_id: &str,
+        expires_at: Option<f64>,
+        fallback_reason: &str,
+    ) -> Result<(), String> {
+        let eid = eugnet_id.trim();
+        if eid.is_empty() {
+            return Ok(());
+        }
+        let now = now_epoch();
+        if let Some(u) = expires_at
+            && u <= now
+        {
+            return Ok(());
+        }
+        let conn = self.conn.lock().expect("stats db lock");
+        conn.execute(
+            "INSERT INTO players_profile
+                (eugnet_id, first_seen_at, last_seen_at, ban_at, ban_until, ban_reason)
+             VALUES (?1, ?2, ?2, ?2, ?3, ?4)
+             ON CONFLICT(eugnet_id) DO UPDATE SET
+                ban_at = COALESCE(players_profile.ban_at, excluded.ban_at),
+                ban_until = CASE
+                    WHEN players_profile.ban_until IS NULL AND players_profile.ban_at IS NOT NULL THEN NULL
+                    WHEN excluded.ban_until IS NULL THEN NULL
+                    ELSE MAX(COALESCE(players_profile.ban_until, 0), excluded.ban_until)
+                END,
+                ban_reason = CASE WHEN players_profile.ban_reason = '' THEN excluded.ban_reason ELSE players_profile.ban_reason END",
+            params![eid, now, expires_at, fallback_reason.trim()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn search_players(
         &self,
         query: &str,
@@ -454,6 +588,7 @@ impl StatsDB {
         limit: i64,
         offset: i64,
         include_ip: bool,
+        ban_only: bool,
     ) -> Result<Value, String> {
         let lim = limit.clamp(1, 200);
         let off = offset.max(0);
@@ -472,33 +607,45 @@ impl StatsDB {
         let sql_offset = if division_filter.is_some() { 0 } else { off };
 
         let like = format!("%{q}%");
-        let mut stmt = if q.is_empty() {
-            conn.prepare(
-                "SELECT p.eugnet_id, p.steam64, p.current_name, p.aliases_json, p.divisions_json,
-                        p.first_seen_at, p.last_seen_at, p.last_ip, p.ban_at, p.ban_until, p.ban_reason,
-                        COALESCE(a.avatar_url, '')
-                 FROM players_profile p
-                 LEFT JOIN steam_avatars a ON p.steam64 != '' AND a.steam64 = p.steam64
-                 ORDER BY p.last_seen_at DESC
-                 LIMIT ?1 OFFSET ?2",
-            )
-            .map_err(|e| e.to_string())?
+        let ban_cond = if ban_only {
+            "p.ban_at IS NOT NULL AND (p.ban_until IS NULL OR p.ban_until > ?1)"
         } else {
-            conn.prepare(
+            "1 = 1"
+        };
+        let order_col = if ban_only {
+            "COALESCE(p.ban_at, p.last_seen_at) DESC"
+        } else {
+            "p.last_seen_at DESC"
+        };
+
+        let sql = if q.is_empty() {
+            format!(
                 "SELECT p.eugnet_id, p.steam64, p.current_name, p.aliases_json, p.divisions_json,
                         p.first_seen_at, p.last_seen_at, p.last_ip, p.ban_at, p.ban_until, p.ban_reason,
                         COALESCE(a.avatar_url, '')
                  FROM players_profile p
                  LEFT JOIN steam_avatars a ON p.steam64 != '' AND a.steam64 = p.steam64
-                 WHERE p.eugnet_id LIKE ?1
-                    OR p.steam64 LIKE ?1
-                    OR p.current_name LIKE ?1 COLLATE NOCASE
-                    OR p.aliases_json LIKE ?1 COLLATE NOCASE
-                 ORDER BY p.last_seen_at DESC
-                 LIMIT ?2 OFFSET ?3",
+                 WHERE {ban_cond}
+                 ORDER BY {order_col}
+                 LIMIT ?2 OFFSET ?3"
             )
-            .map_err(|e| e.to_string())?
+        } else {
+            format!(
+                "SELECT p.eugnet_id, p.steam64, p.current_name, p.aliases_json, p.divisions_json,
+                        p.first_seen_at, p.last_seen_at, p.last_ip, p.ban_at, p.ban_until, p.ban_reason,
+                        COALESCE(a.avatar_url, '')
+                 FROM players_profile p
+                 LEFT JOIN steam_avatars a ON p.steam64 != '' AND a.steam64 = p.steam64
+                 WHERE ({ban_cond})
+                   AND (p.eugnet_id LIKE ?2
+                        OR p.steam64 LIKE ?2
+                        OR p.current_name LIKE ?2 COLLATE NOCASE
+                        OR p.aliases_json LIKE ?2 COLLATE NOCASE)
+                 ORDER BY {order_col}
+                 LIMIT ?3 OFFSET ?4"
+            )
         };
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
 
         let div_key_filter = division_filter.map(|d| d.to_string());
 
@@ -520,12 +667,12 @@ impl StatsDB {
         };
 
         let raw_rows: Vec<_> = if q.is_empty() {
-            stmt.query_map(params![sql_limit, sql_offset], map_row)
+            stmt.query_map(params![now, sql_limit, sql_offset], map_row)
                 .map_err(|e| e.to_string())?
                 .filter_map(Result::ok)
                 .collect()
         } else {
-            stmt.query_map(params![&like, sql_limit, sql_offset], map_row)
+            stmt.query_map(params![now, &like, sql_limit, sql_offset], map_row)
                 .map_err(|e| e.to_string())?
                 .filter_map(Result::ok)
                 .collect()
@@ -861,7 +1008,9 @@ mod tests {
             .unwrap();
 
         // 用历史曾用名 "Alpha" 也能搜出，且普通角色绝不泄露 last_ip
-        let res_viewer = db.search_players("alpha", None, 20, 0, false).unwrap();
+        let res_viewer = db
+            .search_players("alpha", None, 20, 0, false, false)
+            .unwrap();
         let arr = res_viewer["items"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
         let p = &arr[0];
@@ -877,15 +1026,30 @@ mod tests {
         assert_eq!(p["ban"]["reason"], "恶意 TK");
         assert!(p["ban"]["remaining_s"].as_u64().unwrap() > 7000);
 
+        // 未曾进过服的冷门 EugNet ID 从 banned_clients.ini 同步后，ban_only=true 也能完整查出
+        db.upsert_active_ban_from_ini("9998887", None, "来自服务器封禁文件")
+            .unwrap();
+        let res_ban_only = db.search_players("", None, 20, 0, false, true).unwrap();
+        let ban_ids: Vec<&str> = res_ban_only["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x["eugnet_id"].as_str())
+            .collect();
+        assert!(ban_ids.contains(&"123456"));
+        assert!(ban_ids.contains(&"9998887"));
+
         // 用 Steam64 搜，admin 角色可见 last_ip
         let res_admin = db
-            .search_players("76561198000000099", Some(422), 20, 0, true)
+            .search_players("76561198000000099", Some(422), 20, 0, true, false)
             .unwrap();
         assert_eq!(res_admin["items"][0]["last_ip"], "10.20.30.41");
 
         // 解封后 ban 清空
         db.clear_ban("123456").unwrap();
-        let res_unban = db.search_players("123456", None, 20, 0, false).unwrap();
+        let res_unban = db
+            .search_players("123456", None, 20, 0, false, false)
+            .unwrap();
         assert!(res_unban["items"][0]["ban"].is_null());
     }
 

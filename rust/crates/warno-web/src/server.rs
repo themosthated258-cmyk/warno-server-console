@@ -1094,21 +1094,8 @@ async fn handle_api_get(
         };
         let detail = {
             let eng = ctx.deck_engine.read().expect("eng read");
-            eng.div_meta.get(&div_id).map(|m| {
-                let dp = eng.div_packs.get(&div_id);
-                json!({
-                    "id": div_id,
-                    "name": dp.and_then(|p| p.name.as_deref()).unwrap_or(""),
-                    "zh": dp.and_then(|p| p.zh.as_deref()).unwrap_or(""),
-                    "country": dp.and_then(|p| p.country.as_deref()).unwrap_or(""),
-                    "coal": m.coal,
-                    "coal_label": coalition_label(m.coal),
-                    "playable": m.playable,
-                    "max_ap": dp.and_then(|p| p.max).unwrap_or(50),
-                    "costs": dp.map(|p| &p.costs),
-                    "packs": dp.map(|p| &p.packs),
-                })
-            })
+            eng.division_catalog(div_id)
+                .and_then(|cat| serde_json::to_value(cat).ok())
         };
         return match detail {
             Some(d) => json_resp(
@@ -1143,13 +1130,13 @@ async fn handle_api_get(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            let map = ctx.avatars.lookup_batch(&ids);
+            let (map, pending) = ctx.avatars.lookup_batch(&ids);
             return json_resp(
                 ctx,
                 headers,
                 user.as_ref(),
                 200,
-                json!({ "ok": true, "avatars": map }),
+                json!({ "ok": true, "avatars": map, "pending": pending }),
                 &[],
             );
         }
@@ -1184,7 +1171,10 @@ async fn handle_api_get(
                 || user
                     .as_ref()
                     .is_some_and(|u| matches!(u.role.as_str(), "admin" | "superadmin"));
-            return match stats.search_players(q, div_filter, lim, off, include_ip) {
+            let ban_only = query
+                .get("ban_only")
+                .is_some_and(|s| matches!(s.trim(), "1" | "true" | "yes"));
+            return match stats.search_players(q, div_filter, lim, off, include_ip, ban_only) {
                 Ok(v) => {
                     if let Some(items) = v.get("items").and_then(Value::as_array) {
                         for item in items {
@@ -1564,6 +1554,14 @@ async fn handle_api_get(
                                 })
                                 .unwrap_or_default();
                             if !ban_pairs.is_empty() {
+                                for (eid, exp_str) in &ban_pairs {
+                                    let exp_opt = parse_ban_expiry_opt(exp_str);
+                                    let _ = st_db.upsert_active_ban_from_ini(
+                                        eid,
+                                        exp_opt,
+                                        "来自服务器封禁列表",
+                                    );
+                                }
                                 let eids: Vec<String> =
                                     ban_pairs.iter().map(|(k, _)| k.clone()).collect();
                                 let exp_map: HashMap<String, String> =
@@ -2970,20 +2968,6 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
     let deck_engine = Arc::new(RwLock::new(DeckEngine::load_from_dir(
         &cfg.data_root.join("meta"),
     )));
-    let ops = OpsBridge::new(store.clone(), db.clone(), deck_engine.clone());
-    let images_dir = cfg
-        .images_dir
-        .clone()
-        .unwrap_or_else(|| cfg.data_root.join("web").join("images"));
-    let sync = DataSyncManager::new(
-        cfg.data_root.clone(),
-        images_dir.clone(),
-        cfg.data_feed_url.clone(),
-        store.clone(),
-        deck_engine.clone(),
-        ops.clone(),
-    );
-
     let stats_path = cfg
         .db_path
         .as_ref()
@@ -3006,7 +2990,59 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
             }
         }
     };
-    let avatars = SteamAvatarService::new(stats.clone(), cfg.demo);
+
+    // 启动时自动把老 warno_web.db 里的历史玩家档案与封禁记录迁入 warno_stats.db（只补空不覆盖）
+    if !cfg.demo
+        && let (Some(auth_db), Some(st_db)) = (&db, &stats)
+    {
+        let profiles = auth_db.export_all_player_profiles();
+        let bans = auth_db.export_all_ban_records();
+        if !profiles.is_empty() || !bans.is_empty() {
+            match st_db.import_legacy_data(&profiles, &bans) {
+                Ok((pn, bn)) => {
+                    println!("[web] 已同步历史玩家档案 {pn} 条、历史封禁记录 {bn} 条到统计库");
+                }
+                Err(e) => {
+                    eprintln!("[web] 警告：迁移历史档案失败: {e}");
+                }
+            }
+        }
+    }
+
+    let ops = OpsBridge::new(
+        store.clone(),
+        db.clone(),
+        stats.clone(),
+        deck_engine.clone(),
+    );
+    let images_dir = cfg
+        .images_dir
+        .clone()
+        .unwrap_or_else(|| cfg.data_root.join("web").join("images"));
+    let sync = DataSyncManager::new(
+        cfg.data_root.clone(),
+        images_dir.clone(),
+        cfg.data_feed_url.clone(),
+        store.clone(),
+        deck_engine.clone(),
+        ops.clone(),
+    );
+
+    let avatar_cache_dir = if cfg.demo {
+        None
+    } else {
+        Some(
+            stats_path
+                .parent()
+                .map(|dir| dir.join("avatar_cache"))
+                .unwrap_or_else(|| cfg.data_root.join("data").join("avatar_cache")),
+        )
+    };
+    let steam_api_key = std::env::var("STEAM_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let avatars = SteamAvatarService::new(stats.clone(), avatar_cache_dir, steam_api_key, cfg.demo);
 
     if !cfg.demo {
         spawn_site_pollers(
@@ -3016,6 +3052,9 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
             db.clone(),
             stats.clone(),
         );
+        if let Some(ref st_db) = stats {
+            spawn_room_bans_sync(store.clone(), st_db.clone());
+        }
     }
 
     let ctx = WebCtx {
@@ -3133,6 +3172,57 @@ async fn wait_shutdown() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+fn parse_ban_expiry_opt(raw: &str) -> Option<f64> {
+    let ts = raw.trim().parse::<i64>().ok()?;
+    if ts <= 0 || ts >= 2_147_483_647 {
+        None
+    } else {
+        Some(ts as f64)
+    }
+}
+
+/// 定期把各节点所有房间 `banned_clients.ini` 的有效封禁自动同步进 `warno_stats.db`（即使从未进房也完整可见）。
+fn spawn_room_bans_sync(store: Arc<Store>, stats: Arc<StatsDB>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        loop {
+            let snap = store.snapshot_for(None);
+            let mut targets: Vec<(String, String)> = Vec::new();
+            if let Some(sites_obj) = snap.get("sites").and_then(Value::as_object) {
+                for (site_id, rooms_val) in sites_obj {
+                    if let Some(arr) = rooms_val.as_array() {
+                        for r in arr {
+                            if let Some(cname) = r.get("container").and_then(Value::as_str) {
+                                targets.push((site_id.clone(), cname.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            for (site_id, bare) in targets {
+                let Some(site_cfg) = store.sites_list.iter().find(|s| s.site_id == site_id) else {
+                    continue;
+                };
+                if let Ok(v) = site_cfg.client.get_bans(&bare).await
+                    && let Some(bans_obj) = v.get("bans").and_then(Value::as_object)
+                {
+                    let reason = format!("房间封禁名单 ({site_id}/{bare})");
+                    for (eid, exp_val) in bans_obj {
+                        let exp_str = exp_val
+                            .as_str()
+                            .map(String::from)
+                            .or_else(|| exp_val.as_i64().map(|n| n.to_string()))
+                            .unwrap_or_default();
+                        let exp_opt = parse_ban_expiry_opt(&exp_str);
+                        let _ = stats.upsert_active_ban_from_ini(eid, exp_opt, &reason);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+        }
+    });
 }
 
 fn embedded_etag(bytes: &[u8]) -> String {

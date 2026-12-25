@@ -15,12 +15,14 @@ use warno_core::ini::{VALID_ID_RE, clamp_ban_ts};
 
 use crate::agent_client::{AgentClient, AgentError};
 use crate::db::{AuthDB, AuthUser, now_epoch};
+use crate::stats_db::StatsDB;
 use crate::store::Store;
 
 #[derive(Clone)]
 pub struct OpsBridge {
     pub store: Arc<Store>,
     pub db: Option<Arc<AuthDB>>,
+    pub stats: Option<Arc<StatsDB>>,
     pub deck_engine: Arc<RwLock<DeckEngine>>,
 }
 
@@ -28,11 +30,13 @@ impl OpsBridge {
     pub fn new(
         store: Arc<Store>,
         db: Option<Arc<AuthDB>>,
+        stats: Option<Arc<StatsDB>>,
         deck_engine: Arc<RwLock<DeckEngine>>,
     ) -> Self {
         Self {
             store,
             db,
+            stats,
             deck_engine,
         }
     }
@@ -321,6 +325,16 @@ impl OpsBridge {
             let res = rcli.ban(rlist, pids, hours).await?;
             results.push(res);
         }
+        if let Some(ref st) = self.stats {
+            let ban_until = if hours <= 0.0 || expires_at >= 2_147_483_647 {
+                None
+            } else {
+                Some(expires_at as f64)
+            };
+            for pid in pids {
+                let _ = st.record_ban(pid, now, ban_until, reason);
+            }
+        }
         self.store.poke_room(&canon);
         Ok(json!({ "ok": true, "expires_at": expires_at, "results": results }))
     }
@@ -366,6 +380,11 @@ impl OpsBridge {
                 db.remove_ban_records(pids, None);
             } else {
                 db.remove_ban_records(pids, Some(&rooms_to_hit));
+            }
+        }
+        if let Some(ref st) = self.stats {
+            for pid in pids {
+                let _ = st.clear_ban(pid);
             }
         }
         self.store.poke_room(&canon);
@@ -755,33 +774,42 @@ impl OpsBridge {
 
     /// BUG-036：先查 `online_players`，未命中则退回 `full=1` 的 `recent_players` / `players`。
     pub async fn get_player_deck(&self, room: &str, pid: &str) -> Result<Value, AgentError> {
-        let (_canon, bare, cli) = self.resolve(room)?;
+        struct FoundPlayerDeck {
+            code: String,
+            name: String,
+            division: Option<i64>,
+            coalition: Option<i64>,
+            is_online: bool,
+        }
+        let (canon, bare, cli) = self.resolve(room)?;
         let st = cli.state(&bare, false).await?;
-        let find_in =
-            |val: &Value, key: &str, online_flag: bool| -> Option<(String, String, bool)> {
-                val.get(key).and_then(Value::as_array).and_then(|arr| {
-                    arr.iter().find_map(|p| {
-                        let id = p.get("id").and_then(Value::as_str)?;
-                        if id == pid {
-                            let code = p
+        let find_in = |val: &Value, key: &str, online_flag: bool| -> Option<FoundPlayerDeck> {
+            val.get(key).and_then(Value::as_array).and_then(|arr| {
+                arr.iter().find_map(|p| {
+                    let id = p.get("id").and_then(Value::as_str)?;
+                    if id == pid {
+                        Some(FoundPlayerDeck {
+                            code: p
                                 .get("deck")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
-                                .to_string();
-                            let name = p
+                                .to_string(),
+                            name: p
                                 .get("name")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
-                                .to_string();
-                            Some((code, name, online_flag))
-                        } else {
-                            None
-                        }
-                    })
+                                .to_string(),
+                            division: p.get("division").and_then(Value::as_i64),
+                            coalition: p.get("coalition").and_then(Value::as_i64),
+                            is_online: online_flag,
+                        })
+                    } else {
+                        None
+                    }
                 })
-            };
-        let found = find_in(&st, "online_players", true);
-        let (code, name, is_online) = if let Some(f) = found {
+            })
+        };
+        let found = if let Some(f) = find_in(&st, "online_players", true) {
             f
         } else {
             let full_st = cli.state(&bare, true).await.unwrap_or_else(|_| json!({}));
@@ -789,6 +817,13 @@ impl OpsBridge {
                 .or_else(|| find_in(&full_st, "players", false))
                 .ok_or_else(|| AgentError::http(404, None, format!("未找到玩家 {pid}")))?
         };
+        let FoundPlayerDeck {
+            code,
+            name,
+            division,
+            coalition,
+            is_online,
+        } = found;
         let eng = self.deck_engine.read().expect("eng read");
         let dec = if code.is_empty() {
             json!({ "ok": false, "error": "该玩家暂无卡组数据" })
@@ -800,9 +835,13 @@ impl OpsBridge {
         };
         Ok(json!({
             "ok": true,
+            "room": canon,
             "player_id": pid,
             "name": name,
             "online": is_online,
+            "division": division,
+            "coalition": coalition,
+            "deck_code": code,
             "code": code,
             "deck": dec,
         }))

@@ -445,24 +445,32 @@ export interface StatsOverviewResponse {
 }
 
 export interface TelemetryDisk {
-  mount: string;
+  path?: string;
+  mount?: string;
   free_gb: number;
   total_gb: number;
   used_pct: number;
 }
 
 export interface TelemetryContainer {
+  name?: string;
   running: boolean;
   mem_mb: number | null;
-  restarts: number;
-  oom: boolean;
-  ext_conns: number;
-  observers: number;
-  db_timeout_count: number;
+  restart_count?: number;
+  restarts?: number;
+  oom_killed?: boolean;
+  oom?: boolean;
+  external_conns?: number;
+  ext_conns?: number;
+  observers_count?: number;
+  observers?: number;
+  recent_conn_anomalies?: number;
+  db_timeout_count?: number;
 }
 
 export interface TelemetryAlert {
   level: string;
+  target?: string;
   room?: string;
   code?: string;
   message: string;
@@ -474,19 +482,23 @@ export interface SiteTelemetryEntry {
   last_ok_at?: number | null;
   telemetry: {
     ok?: boolean;
+    sampled_at?: number;
     collected_at?: number;
     host?: {
       cpu_pct: number | null;
-      mem_used_mb: number;
-      mem_total_mb: number;
-      mem_pct: number;
-      load1: number;
-      load5: number;
-      load15: number;
-      uptime_s: number;
-      disks: TelemetryDisk[];
+      mem_used_mb: number | null;
+      mem_total_mb: number | null;
+      mem_pct: number | null;
+      load_1m?: number | null;
+      load_5m?: number | null;
+      load_15m?: number | null;
+      load1?: number | null;
+      load5?: number | null;
+      load15?: number | null;
+      uptime_s?: number | null;
+      disks?: TelemetryDisk[];
     };
-    containers?: Record<string, TelemetryContainer>;
+    containers?: TelemetryContainer[] | Record<string, TelemetryContainer>;
     alerts?: TelemetryAlert[];
   } | null;
 }

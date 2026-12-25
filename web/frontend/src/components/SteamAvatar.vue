@@ -21,7 +21,8 @@ const props = withDefaults(
 );
 
 const { textOnly } = useAppState();
-// 0 = 直连 Steam 免费 CDN；1 = 裂图时自动退回服务端代理 /api/avatar/<steam64>；2 = 退回首字母头像
+// 0 = 优先走服务端代理 /api/avatar/<steam64>（VPS 7天磁盘缓存 + CF 边缘缓存，彻底避开国内直连 Steam CDN 卡顿）；
+// 1 = 代理失败时退回直连 Steam CDN；2 = 退回首字母头像
 const stage = ref<0 | 1 | 2>(0);
 
 const cleanSteamId = computed(() => {
@@ -52,15 +53,21 @@ const directUrl = computed(() => {
 
 const imgSrc = computed(() => {
   if (textOnly.value || stage.value === 2) return "";
-  if (stage.value === 0 && directUrl.value) return directUrl.value;
-  if (stage.value === 1 && cleanSteamId.value) {
-    return `/api/avatar/${encodeURIComponent(cleanSteamId.value)}`;
+  if (stage.value === 0) {
+    if (cleanSteamId.value && directUrl.value) {
+      return `/api/avatar/${encodeURIComponent(cleanSteamId.value)}`;
+    }
+    if (directUrl.value) return directUrl.value;
+    return "";
+  }
+  if (stage.value === 1 && directUrl.value) {
+    return directUrl.value;
   }
   return "";
 });
 
 function onError() {
-  if (stage.value === 0 && cleanSteamId.value) {
+  if (stage.value === 0 && directUrl.value) {
     stage.value = 1;
   } else {
     stage.value = 2;

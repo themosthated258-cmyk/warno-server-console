@@ -35,6 +35,76 @@ static USERNAME_RE: LazyLock<Regex> =
 static ROOM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\*|[A-Za-z0-9_.-]{1,64})$").expect("room regex"));
 
+#[derive(Debug, Clone)]
+pub struct LegacyPlayerProfile {
+    pub player_id: String,
+    pub original_name: String,
+    pub last_name: String,
+    pub steam_id: String,
+    pub first_seen: f64,
+    pub last_seen: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LegacyBanRecord {
+    pub player_id: String,
+    pub original_name: String,
+    pub last_name: String,
+    pub steam_id: String,
+    pub reason: String,
+    pub banned_at: f64,
+    pub expires_at: i64,
+}
+
+impl AuthDB {
+    pub fn export_all_player_profiles(&self) -> Vec<LegacyPlayerProfile> {
+        let g = self.conn.lock().expect("db lock");
+        let Ok(mut stmt) = g.prepare(
+            "SELECT player_id, original_name, last_name, steam_id, first_seen, last_seen
+             FROM player_profiles",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(LegacyPlayerProfile {
+                player_id: r.get(0)?,
+                original_name: r.get(1)?,
+                last_name: r.get(2)?,
+                steam_id: r.get(3)?,
+                first_seen: r.get(4)?,
+                last_seen: r.get(5)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn export_all_ban_records(&self) -> Vec<LegacyBanRecord> {
+        let g = self.conn.lock().expect("db lock");
+        let Ok(mut stmt) = g.prepare(
+            "SELECT player_id, original_name, last_name, steam_id, reason, banned_at, expires_at
+             FROM ban_records",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(LegacyBanRecord {
+                player_id: r.get(0)?,
+                original_name: r.get(1)?,
+                last_name: r.get(2)?,
+                steam_id: r.get(3)?,
+                reason: r.get(4)?,
+                banned_at: r.get(5)?,
+                expires_at: r.get(6)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+}
+
 pub fn now_epoch() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -494,7 +494,7 @@ mod tests {
         let eng = Arc::new(RwLock::new(DeckEngine::load_from_dir(
             &data_root.join("meta"),
         )));
-        let ops = OpsBridge::new(store.clone(), None, eng.clone());
+        let ops = OpsBridge::new(store.clone(), None, None, eng.clone());
         let mgr = DataSyncManager::new(data_root, images_dir, String::new(), store, eng, ops);
 
         let manifest = json!({
