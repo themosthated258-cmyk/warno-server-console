@@ -19,6 +19,7 @@ import {
 import { api } from "../api";
 import { useAppState } from "../composables/useAppState";
 import { formatBytes } from "../model";
+import BackupManagerModal from "../components/BackupManagerModal.vue";
 import type {
   AuditLogItem,
   ConfigSnapshotItem,
@@ -108,20 +109,24 @@ const auditItems = ref<AuditLogItem[]>([]);
 const rconItems = ref<RconHistoryItem[]>([]);
 const traffic = ref<TrafficSnapshot | null>(null);
 
-// 配置快照与回滚（保安黑名单 / 地图轮换池 / 账号权限 / 永久配置 variables.ini）
+// 配置快照与回滚（保安黑名单 / 地图轮换池 / 账号权限 / 永久配置 variables.ini / 封禁名单）
 const snapshots = ref<ConfigSnapshotItem[]>([]);
-const snapFilterScope = ref<"" | "guard" | "rotation" | "users" | "variables">("");
-const snapCreateScope = ref<"guard" | "rotation" | "users" | "variables">("guard");
+const snapFilterScope = ref<"" | "guard" | "rotation" | "users" | "variables" | "bans">("");
+const snapCreateScope = ref<"guard" | "rotation" | "users" | "variables" | "bans">("guard");
 const snapCreateRoom = ref("");
 const snapCreateLabel = ref("");
 const snapBusy = ref(false);
 const rollbackBusyId = ref<number | null>(null);
+const deleteBusyId = ref<number | null>(null);
+const backupModalOpen = ref(false);
+const backupRoomId = ref("");
 
 const SNAP_SCOPE_LABELS: Record<string, string> = {
   guard: "卡组保安",
   rotation: "地图轮换池",
   users: "账号权限",
   variables: "永久配置 (variables.ini)",
+  bans: "封禁名单",
 };
 
 async function loadSnapshots() {
@@ -174,6 +179,8 @@ async function doRollbackSnapshot(s: ConfigSnapshotItem) {
       ? "\n回滚后需重启房间生效（绝不改动 variables.ini）。"
       : s.scope === "variables"
       ? "\n仅写回 variables.ini，不自动重启房间；重启房间后生效。"
+      : s.scope === "bans"
+      ? "\n仅写回 banned_clients.ini，不自动重启房间；请等待房间重载或手动重载封禁名单。"
       : "\n回滚将恢复账号权限与启停状态（保留密码哈希，且不会锁定您当前超管账号）。";
   const sumText = s.summary ? `（${s.summary}）` : "";
   if (
@@ -201,6 +208,41 @@ async function doRollbackSnapshot(s: ConfigSnapshotItem) {
   } finally {
     rollbackBusyId.value = null;
   }
+}
+
+async function deleteSnapshot(s: ConfigSnapshotItem) {
+  const scopeText = SNAP_SCOPE_LABELS[s.scope] || s.scope;
+  const sumText = s.summary ? `（${s.summary}）` : "";
+  if (
+    !(await askConfirm({
+      title: `删除配置快照 #${s.id}`,
+      message: `确定删除「${scopeText}」快照「${s.label || "自动快照"}」${sumText}吗？删除后无法恢复。`,
+      confirmText: "删除快照",
+      danger: true,
+    }))
+  ) {
+    return;
+  }
+  deleteBusyId.value = s.id;
+  try {
+    await api.deleteSnapshot(s.id);
+    toast(`已删除配置快照 #${s.id}`, "success");
+    await loadSnapshots();
+  } catch (e: any) {
+    toast(e?.message || "删除快照失败", "error");
+  } finally {
+    deleteBusyId.value = null;
+  }
+}
+
+function openBackupManager() {
+  const rid = snapCreateRoom.value || rooms.value[0]?.id || "";
+  if (!rid) {
+    toast("请先选择要查看硬盘备份的房间", "error");
+    return;
+  }
+  backupRoomId.value = rid;
+  backupModalOpen.value = true;
 }
 
 const ALL_PERMS: PermKey[] = [
@@ -659,16 +701,25 @@ onUnmounted(() => {
           <div>
             <h2 class="text-sm font-semibold text-[var(--ink)]">配置快照与一键回滚</h2>
             <p class="text-xs text-[var(--ink-2)] mt-0.5">
-              每次修改「卡组保安 / 地图轮换池 / 账号权限 / 永久配置 (variables.ini)」前都会自动留存快照（每类保留最近 30 份）；「永久配置」回滚仅写回 variables.ini，不自动重启房间（其余快照也绝不触碰 variables.ini）。
+              每次修改「卡组保安 / 地图轮换池 / 账号权限 / 永久配置 (variables.ini) / 封禁名单」前都会自动留存快照（每类保留最近 30 份）；「永久配置」回滚仅写回 variables.ini，「封禁名单」回滚仅写回 banned_clients.ini，均不自动重启房间（其余快照也绝不触碰 variables.ini）。
             </p>
           </div>
-          <button
-            type="button"
-            class="surface-control rounded-lg px-3 py-1.5 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] inline-flex items-center gap-1.5 cursor-pointer"
-            @click="loadSnapshots"
-          >
-            <RefreshCw class="w-3.5 h-3.5" />刷新
-          </button>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              class="surface-control rounded-lg px-3 py-1.5 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] inline-flex items-center gap-1.5 cursor-pointer"
+              @click="openBackupManager"
+            >
+              <History class="w-3.5 h-3.5" />查看硬盘备份 (settings/backup)
+            </button>
+            <button
+              type="button"
+              class="surface-control rounded-lg px-3 py-1.5 text-xs text-[var(--ink-2)] hover:text-[var(--ink)] inline-flex items-center gap-1.5 cursor-pointer"
+              @click="loadSnapshots"
+            >
+              <RefreshCw class="w-3.5 h-3.5" />刷新
+            </button>
+          </div>
         </div>
 
         <div class="flex flex-wrap items-center gap-2 text-xs">
@@ -679,6 +730,7 @@ onUnmounted(() => {
             <option value="guard">卡组保安黑名单</option>
             <option value="rotation">地图轮换池</option>
             <option value="variables">永久配置 (variables.ini)</option>
+            <option value="bans">封禁名单 (banned_clients.ini)</option>
             <option value="users">账号权限配置</option>
           </select>
 
@@ -723,6 +775,7 @@ onUnmounted(() => {
                 { k: 'guard', l: '卡组保安' },
                 { k: 'rotation', l: '地图轮换池' },
                 { k: 'variables', l: '永久配置 (variables.ini)' },
+                { k: 'bans', l: '封禁名单' },
                 { k: 'users', l: '账号权限' },
               ]"
               :key="opt.k"
@@ -772,20 +825,31 @@ onUnmounted(() => {
                   </span>
                 </td>
                 <td class="px-4 py-2.5 text-right">
-                  <button
-                    type="button"
-                    :disabled="rollbackBusyId !== null"
-                    class="btn-tactile inline-flex items-center gap-1 rounded-lg bg-[var(--warn-soft)] hover:bg-[var(--cta-bg)] text-[var(--warn)] hover:text-[var(--cta-fg)] px-2.5 py-1 text-xs font-medium cursor-pointer transition disabled:opacity-50"
-                    @click="doRollbackSnapshot(s)"
-                  >
-                    <RotateCcw class="w-3 h-3" :class="rollbackBusyId === s.id ? 'animate-spin' : ''" />
-                    <span>回滚</span>
-                  </button>
+                  <div class="inline-flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      :disabled="rollbackBusyId !== null || deleteBusyId !== null"
+                      class="btn-tactile inline-flex items-center gap-1 rounded-lg bg-[var(--warn-soft)] hover:bg-[var(--cta-bg)] text-[var(--warn)] hover:text-[var(--cta-fg)] px-2.5 py-1 text-xs font-medium cursor-pointer transition disabled:opacity-50"
+                      @click="doRollbackSnapshot(s)"
+                    >
+                      <RotateCcw class="w-3 h-3" :class="rollbackBusyId === s.id ? 'animate-spin' : ''" />
+                      <span>回滚</span>
+                    </button>
+                    <button
+                      type="button"
+                      :disabled="rollbackBusyId !== null || deleteBusyId !== null"
+                      class="btn-tactile inline-flex items-center gap-1 rounded-lg bg-[var(--pact-soft)] hover:bg-[var(--pact)] text-[var(--pact)] hover:text-white px-2.5 py-1 text-xs font-medium cursor-pointer transition disabled:opacity-50"
+                      @click="deleteSnapshot(s)"
+                    >
+                      <Trash2 class="w-3 h-3" :class="deleteBusyId === s.id ? 'animate-pulse' : ''" />
+                      <span>删除</span>
+                    </button>
+                  </div>
                 </td>
               </tr>
               <tr v-if="!snapshots.length">
                 <td colspan="6" class="px-4 py-10 text-center text-[var(--ink-3)]">
-                  暂无配置快照（修改保安/轮换池/账号/永久配置时会自动保存，也可在上方手动拍快照）
+                  暂无配置快照（修改保安/轮换池/账号/永久配置/封禁名单时会自动保存，也可在上方手动拍快照）
                 </td>
               </tr>
             </tbody>
@@ -1055,5 +1119,13 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
+
+    <BackupManagerModal
+      :open="backupModalOpen"
+      :room-id="backupRoomId"
+      :room-label="backupRoomId ? roomDisplayName(backupRoomId) : ''"
+      kind="all"
+      @close="backupModalOpen = false"
+    />
   </div>
 </template>

@@ -6,7 +6,7 @@ use rand::RngCore;
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::Path;
@@ -1340,6 +1340,14 @@ impl AuthDB {
         .map_err(|e| e.to_string())
     }
 
+    pub fn delete_snapshot(&self, id: i64) -> Result<bool, String> {
+        let g = self.conn.lock().expect("db lock");
+        let rows = g
+            .execute("DELETE FROM config_snapshots WHERE id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(rows > 0)
+    }
+
     pub fn export_users_snapshot(&self) -> Result<Value, String> {
         let g = self.conn.lock().expect("db lock");
         let mut stmt = g
@@ -1623,6 +1631,13 @@ pub fn summarize_snapshot(scope: &str, payload: &Value) -> String {
                 .or_else(|| payload.as_array())
                 .map_or(0, Vec::len);
             format!("账号 {users_n} 个")
+        }
+        "bans" => {
+            let n = payload
+                .get("bans")
+                .and_then(Value::as_object)
+                .map_or(0, Map::len);
+            format!("共 {n} 条封禁记录")
         }
         _ => "已保存".to_string(),
     }

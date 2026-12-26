@@ -56,7 +56,8 @@ const {
   divisions,
   textOnly,
   roomPasswords,
-  imageBaseUrl,
+  effectiveImageBaseUrl,
+  handleImageError,
 } = useAppState();
 const viewMode = ref<"coalition" | "table">("coalition");
 const hideEmpty = ref(false);
@@ -119,7 +120,6 @@ const banHours = ref<number>(24);
 const banRooms = ref<string[]>([]);
 const banScope = ref<"room" | "global">("room");
 const banReason = ref("");
-const banMergeAll = ref(false);
 
 const renameTarget = ref<Player | null>(null);
 const renameVal = ref("");
@@ -337,7 +337,6 @@ function openBan(targets: Player | Player[]) {
   banHours.value = 24;
   banReason.value = "";
   banScope.value = "room";
-  banMergeAll.value = false;
   banRooms.value = currentRoom.value ? [currentRoom.value.id] : [];
 }
 
@@ -346,7 +345,6 @@ function setBanScope(scope: "room" | "global") {
   const cur = currentRoom.value?.id;
   if (scope === "room") {
     banRooms.value = cur ? [cur] : [];
-    banMergeAll.value = false;
   } else {
     banRooms.value = rooms.value.filter((rm) => can("ban", rm.id)).map((rm) => rm.id);
   }
@@ -369,16 +367,17 @@ async function submitBan() {
   const ids = targets.map((t) => t.id);
   busyKey.value = `ban-${ids[0]}`;
   try {
-    await api.ban(r.id, ids.length === 1 ? ids[0] : ids, Number(banHours.value) || 24, targetRooms, {
+    const res = await api.ban(r.id, ids.length === 1 ? ids[0] : ids, Number(banHours.value) || 24, targetRooms, {
       reason: banReason.value.trim(),
-      merge_all: banScope.value === "global" && banMergeAll.value,
+      merge_all: false,
       scope: banScope.value,
     });
     const label = targets.length === 1 ? targets[0].name : `${targets.length} 名玩家`;
     const scopeText =
       targetRooms.length === 1 ? roomDisplayName(targetRooms[0]) : `覆盖 ${targetRooms.length} 个房间`;
     toast(
-      `已封禁 ${label}（${banHours.value >= 876000 ? "永久" : `${banHours.value}小时`}，${scopeText}）`,
+      res.summary ||
+        `已封禁 ${label}（${banHours.value >= 876000 ? "永久" : `${banHours.value}小时`}，${scopeText}）`,
       "success"
     );
     banTargets.value = [];
@@ -472,14 +471,14 @@ async function doOfflineBan() {
   const targetRooms = getOfflineRooms();
   busyKey.value = "offline-ban";
   try {
-    await api.ban(r.id, ids, Number(offlineHours.value) || 24, targetRooms, {
+    const res = await api.ban(r.id, ids, Number(offlineHours.value) || 24, targetRooms, {
       reason: offlineReason.value.trim(),
-      merge_all: offlineScope.value === "global",
+      merge_all: false,
       scope: offlineScope.value,
     });
     const scopeText =
       targetRooms.length === 1 ? roomDisplayName(targetRooms[0]) : `覆盖 ${targetRooms.length} 个房间`;
-    toast(`已按 ID 封禁 ${ids.length} 个目标（${scopeText}）`, "success");
+    toast(res.summary || `已按 ID 封禁 ${ids.length} 个目标（${scopeText}）`, "success");
   } catch (e: any) {
     toast(e?.message || "按 ID 封禁失败", "error");
   } finally {
@@ -494,12 +493,12 @@ async function doOfflineUnban() {
   const targetRooms = getOfflineRooms();
   busyKey.value = "offline-unban";
   try {
-    await api.unban(r.id, ids, targetRooms, {
-      merge_all: offlineScope.value === "global",
+    const res = await api.unban(r.id, ids, targetRooms, {
+      merge_all: false,
     });
     const scopeText =
       targetRooms.length === 1 ? roomDisplayName(targetRooms[0]) : `覆盖 ${targetRooms.length} 个房间`;
-    toast(`已按 ID 解封 ${ids.length} 个目标（${scopeText}）`, "success");
+    toast(res.summary || `已按 ID 解封 ${ids.length} 个目标（${scopeText}）`, "success");
   } catch (e: any) {
     toast(e?.message || "按 ID 解封失败", "error");
   } finally {
@@ -548,6 +547,20 @@ async function doOfflineRename() {
 
 function slotNo(idx: number) {
   return String(idx + 1).padStart(2, "0");
+}
+
+function onDivisionImgError(ev: Event) {
+  const el = ev.target as HTMLImageElement | null;
+  if (handleImageError(ev)) {
+    if (el) el.style.display = "";
+    return;
+  }
+  if (el) el.style.display = "none";
+}
+
+function onDivisionImgLoad(ev: Event) {
+  const el = ev.target as HTMLImageElement | null;
+  if (el) el.style.display = "";
 }
 
 async function copyRoomPassword(pw: string) {
@@ -821,10 +834,11 @@ onUnmounted(() => {
                   <SteamAvatar :steam-id="p.steam_id" :name="p.name" :coalition="p.coalition" size="md" />
                   <img
                     v-if="!textOnly && p.division"
-                    :src="`${imageBaseUrl}/images/divisions/${p.division}.webp?v=${encodeURIComponent(dataVersion)}`"
+                    :src="`${effectiveImageBaseUrl}/images/divisions/${p.division}.webp?v=${encodeURIComponent(dataVersion)}`"
                     alt=""
                     class="w-8 h-8 rounded-lg bg-[var(--bg-surface)] object-contain shrink-0 border border-[var(--border)]"
-                    @error="($event.target as HTMLImageElement).style.display = 'none'"
+                    @load="onDivisionImgLoad"
+                    @error="onDivisionImgError"
                   />
                   <div class="min-w-0 flex-1">
                     <div class="flex items-center gap-1.5 flex-wrap">
@@ -955,10 +969,11 @@ onUnmounted(() => {
                   <SteamAvatar :steam-id="p.steam_id" :name="p.name" :coalition="p.coalition" size="md" />
                   <img
                     v-if="!textOnly && p.division"
-                    :src="`${imageBaseUrl}/images/divisions/${p.division}.webp?v=${encodeURIComponent(dataVersion)}`"
+                    :src="`${effectiveImageBaseUrl}/images/divisions/${p.division}.webp?v=${encodeURIComponent(dataVersion)}`"
                     alt=""
                     class="w-8 h-8 rounded-lg bg-[var(--bg-surface)] object-contain shrink-0 border border-[var(--border)]"
-                    @error="($event.target as HTMLImageElement).style.display = 'none'"
+                    @load="onDivisionImgLoad"
+                    @error="onDivisionImgError"
                   />
                   <div class="min-w-0 flex-1">
                     <div class="flex items-center gap-1.5 flex-wrap">
@@ -1541,13 +1556,6 @@ onUnmounted(() => {
               <span class="opacity-70 mr-1">{{ r.site }}</span>{{ roomDisplayName(r.id) }}
             </button>
           </div>
-          <label
-            v-if="banScope === 'global'"
-            class="flex items-center gap-2 pt-1 text-[11px] text-[var(--ink-2)] cursor-pointer"
-          >
-            <input v-model="banMergeAll" type="checkbox" class="rounded" />
-            <span>顺便把各房旧封禁名单合并清洗并全量重写对齐</span>
-          </label>
         </div>
 
         <div class="flex justify-end gap-2 pt-1">

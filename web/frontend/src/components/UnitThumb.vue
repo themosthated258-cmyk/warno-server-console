@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { imageBaseUrl } from "../composables/useAppState";
+import { effectiveImageBaseUrl, handleImageError } from "../composables/useAppState";
 
 const props = withDefaults(
   defineProps<{
@@ -16,9 +16,14 @@ const props = withDefaults(
 );
 
 const failed = ref(false);
-watch(() => [props.uid, props.dataVersion, imageBaseUrl.value], () => {
+watch(() => [props.uid, props.dataVersion, effectiveImageBaseUrl.value], () => {
   failed.value = false;
 });
+
+function onImgError(ev: Event) {
+  if (handleImageError(ev)) return;
+  failed.value = true;
+}
 
 const CAT_SHORT: Record<string, string> = {
   Logistic: "LOG",
@@ -34,7 +39,7 @@ const CAT_SHORT: Record<string, string> = {
 const shortCode = computed(() => CAT_SHORT[props.cat] || "UNIT");
 // 卡图走独立 CDN 子域（服务端下发 image_base_url）时零源站流量；未配置则退回相对路径
 const imgSrc = computed(() => {
-  const base = (imageBaseUrl.value || "").replace(/\/+$/, "");
+  const base = effectiveImageBaseUrl.value;
   return `${base}/images/units/${props.uid}.webp?v=${encodeURIComponent(props.dataVersion || "v1")}`;
 });
 </script>
@@ -57,7 +62,7 @@ const imgSrc = computed(() => {
       loading="lazy"
       decoding="async"
       class="w-full h-full object-cover"
-      @error="failed = true"
+      @error="onImgError"
     />
     <span v-else class="font-mono font-semibold tracking-wider">{{ shortCode }}</span>
   </div>

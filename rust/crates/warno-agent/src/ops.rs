@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use warno_core::deck::{DivisionMeta, validate_banned};
 use warno_core::ini::{
-    MapFileFormat, VALID_ID_RE, backup_timestamp_rolling, clamp_ban_ts, clean_ban_entries,
-    clean_map_codes, parse_ban_file, parse_maps_text, parse_variables_entries, render_admins_file,
-    render_ban_file, render_maps_text, sha256_hex, validate_variable_entries, write_text_atomic,
+    MapFileFormat, VALID_ID_RE, backup_with_meta, clamp_ban_ts, clean_ban_entries, clean_map_codes,
+    parse_ban_file, parse_maps_text, parse_variables_entries, render_admins_file, render_ban_file,
+    render_maps_text, sha256_hex, validate_variable_entries, write_text_atomic,
 };
 use warno_core::models::{BannedUnit, GuardEntry};
 
@@ -497,6 +497,7 @@ pub fn op_set_variables_dir(
     settings_dir: &Path,
     raw_entries: &[(String, String)],
     expected_sha256: Option<&str>,
+    actor: &str,
 ) -> (u16, Value) {
     let validated = match validate_variable_entries(raw_entries) {
         Ok(v) => v,
@@ -528,7 +529,7 @@ pub fn op_set_variables_dir(
     }
 
     let backup = if exists {
-        match backup_timestamp_rolling(&path, 10) {
+        match backup_with_meta(&path, 20, actor, "修改永久配置") {
             Ok(name) => name,
             Err(e) => {
                 return (
@@ -573,6 +574,7 @@ pub fn op_maps_dir(
     codes: &[String],
     expect: Option<&[String]>,
     confirm_drop: bool,
+    actor: &str,
 ) -> (u16, Value) {
     let (path, fname, _default_fmt) = resolve_maps_file(settings_dir);
     let new_codes = match clean_map_codes(codes) {
@@ -652,12 +654,19 @@ pub fn op_maps_dir(
     }
 
     let text = render_maps_text(&new_codes, write_fmt);
-    if exists && let Err(e) = backup_timestamp_rolling(&path, 10) {
-        return (
-            400,
-            json!({ "ok": false, "maps_file": fname, "error": format!("备份 {fname} 失败: {e}") }),
-        );
-    }
+    let backup = if exists {
+        match backup_with_meta(&path, 20, actor, "修改地图池") {
+            Ok(name) => name,
+            Err(e) => {
+                return (
+                    400,
+                    json!({ "ok": false, "maps_file": fname, "error": format!("备份 {fname} 失败: {e}") }),
+                );
+            }
+        }
+    } else {
+        String::new()
+    };
     if let Err(e) = write_text_atomic(&path, &text) {
         return (
             400,
@@ -675,7 +684,7 @@ pub fn op_maps_dir(
             "dropped": dropped,
             "maps_file": fname,
             "created": !exists,
-            "backup": if exists { format!("{}.bak", path.to_string_lossy()) } else { String::new() },
+            "backup": backup,
         }),
     )
 }
@@ -698,6 +707,7 @@ pub fn op_ban_dir(
     ids: &[String],
     hours: f64,
     now_epoch: i64,
+    actor: &str,
 ) -> Result<i64, String> {
     let end = clamp_ban_ts(now_epoch + (hours * 3600.0).round_ties_even() as i64);
     let path = settings_dir.join("banned_clients.ini");
@@ -711,15 +721,13 @@ pub fn op_ban_dir(
     for id in ids {
         bans.insert(id.clone(), end.to_string());
     }
-    if path.exists() {
-        backup_timestamp_rolling(&path, 10)
-            .map_err(|e| format!("备份 banned_clients.ini 失败: {e}"))?;
-    }
+    backup_with_meta(&path, 20, actor, "封禁写入")
+        .map_err(|e| format!("备份 banned_clients.ini 失败: {e}"))?;
     write_text_atomic(&path, &render_ban_file(&bans)).map_err(|e| format!("写入失败: {e}"))?;
     Ok(end)
 }
 
-pub fn op_unban_dir(settings_dir: &Path, ids: &[String]) -> Result<usize, String> {
+pub fn op_unban_dir(settings_dir: &Path, ids: &[String], actor: &str) -> Result<usize, String> {
     let path = settings_dir.join("banned_clients.ini");
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
@@ -738,12 +746,13 @@ pub fn op_unban_dir(settings_dir: &Path, ids: &[String]) -> Result<usize, String
     if hit == 0 {
         return Err("名单里没有这几个 ID".to_string());
     }
-    backup_timestamp_rolling(&path, 10)
+    backup_with_meta(&path, 20, actor, "解封写入")
         .map_err(|e| format!("备份 banned_clients.ini 失败: {e}"))?;
     write_text_atomic(&path, &render_ban_file(&bans)).map_err(|e| format!("写入失败: {e}"))?;
     Ok(hit)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn op_ban_sync_dirs(
     room_dirs: &IndexMap<String, Option<PathBuf>>,
     add_ids: &[String],
@@ -752,6 +761,7 @@ pub fn op_ban_sync_dirs(
     merge_all: bool,
     add_map: &IndexMap<String, i64>,
     now_epoch: i64,
+    actor: &str,
 ) -> (Value, Vec<String>) {
     let end = if add_ids.is_empty() {
         0
@@ -845,9 +855,7 @@ pub fn op_ban_sync_dirs(
                 .and_then(|o| o.as_ref())
                 .expect("dir exists");
             let path = dir.join("banned_clients.ini");
-            if path.exists()
-                && let Err(e) = backup_timestamp_rolling(&path, 10)
-            {
+            if let Err(e) = backup_with_meta(&path, 20, actor, "全服封禁同步") {
                 results.insert(room.clone(), format!("备份 banned_clients.ini 失败: {e}"));
                 continue;
             }
@@ -891,9 +899,7 @@ pub fn op_ban_sync_dirs(
                 .and_then(|o| o.as_ref())
                 .expect("dir exists");
             let path = dir.join("banned_clients.ini");
-            if path.exists()
-                && let Err(e) = backup_timestamp_rolling(&path, 10)
-            {
+            if let Err(e) = backup_with_meta(&path, 20, actor, "全服封禁同步") {
                 results.insert(room, format!("备份 banned_clients.ini 失败: {e}"));
                 continue;
             }
@@ -928,14 +934,24 @@ pub fn op_ban_sync_dirs(
     )
 }
 
-pub fn op_admins_dir(settings_dir: &Path, entries: &IndexMap<String, String>) -> Value {
+pub fn op_admins_dir(
+    settings_dir: &Path,
+    entries: &IndexMap<String, String>,
+    actor: &str,
+) -> Value {
     let text = match render_admins_file(entries) {
         Ok(t) => t,
         Err(e) => return json!({ "ok": false, "error": e.to_string() }),
     };
     let path = settings_dir.join("admins.ini");
+    let backup = match backup_with_meta(&path, 20, actor, "修改管理员") {
+        Ok(b) => b,
+        Err(e) => {
+            return json!({ "ok": false, "error": format!("备份 admins.ini 失败: {e}"), "count": 0 });
+        }
+    };
     match write_text_atomic(&path, &text) {
-        Ok(()) => json!({ "ok": true, "error": "", "count": entries.len() }),
+        Ok(()) => json!({ "ok": true, "error": "", "count": entries.len(), "backup": backup }),
         Err(e) => json!({ "ok": false, "error": e.to_string(), "count": 0 }),
     }
 }
@@ -998,6 +1014,7 @@ mod tests {
                 ("LoadingTimeMax".into(), "120".into()),
             ],
             None,
+            "tester",
         );
         assert_eq!(code, 200);
         let sha = body["sha256"].as_str().unwrap().to_string();
@@ -1008,6 +1025,7 @@ mod tests {
             dir.path(),
             &[("LoadingTimeMax".into(), "90".into())],
             Some("deadbeef"),
+            "tester",
         );
         assert_eq!(code409, 409);
         assert_eq!(b409["code"], "conflict");
@@ -1018,6 +1036,7 @@ mod tests {
             dir.path(),
             &[("LoadingTimeMax".into(), "90".into())],
             Some(&sha),
+            "tester",
         );
         assert_eq!(code2, 200);
 
@@ -1027,6 +1046,7 @@ mod tests {
             &["_Map_One".into(), "_Map_Two".into()],
             None,
             false,
+            "tester",
         );
         assert_eq!(mc1, 200);
         let (mc_conflict, b_cf) = op_maps_dir(
@@ -1034,6 +1054,7 @@ mod tests {
             &["_Map_One".into()],
             Some(&["_Wrong".into()]),
             false,
+            "tester",
         );
         assert_eq!(mc_conflict, 409);
         assert_eq!(b_cf["code"], "conflict");
@@ -1042,6 +1063,7 @@ mod tests {
             &["_Map_One".into()],
             Some(&["_Map_One".into(), "_Map_Two".into()]),
             false,
+            "tester",
         );
         assert_eq!(mc_drop, 409);
         assert_eq!(b_dp["code"], "would_drop");
@@ -1050,14 +1072,25 @@ mod tests {
             &["_Map_One".into()],
             Some(&["_Map_One".into(), "_Map_Two".into()]),
             true,
+            "tester",
         );
         assert_eq!(mc_ok, 200);
 
         // ban / unban
-        op_ban_dir(dir.path(), &["12345".into()], 999999.0, 1_760_000_000).unwrap();
+        op_ban_dir(
+            dir.path(),
+            &["12345".into()],
+            999999.0,
+            1_760_000_000,
+            "tester",
+        )
+        .unwrap();
         let bans_val = op_bans_dir(dir.path());
         assert_eq!(bans_val["bans"]["12345"], "2147483647");
-        assert_eq!(op_unban_dir(dir.path(), &["12345".into()]).unwrap(), 1);
+        assert_eq!(
+            op_unban_dir(dir.path(), &["12345".into()], "tester").unwrap(),
+            1
+        );
     }
 
     #[test]

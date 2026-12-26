@@ -6,6 +6,7 @@ import {
   ArrowUp,
   CheckCircle2,
   FileText,
+  History,
   Map as MapIcon,
   Plus,
   RefreshCw,
@@ -26,7 +27,16 @@ import { ApiError, api } from "../api";
 import { useAppState, type LobbySideTab } from "../composables/useAppState";
 import { prefetchAvatars } from "../composables/useAvatars";
 import { GAME_FIELDS, type GameFieldSpec } from "../gamefields";
-import type { BanDetail, GuardConfig, GuardUnit, RoomVariablesResponse } from "../types";
+import type {
+  BanDetail,
+  BanSyncPersist,
+  BanSyncRoomPlan,
+  BansDiffSummary,
+  GuardConfig,
+  GuardUnit,
+  RoomVariablesResponse,
+} from "../types";
+import BackupManagerModal from "./BackupManagerModal.vue";
 import SteamAvatar from "./SteamAvatar.vue";
 import UnitThumb from "./UnitThumb.vue";
 import { formatMapTitle, parseMapMeta, type MapSizeFilter } from "../utils/mapMeta";
@@ -97,6 +107,30 @@ const activeSubTab = computed<LobbySideTab>({
     lobbySideTab.value = v;
   },
 });
+
+// ---- 硬盘备份与回滚 ----
+const backupModalOpen = ref(false);
+const backupModalKind = ref<"bans" | "maps" | "variables" | "all">("bans");
+
+function openBackupModal(kind: "bans" | "maps" | "variables" | "all") {
+  backupModalKind.value = kind;
+  backupModalOpen.value = true;
+}
+
+async function onBackupRestored() {
+  const kind = backupModalKind.value;
+  if (kind === "bans") {
+    await loadBans();
+  } else if (kind === "maps") {
+    await refreshRotation(false);
+  } else if (kind === "variables") {
+    await loadRoomVariables({ silent: true });
+  } else {
+    await loadBans();
+    await refreshRotation(false);
+    await loadRoomVariables({ silent: true });
+  }
+}
 
 // ---- 地图与轮换 ----
 const mapSearch = ref("");
@@ -647,6 +681,105 @@ const banDetails = ref<Record<string, BanDetail>>({});
 const bansLoading = ref(false);
 const banSearch = ref("");
 const banSyncBusy = ref(false);
+const bansDiff = ref<BansDiffSummary | null>(null);
+
+// ---- 本页直接添加封禁 ----
+const addBanOpen = ref(false);
+const addBanIdsText = ref("");
+const addBanScope = ref<"room" | "global">("room");
+const addBanHours = ref<number>(24);
+const addBanReason = ref("");
+const addBanBusy = ref(false);
+const ADD_BAN_QUICK_HOURS: Array<{ h: number; label: string }> = [
+  { h: 1, label: "1时" },
+  { h: 24, label: "1天" },
+  { h: 168, label: "7天" },
+  { h: 720, label: "30天" },
+  { h: 876000, label: "永久" },
+];
+
+// ---- 全服封禁合并重写预演 & 结果弹窗 ----
+const banPlanOpen = ref(false);
+const banPlanLoading = ref(false);
+const banPlanExecuting = ref(false);
+const banPlanExecuted = ref(false);
+const banPlanError = ref("");
+const banPlanRooms = ref<string[]>([]);
+const banPlanPersist = ref<BanSyncPersist | null>(null);
+const excludedPartialIds = ref<string[]>([]);
+
+function resetAddBanForm() {
+  addBanIdsText.value = "";
+  addBanScope.value = "room";
+  addBanHours.value = 24;
+  addBanReason.value = "";
+}
+
+function parseBanIdList(raw: string): string[] {
+  const parts = raw
+    .split(/[\s,;，；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!parts.length) return [];
+  const bad = parts.find((s) => !/^\d{1,20}$/.test(s));
+  if (bad) {
+    toast(`存在非法欧根 ID：${bad}（必须是纯数字）`, "error");
+    return [];
+  }
+  return Array.from(new Set(parts));
+}
+
+async function submitAddBan() {
+  const r = currentRoom.value;
+  if (!r || addBanBusy.value) return;
+  const ids = parseBanIdList(addBanIdsText.value);
+  if (!ids.length) {
+    toast("请输入至少一个合法的欧根 ID", "error");
+    return;
+  }
+  const targetRooms =
+    addBanScope.value === "global"
+      ? rooms.value.filter((rm) => can("ban", rm.id)).map((rm) => rm.id)
+      : [r.id];
+  if (!targetRooms.length) {
+    toast("没有可写入的授权房间", "error");
+    return;
+  }
+  addBanBusy.value = true;
+  try {
+    const res = await api.ban(
+      r.id,
+      ids.length === 1 ? ids[0] : ids,
+      Number(addBanHours.value) || 24,
+      targetRooms,
+      {
+        reason: addBanReason.value.trim(),
+        merge_all: false,
+        scope: addBanScope.value,
+      }
+    );
+    const fallback =
+      addBanScope.value === "global"
+        ? `已封禁 ${ids.length} 个目标（覆盖 ${targetRooms.length} 个房间）`
+        : `已在 ${roomDisplayName(r.id)} 封禁 ${ids.length} 个目标`;
+    toast(res.summary || fallback, "success");
+    resetAddBanForm();
+    addBanOpen.value = false;
+    await loadBans();
+  } catch (e: any) {
+    toast(e?.message || "添加封禁失败", "error");
+  } finally {
+    addBanBusy.value = false;
+  }
+}
+
+function toggleExcludedPartial(id: string) {
+  if (excludedPartialIds.value.includes(id)) {
+    excludedPartialIds.value = excludedPartialIds.value.filter((x) => x !== id);
+  } else {
+    excludedPartialIds.value = [...excludedPartialIds.value, id];
+  }
+}
 
 const filteredBanEntries = computed(() => {
   const q = banSearch.value.trim();
@@ -701,6 +834,19 @@ async function loadBans() {
   } finally {
     if (seq === bansReqSeq) bansLoading.value = false;
   }
+  // 顺带静默拉取全服差异徽标，失败不打扰用户
+  if (seq === bansReqSeq && currentRoom.value?.id === targetRoom) {
+    try {
+      const diff = await api.getBansDiff(targetRoom);
+      if (seq === bansReqSeq && currentRoom.value?.id === targetRoom) {
+        bansDiff.value = diff;
+      }
+    } catch {
+      if (seq === bansReqSeq && currentRoom.value?.id === targetRoom) {
+        bansDiff.value = null;
+      }
+    }
+  }
 }
 
 async function doUnban(pid: string, globalAll = false) {
@@ -710,11 +856,12 @@ async function doUnban(pid: string, globalAll = false) {
     ? rooms.value.filter((rm) => can("ban", rm.id)).map((rm) => rm.id)
     : [r.id];
   try {
-    await api.unban(r.id, pid, targetRooms, { merge_all: globalAll });
+    const res = await api.unban(r.id, pid, targetRooms, { merge_all: globalAll });
     toast(
-      globalAll
-        ? `已全服解封 #${pid}（${targetRooms.length} 房）`
-        : `已从 ${roomDisplayName(r.id)} 解封 #${pid}`,
+      res.summary ||
+        (globalAll
+          ? `已全服解封 #${pid}（${targetRooms.length} 房）`
+          : `已从 ${roomDisplayName(r.id)} 解封 #${pid}`),
       "success"
     );
     await loadBans();
@@ -723,34 +870,92 @@ async function doUnban(pid: string, globalAll = false) {
   }
 }
 
-async function doBanSyncAll() {
+function banPlanStatusText(plan: BanSyncRoomPlan) {
+  const raw = (plan.status || "").trim();
+  if (banPlanExecuted.value) {
+    if (raw) return raw;
+    return plan.updated ? "已写入" : "无变化跳过";
+  }
+  if (raw) return raw;
+  return plan.changed ? "待写入（预览）" : "无变化跳过";
+}
+
+function banPlanStatusClass(plan: BanSyncRoomPlan) {
+  const txt = banPlanStatusText(plan);
+  if (/失败|错误|异常|error/i.test(txt)) return "is-pact";
+  if (banPlanExecuted.value) {
+    return plan.updated ? "is-ok" : "is-neutral";
+  }
+  return plan.changed ? "is-warn" : "is-neutral";
+}
+
+async function openBanSyncPreview() {
   const r = currentRoom.value;
   if (!r) return;
   const targetRooms = rooms.value.filter((rm) => can("ban", rm.id)).map((rm) => rm.id);
   if (!targetRooms.length) return;
-  if (
-    !(await askConfirm({
-      title: "全服封禁名单合并重写",
-      message: `确定读取这 ${targetRooms.length} 个房间的封禁名单、清理过期/溢出/注释并全量重写对齐吗？`,
-      confirmText: "开始合并重写",
-    }))
-  ) {
-    return;
-  }
-  banSyncBusy.value = true;
+  banPlanRooms.value = targetRooms;
+  banPlanOpen.value = true;
+  banPlanExecuted.value = false;
+  banPlanError.value = "";
+  banPlanPersist.value = null;
+  excludedPartialIds.value = [];
+  await recalcBanPlan();
+}
+
+async function recalcBanPlan() {
+  const r = currentRoom.value;
+  if (!r || !banPlanRooms.value.length) return;
+  banPlanLoading.value = true;
+  banPlanError.value = "";
   try {
-    const res = await api.banSync(r.id, { rooms: targetRooms, merge_all: true });
+    const res = await api.banSync(r.id, {
+      rooms: banPlanRooms.value,
+      merge_all: true,
+      dry_run: true,
+      exclude_ids: excludedPartialIds.value.length ? [...excludedPartialIds.value] : undefined,
+    });
+    banPlanPersist.value = res.persist;
+    banPlanExecuted.value = false;
+  } catch (e: any) {
+    banPlanError.value = e?.message || "预览计算失败";
+  } finally {
+    banPlanLoading.value = false;
+  }
+}
+
+async function executeBanSync() {
+  const r = currentRoom.value;
+  if (!r || !banPlanRooms.value.length || banPlanExecuting.value) return;
+  banPlanExecuting.value = true;
+  banPlanError.value = "";
+  try {
+    const res = await api.banSync(r.id, {
+      rooms: banPlanRooms.value,
+      merge_all: true,
+      exclude_ids: excludedPartialIds.value.length ? [...excludedPartialIds.value] : undefined,
+    });
     const p = res.persist;
+    banPlanPersist.value = p;
+    banPlanExecuted.value = true;
+    const updated = p.updated_rooms ?? (p.per_room || []).filter((x) => x.updated).length;
+    const skipped = p.skipped_rooms ?? (p.per_room || []).filter((x) => !x.updated).length;
     toast(
-      `全服合并重写完成：共 ${p.total_bans} 条，清理过期 ${p.expired_pruned} 条，修正溢出 ${p.clamped_overflow} 条`,
+      `全服合并重写完成：共 ${p.total_bans} 条，写入 ${updated} 房，跳过 ${skipped} 房，清理过期 ${p.expired_pruned} 条，修正溢出 ${p.clamped_overflow} 条`,
       "success"
     );
     await loadBans();
   } catch (e: any) {
-    toast(e?.message || "全服合并重写失败", "error");
+    banPlanError.value = e?.message || "全服合并重写失败";
+    toast(banPlanError.value, "error");
   } finally {
-    banSyncBusy.value = false;
+    banPlanExecuting.value = false;
   }
+}
+
+function closeBanPlan() {
+  if (banPlanExecuting.value) return;
+  banPlanOpen.value = false;
 }
 
 function formatEndTs(tsStr: string) {
@@ -773,6 +978,15 @@ function resetRoomLocalDrafts(container?: string) {
   lastRescan.value = null;
   bansMap.value = {};
   banDetails.value = {};
+  bansDiff.value = null;
+  addBanOpen.value = false;
+  addBanScope.value = "room";
+  addBanIdsText.value = "";
+  banPlanOpen.value = false;
+  banPlanPersist.value = null;
+  banPlanExecuted.value = false;
+  banPlanError.value = "";
+  excludedPartialIds.value = [];
   for (const f of GAME_FIELDS) {
     values[f.var] = f.defaultVal;
   }
@@ -1366,6 +1580,14 @@ onMounted(async () => {
             <div class="flex items-center gap-1">
               <button
                 type="button"
+                class="btn btn-sm btn-subtle"
+                title="查看地图池硬盘备份并一键回滚"
+                @click="openBackupModal('maps')"
+              >
+                <History class="w-3 h-3" />备份与回滚
+              </button>
+              <button
+                type="button"
                 :disabled="mapBusy === 'rot-refresh'"
                 class="btn btn-sm btn-subtle"
                 :title="`重新读取服务器真实 ${rotationFileName}`"
@@ -1630,14 +1852,24 @@ onMounted(async () => {
             <span class="font-medium text-[var(--ink)] flex items-center gap-1.5">
               <FileText class="w-3 h-3" />variables.ini 文件信息
             </span>
-            <button
-              type="button"
-              :disabled="varsLoading"
-              class="btn btn-sm btn-subtle"
-              @click="refreshVariables"
-            >
-              <RefreshCw class="w-3 h-3" :class="varsLoading ? 'animate-spin' : ''" />刷新
-            </button>
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                class="btn btn-sm btn-subtle"
+                title="查看永久配置硬盘备份并一键回滚"
+                @click="openBackupModal('variables')"
+              >
+                <History class="w-3 h-3" />备份与回滚
+              </button>
+              <button
+                type="button"
+                :disabled="varsLoading"
+                class="btn btn-sm btn-subtle"
+                @click="refreshVariables"
+              >
+                <RefreshCw class="w-3 h-3" :class="varsLoading ? 'animate-spin' : ''" />刷新
+              </button>
+            </div>
           </div>
           <div class="font-mono text-[10px] text-[var(--ink-2)] break-all" :title="varsResp?.path || ''">
             {{ varsResp?.path || (varsLoading ? "正在读取..." : "（未加载）") }}
@@ -2264,22 +2496,155 @@ onMounted(async () => {
 
       <!-- 5. 封禁名单 -->
       <template v-else>
-        <div class="flex items-center justify-between gap-2">
-          <span class="font-semibold text-[var(--pact)] flex items-center gap-1.5">
-            <ShieldAlert class="w-4 h-4" />持久化封禁名单（{{ Object.keys(bansMap).length }}）
-          </span>
-          <div class="flex items-center gap-2">
+        <div class="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/60 p-3 space-y-2">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="font-semibold text-[var(--pact)] flex items-center gap-1.5 flex-wrap">
+                <ShieldAlert class="w-4 h-4" />
+                当前容器独立封禁名单 · {{ currentRoom ? roomDisplayName(currentRoom.id) : "" }}（{{ Object.keys(bansMap).length }}）
+              </div>
+              <div class="text-[10px] sm:text-[11px] text-[var(--ink-3)] mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <span>容器 ID：<span class="font-mono text-[var(--ink-2)]">{{ currentRoom.id }}</span></span>
+                <span>· 仅当前 Docker 容器独立名单（写盘文件 <code>settings/banned_clients.ini</code>）</span>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                title="在本页直接按欧根 ID 添加封禁（支持批量、仅当前容器或全服）"
+                @click="addBanOpen = !addBanOpen"
+              >
+                <Plus class="w-3.5 h-3.5" />添加封禁
+              </button>
+              <button
+                type="button"
+                :disabled="banSyncBusy"
+                class="btn btn-sm btn-danger"
+                title="先预览全服并集差异，再确认合并重写对齐"
+                @click="openBanSyncPreview"
+              >
+                {{ banSyncBusy ? "同步中..." : "全服合并重写" }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-subtle"
+                title="查看封禁名单硬盘备份并一键回滚"
+                @click="openBackupModal('bans')"
+              >
+                <History class="w-3.5 h-3.5" />备份与回滚
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-subtle"
+                :disabled="bansLoading"
+                @click="loadBans"
+              >
+                <RefreshCw class="w-3.5 h-3.5" :class="bansLoading ? 'animate-spin' : ''" />刷新
+              </button>
+            </div>
+          </div>
+
+          <div v-if="bansDiff" class="flex flex-wrap items-center gap-1.5">
+            <span
+              v-if="bansDiff.diff_rooms === 0 && bansDiff.total_rooms > 1"
+              class="status-tag is-ok"
+            >
+              <CheckCircle2 class="w-3 h-3" />与全服 {{ bansDiff.total_rooms }} 房完全一致
+            </span>
+            <button
+              v-else-if="bansDiff.diff_rooms > 0"
+              type="button"
+              class="status-tag is-warn cursor-pointer hover:opacity-85"
+              title="点击预览全服封禁合并重写"
+              @click="openBanSyncPreview"
+            >
+              <AlertTriangle class="w-3 h-3" />
+              与全服有 {{ bansDiff.diff_rooms }} 房差异（本房缺 {{ bansDiff.missing_in_this_room }} / 多 {{ bansDiff.extra_in_this_room }}）· 点击预览对齐
+            </button>
+          </div>
+        </div>
+
+        <!-- 本页直接添加封禁（一次批量写入只生 1 份备份） -->
+        <div
+          v-if="addBanOpen"
+          class="rounded-xl border border-dashed border-[var(--border)] p-3 space-y-2.5"
+        >
+          <div class="font-medium text-[var(--ink)] flex items-center gap-1.5">
+            <Plus class="w-3.5 h-3.5" />本页直接添加封禁
+            <span class="text-[10px] font-normal text-[var(--ink-3)]">支持一次批量提交多个欧根 ID，仅生成 1 份备份</span>
+          </div>
+          <textarea
+            v-model="addBanIdsText"
+            rows="2"
+            placeholder="输入一个或多个欧根 ID（逗号 / 空格 / 换行分隔）"
+            class="field-input w-full text-xs font-mono resize-y"
+          />
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="segmented-track inline-flex items-center gap-0.5 text-[11px]">
+              <button
+                type="button"
+                class="segmented-item px-2.5 py-1 cursor-pointer"
+                :class="addBanScope === 'room' ? 'segmented-item-active' : ''"
+                @click="addBanScope = 'room'"
+              >
+                仅当前容器（默认）
+              </button>
+              <button
+                type="button"
+                class="segmented-item px-2.5 py-1 cursor-pointer"
+                :class="addBanScope === 'global' ? 'segmented-item-active !text-[var(--pact)]' : ''"
+                @click="addBanScope = 'global'"
+              >
+                全服（全部授权房）
+              </button>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <input
+                v-model.number="addBanHours"
+                type="number"
+                min="1"
+                max="876000"
+                class="field-input w-24 text-xs font-mono"
+              />
+              <span class="text-[11px] text-[var(--ink-3)]">小时</span>
+            </div>
+            <div class="flex items-center gap-1 flex-wrap">
+              <button
+                v-for="q in ADD_BAN_QUICK_HOURS"
+                :key="q.h"
+                type="button"
+                class="btn btn-sm btn-subtle"
+                :class="Number(addBanHours) === q.h ? '!text-[var(--pact)] font-semibold' : ''"
+                @click="addBanHours = q.h"
+              >
+                {{ q.label }}
+              </button>
+            </div>
+          </div>
+          <input
+            v-model="addBanReason"
+            type="text"
+            maxlength="200"
+            placeholder="封禁理由（选填，仅记网页账本）"
+            class="field-input w-full text-xs"
+          />
+          <div class="flex justify-end gap-2">
             <button
               type="button"
-              :disabled="banSyncBusy"
-              class="btn btn-sm btn-danger"
-              title="读取全部授权房间 banned_clients.ini，清理过期/注释/溢出并全量重写对齐"
-              @click="doBanSyncAll"
+              class="btn btn-sm btn-subtle"
+              :disabled="addBanBusy"
+              @click="addBanOpen = false; resetAddBanForm()"
             >
-              {{ banSyncBusy ? "同步中..." : "全服合并重写" }}
+              取消
             </button>
-            <button type="button" class="btn btn-sm btn-subtle btn-icon" @click="loadBans">
-              <RefreshCw class="w-3.5 h-3.5" :class="bansLoading ? 'animate-spin' : ''" />
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="addBanBusy"
+              @click="submitAddBan"
+            >
+              {{ addBanBusy ? "提交中..." : "确认添加封禁" }}
             </button>
           </div>
         </div>
@@ -2353,9 +2718,10 @@ onMounted(async () => {
                 <button
                   type="button"
                   class="btn btn-sm btn-subtle"
+                  title="仅从当前容器解封"
                   @click="doUnban(item.pid, false)"
                 >
-                  解封
+                  仅本房解封
                 </button>
                 <button
                   v-if="rooms.filter((rm) => can('ban', rm.id)).length > 1"
@@ -2364,7 +2730,7 @@ onMounted(async () => {
                   title="从所有授权房间同时解封"
                   @click="doUnban(item.pid, true)"
                 >
-                  全服
+                  全服解封
                 </button>
               </div>
             </div>
@@ -2389,4 +2755,204 @@ onMounted(async () => {
       </template>
     </div>
   </section>
+
+  <BackupManagerModal
+    :open="backupModalOpen"
+    :room-id="currentRoom?.id || ''"
+    :room-label="currentRoom ? roomDisplayName(currentRoom.id) : ''"
+    :kind="backupModalKind"
+    @close="backupModalOpen = false"
+    @restored="onBackupRestored"
+  />
+
+  <!-- 全服封禁合并重写预演 & 结果弹窗 -->
+  <div
+    v-if="banPlanOpen"
+    class="modal-backdrop fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+    @click.self="closeBanPlan"
+  >
+    <div class="modal-panel surface-card w-full max-w-3xl rounded-2xl p-5 space-y-4 text-xs max-h-[90vh] overflow-y-auto">
+      <div class="flex items-start justify-between gap-2">
+        <div>
+          <h3 class="text-sm font-semibold text-[var(--ink)] flex items-center gap-1.5">
+            <ShieldAlert class="w-4 h-4 text-[var(--pact)]" />
+            {{ banPlanExecuted ? "全服封禁合并重写结果" : "全服封禁合并重写预演" }}
+          </h3>
+          <div class="text-[11px] text-[var(--ink-3)] mt-0.5">
+            读取 {{ banPlanRooms.length }} 个授权房间的封禁名单，按跨服并集对齐并清理过期 / 溢出；仅写入有变化的房间。
+          </div>
+        </div>
+        <button
+          type="button"
+          class="btn btn-sm btn-subtle btn-icon shrink-0"
+          :disabled="banPlanExecuting"
+          aria-label="关闭弹窗"
+          @click="closeBanPlan"
+        >
+          <X class="w-3.5 h-3.5" />
+        </button>
+      </div>
+
+      <div v-if="banPlanError" class="alert-banner is-danger">
+        <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
+        <span>{{ banPlanError }}</span>
+      </div>
+
+      <div v-if="banPlanLoading" class="py-8 text-center text-[var(--ink-3)] flex items-center justify-center gap-2">
+        <RefreshCw class="w-4 h-4 animate-spin" />正在计算全服并集差异预览...
+      </div>
+
+      <template v-else-if="banPlanPersist">
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+          <div class="surface-subtle rounded-xl px-3 py-2">
+            <div class="text-[10px] text-[var(--ink-3)]">涉及房间数</div>
+            <div class="text-base font-semibold text-[var(--ink)] tabular-nums">{{ banPlanPersist.rooms_count ?? banPlanRooms.length }}</div>
+          </div>
+          <div class="surface-subtle rounded-xl px-3 py-2">
+            <div class="text-[10px] text-[var(--ink-3)]">跨服并集总封禁数</div>
+            <div class="text-base font-semibold text-[var(--ink)] tabular-nums">{{ banPlanPersist.total_bans }}</div>
+          </div>
+          <div class="surface-subtle rounded-xl px-3 py-2">
+            <div class="text-[10px] text-[var(--ink-3)]">将清理过期数</div>
+            <div class="text-base font-semibold text-[var(--warn)] tabular-nums">{{ banPlanPersist.expired_pruned }}</div>
+          </div>
+          <div class="surface-subtle rounded-xl px-3 py-2">
+            <div class="text-[10px] text-[var(--ink-3)]">将修正溢出数</div>
+            <div class="text-base font-semibold text-[var(--warn)] tabular-nums">{{ banPlanPersist.clamped_overflow }}</div>
+          </div>
+          <div class="surface-subtle rounded-xl px-3 py-2">
+            <div class="text-[10px] text-[var(--ink-3)]">{{ banPlanExecuted ? "已写入房间数" : "需写入房间数" }}</div>
+            <div class="text-base font-semibold text-[var(--pact)] tabular-nums">
+              {{
+                banPlanExecuted
+                  ? (banPlanPersist.updated_rooms ?? 0)
+                  : (banPlanPersist.per_room || []).filter((p) => p.changed).length
+              }}
+            </div>
+          </div>
+          <div class="surface-subtle rounded-xl px-3 py-2">
+            <div class="text-[10px] text-[var(--ink-3)]">无变化跳过房间数</div>
+            <div class="text-base font-semibold text-[var(--ink-2)] tabular-nums">
+              {{
+                banPlanExecuted
+                  ? (banPlanPersist.skipped_rooms ?? 0)
+                  : (banPlanPersist.per_room || []).filter((p) => !p.changed).length
+              }}
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-if="banPlanPersist.partial_ids && banPlanPersist.partial_ids.length"
+          class="rounded-xl bg-[var(--warn-soft)] border border-[var(--warn)]/30 p-3 space-y-2"
+        >
+          <div class="font-medium text-[var(--warn)] flex items-center gap-1.5">
+            <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
+            以下 ID 仅存在于部分房间（可能曾在某些房单独解封过），勾选排除则本次<strong>不会</strong>回写到缺失房间
+          </div>
+          <div class="max-h-36 overflow-y-auto space-y-1">
+            <label
+              v-for="p in banPlanPersist.partial_ids"
+              :key="p.id"
+              class="flex items-center gap-2 cursor-pointer text-[11px] text-[var(--ink)]"
+            >
+              <input
+                type="checkbox"
+                class="rounded"
+                :checked="excludedPartialIds.includes(p.id)"
+                :disabled="banPlanExecuting"
+                @change="toggleExcludedPartial(p.id)"
+              />
+              <span class="font-mono">#{{ p.id }}</span>
+              <span v-if="p.name" class="truncate max-w-[180px]">({{ p.name }})</span>
+              <span class="text-[10px] text-[var(--ink-2)]">
+                · 所在 {{ p.present_rooms.length }} 房 / 缺失 {{ p.missing_rooms.length }} 房
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div class="space-y-1.5">
+          <div class="font-medium text-[var(--ink-2)] flex items-center justify-between">
+            <span>逐房变更 / 执行结果（{{ banPlanPersist.per_room?.length || 0 }} 房）</span>
+            <span v-if="banPlanExecuted" class="status-tag is-ok">已执行</span>
+            <span v-else class="status-tag is-warn">预览（尚未写入）</span>
+          </div>
+          <div class="max-h-[300px] overflow-y-auto space-y-1.5 pr-0.5">
+            <div
+              v-for="plan in banPlanPersist.per_room || []"
+              :key="plan.room"
+              class="surface-subtle rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+            >
+              <div class="min-w-0">
+                <div class="font-medium text-[var(--ink)] flex items-center gap-1.5 flex-wrap">
+                  <span>{{ roomDisplayName(plan.room) }}</span>
+                  <span class="font-mono text-[10px] text-[var(--ink-3)]">{{ plan.room }}</span>
+                </div>
+                <div class="text-[11px] text-[var(--ink-2)] tabular-nums">
+                  {{ plan.current_count }} 条 → 目标 {{ plan.target_count }} 条
+                </div>
+                <div class="text-[10px] text-[var(--ink-3)]">
+                  <template v-if="plan.online_players > 0">
+                    在线 {{ plan.online_players }} 人 · 写盘不踢人，下次重启生效
+                  </template>
+                  <template v-else>空房 · 5分钟自动重载</template>
+                </div>
+              </div>
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span v-if="plan.will_add && plan.will_add.length" class="status-tag is-ok">
+                  新增 +{{ plan.will_add.length }}
+                </span>
+                <span v-if="plan.will_remove && plan.will_remove.length" class="status-tag is-warn">
+                  移除 -{{ plan.will_remove.length }}
+                </span>
+                <span v-if="plan.expired_pruned" class="status-tag is-neutral">
+                  过期 -{{ plan.expired_pruned }}
+                </span>
+                <span v-if="plan.clamped_overflow" class="status-tag is-warn">
+                  溢出修正 {{ plan.clamped_overflow }}
+                </span>
+                <span class="status-tag" :class="banPlanStatusClass(plan)">
+                  {{ banPlanStatusText(plan) }}
+                </span>
+              </div>
+            </div>
+            <div
+              v-if="!(banPlanPersist.per_room && banPlanPersist.per_room.length)"
+              class="py-4 text-center text-[var(--ink-3)]"
+            >
+              后端未返回逐房明细
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <div class="flex justify-end gap-2 pt-1 border-t border-[var(--border)]">
+        <button
+          type="button"
+          class="btn btn-sm btn-subtle"
+          :disabled="banPlanExecuting"
+          @click="closeBanPlan"
+        >
+          关闭
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-subtle"
+          :disabled="banPlanLoading || banPlanExecuting"
+          @click="recalcBanPlan"
+        >
+          <RefreshCw class="w-3 h-3" :class="banPlanLoading ? 'animate-spin' : ''" />重新计算预览
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-danger"
+          :disabled="banPlanLoading || banPlanExecuting || !banPlanPersist"
+          @click="executeBanSync"
+        >
+          {{ banPlanExecuting ? "执行中..." : banPlanExecuted ? "再次执行全服合并重写" : "执行全服合并重写" }}
+        </button>
+      </div>
+    </div>
+  </div>
 </template>

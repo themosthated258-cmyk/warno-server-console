@@ -36,7 +36,7 @@ use crate::db::{
     AuthDB, AuthUser, CreateUserInput, LoginRateLimiter, UpdateUserInput, now_epoch,
     permission_labels_json, role_defaults_json, role_labels_json,
 };
-use crate::ops::OpsBridge;
+use crate::ops::{BanSyncRequest, OpsBridge};
 use crate::stats_db::StatsDB;
 use crate::store::{Store, load_config_sites, spawn_site_pollers};
 use crate::traffic::TrafficMeter;
@@ -1510,6 +1510,26 @@ async fn handle_api_get(
             );
         }
         match tail[0].as_str() {
+            "backups" => {
+                let kind = query
+                    .get("kind")
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty());
+                let req_perm = match kind {
+                    Some("bans") => "ban",
+                    Some("variables") | Some("admins") => "config_edit",
+                    Some("maps") => "room_ops",
+                    _ => "room_ops",
+                };
+                let (user, _) = match auth_check(ctx, headers, req_perm, Some(&room), true) {
+                    Ok(v) => v,
+                    Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+                };
+                return match ctx.ops.list_backups(&room, kind).await {
+                    Ok(v) => json_resp(ctx, headers, user.as_ref(), 200, v, &[]),
+                    Err(e) => agent_err_resp(ctx, headers, user.as_ref(), e),
+                };
+            }
             "rcon-history" => {
                 let (user, _) = match auth_check(ctx, headers, "rcon", Some(&room), true) {
                     Ok(v) => v,
@@ -1632,6 +1652,25 @@ async fn handle_api_get(
                         }
                         json_resp(ctx, headers, user.as_ref(), 200, v, &[])
                     }
+                    Err(e) => agent_err_resp(ctx, headers, user.as_ref(), e),
+                };
+            }
+            "bans-diff" => {
+                let (user, _) = match auth_check(ctx, headers, "ban", Some(&room), true) {
+                    Ok(v) => v,
+                    Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+                };
+                let mut allowed: Vec<String> = ctx
+                    .store
+                    .all_canonical_rooms()
+                    .into_iter()
+                    .filter(|r| user.as_ref().is_some_and(|u| u.can("ban", Some(r))))
+                    .collect();
+                if allowed.is_empty() {
+                    allowed.push(room.clone());
+                }
+                return match ctx.ops.bans_diff(&room, &allowed).await {
+                    Ok(v) => json_resp(ctx, headers, user.as_ref(), 200, v, &[]),
                     Err(e) => agent_err_resp(ctx, headers, user.as_ref(), e),
                 };
             }
@@ -2171,6 +2210,24 @@ async fn handle_api_post(
                             Err(e) => return agent_err_resp(ctx, headers, user.as_ref(), e),
                         }
                     }
+                    "bans" => {
+                        if room.is_empty() {
+                            return json_resp(
+                                ctx,
+                                headers,
+                                user.as_ref(),
+                                400,
+                                json!({ "ok": false, "error": "缺少 room" }),
+                                &[],
+                            );
+                        }
+                        match ctx.ops.get_bans(room).await {
+                            Ok(v) => {
+                                json!({ "bans": v.get("bans").cloned().unwrap_or(json!({})) })
+                            }
+                            Err(e) => return agent_err_resp(ctx, headers, user.as_ref(), e),
+                        }
+                    }
                     _ => {
                         return json_resp(
                             ctx,
@@ -2334,6 +2391,58 @@ async fn handle_api_post(
                             .await
                     }
                 }
+                "bans" => {
+                    let snap_bans = payload
+                        .get("bans")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    match ctx.ops.get_bans(&room).await {
+                        Ok(cur) => {
+                            let cur_bans = cur
+                                .get("bans")
+                                .and_then(Value::as_object)
+                                .cloned()
+                                .unwrap_or_default();
+                            let remove_ids: Vec<String> = cur_bans
+                                .keys()
+                                .filter(|k| !snap_bans.contains_key(*k))
+                                .cloned()
+                                .collect();
+                            let mut add_map = indexmap::IndexMap::new();
+                            for (k, v) in &snap_bans {
+                                let ts = v
+                                    .as_i64()
+                                    .or_else(|| {
+                                        v.as_str().and_then(|s| s.trim().parse::<i64>().ok())
+                                    })
+                                    .or_else(|| {
+                                        v.as_str()
+                                            .and_then(|s| s.trim().parse::<f64>().ok())
+                                            .map(|f| f as i64)
+                                    });
+                                if let Some(ts) = ts
+                                    && ts > 0
+                                {
+                                    add_map.insert(k.clone(), ts);
+                                }
+                            }
+                            let req = BanSyncRequest {
+                                rooms: vec![room.clone()],
+                                add_ids: Vec::new(),
+                                remove_ids,
+                                exclude_ids: Vec::new(),
+                                add_map,
+                                hours: 0.0,
+                                merge_all: false,
+                                dry_run: false,
+                                reason: "从快照回滚封禁名单".to_string(),
+                            };
+                            ctx.ops.ban_sync(&room, &req, user.as_ref()).await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
                 _ => Err(AgentError::http(400, None, "不支持回滚该 scope")),
             };
             db.log_audit(
@@ -2391,6 +2500,92 @@ async fn handle_api_post(
             );
         }
         let action = tail[0].as_str();
+        if action == "backups" {
+            let sub = tail.get(1).map(String::as_str).unwrap_or("");
+            if sub != "restore" && sub != "delete" {
+                return json_resp(
+                    ctx,
+                    headers,
+                    None,
+                    404,
+                    json!({ "ok": false, "error": "未知备份操作" }),
+                    &[],
+                );
+            }
+            let mut files: Vec<String> = Vec::new();
+            if sub == "restore" {
+                let f = body.get("file").and_then(Value::as_str).unwrap_or("");
+                if !f.is_empty() {
+                    files.push(f.to_string());
+                }
+            } else {
+                files = parse_string_vec(body.get("files"));
+                if files.is_empty() {
+                    let f = json_to_string(body.get("file"));
+                    if !f.is_empty() {
+                        files.push(f);
+                    }
+                }
+            }
+            let mut perms: HashSet<&str> = HashSet::new();
+            for f in &files {
+                let p = if f.starts_with("banned_clients.ini.bak-") {
+                    "ban"
+                } else if f.starts_with("maps.") {
+                    "room_ops"
+                } else {
+                    "config_edit"
+                };
+                perms.insert(p);
+            }
+            let req_perm = if perms.len() == 1 {
+                *perms.iter().next().unwrap()
+            } else {
+                "config_edit"
+            };
+            let (user, _) = match auth_check(ctx, headers, req_perm, Some(&room), true) {
+                Ok(v) => v,
+                Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+            };
+            let actor = user.as_ref().map(|u| u.username.as_str()).unwrap_or("");
+            let role = user.as_ref().map(|u| u.role.as_str()).unwrap_or("");
+            let (r, audit_action, target) = if sub == "restore" {
+                let file = files.first().map(String::as_str).unwrap_or("");
+                (
+                    ctx.ops.restore_backup(&room, file, actor).await,
+                    "backup_restore",
+                    file.to_string(),
+                )
+            } else {
+                (
+                    ctx.ops.delete_backups(&room, &files, actor).await,
+                    "backup_delete",
+                    files.join(","),
+                )
+            };
+            if let Some(ref db) = ctx.db {
+                let detail = if sub == "restore" {
+                    json!({ "file": target })
+                } else {
+                    json!({ "files": files })
+                };
+                db.log_audit(
+                    actor,
+                    role,
+                    ip,
+                    audit_action,
+                    &room,
+                    &target,
+                    &detail,
+                    r.is_ok(),
+                    if r.is_ok() { "ok" } else { "error" },
+                );
+            }
+            return match r {
+                Ok(v) => json_resp(ctx, headers, user.as_ref(), 200, v, &[]),
+                Err(e) => agent_err_resp(ctx, headers, user.as_ref(), e),
+            };
+        }
         let req_perm = match action {
             "kick" | "switch-side" | "rename" => "moderate",
             "ban" | "unban" | "ban-sync" => "ban",
@@ -2509,24 +2704,29 @@ async fn handle_api_post(
                 let rooms = parse_string_vec(body.get("rooms"));
                 let add_ids = parse_string_vec(body.get("add_ids"));
                 let remove_ids = parse_string_vec(body.get("remove_ids"));
+                let exclude_ids = parse_string_vec(body.get("exclude_ids"));
                 let hours = json_to_f64(body.get("hours")).unwrap_or(24.0);
                 let merge_all = body
                     .get("merge_all")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let dry_run = body
+                    .get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let reason = body.get("reason").and_then(Value::as_str).unwrap_or("");
-                ctx.ops
-                    .ban_sync(
-                        &room,
-                        &rooms,
-                        &add_ids,
-                        &remove_ids,
-                        hours,
-                        merge_all,
-                        reason,
-                        user.as_ref(),
-                    )
-                    .await
+                let req = BanSyncRequest {
+                    rooms,
+                    add_ids,
+                    remove_ids,
+                    exclude_ids,
+                    add_map: indexmap::IndexMap::new(),
+                    hours,
+                    merge_all,
+                    dry_run,
+                    reason: reason.to_string(),
+                };
+                ctx.ops.ban_sync(&room, &req, user.as_ref()).await
             }
             "map" => {
                 let m = body.get("map").and_then(Value::as_str).unwrap_or("");
@@ -2845,6 +3045,83 @@ fn handle_api_patch(
 }
 
 fn handle_api_delete(ctx: &WebCtx, path: &str, headers: &HeaderMap, ip: &str) -> Response<Body> {
+    if let Some(rest) = path.strip_prefix("/api/admin/snapshots/") {
+        let raw_id = percent_decode(rest);
+        let (user, _) = match auth_check(ctx, headers, "view", None, true) {
+            Ok(v) => v,
+            Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+        };
+        if user.as_ref().is_none_or(|u| u.role != "superadmin") {
+            return json_resp(
+                ctx,
+                headers,
+                user.as_ref(),
+                403,
+                json!({ "ok": false, "error": "仅超级管理员可操作" }),
+                &[],
+            );
+        }
+        let Some(ref db) = ctx.db else {
+            return json_resp(
+                ctx,
+                headers,
+                user.as_ref(),
+                503,
+                json!({ "ok": false, "error": "未启用数据库" }),
+                &[],
+            );
+        };
+        let Ok(id) = raw_id.parse::<i64>() else {
+            return json_resp(
+                ctx,
+                headers,
+                user.as_ref(),
+                400,
+                json!({ "ok": false, "error": "快照 ID 必须是数字" }),
+                &[],
+            );
+        };
+        let actor = user.as_ref().map(|u| u.username.as_str()).unwrap_or("");
+        return match db.delete_snapshot(id) {
+            Ok(true) => {
+                db.log_audit(
+                    actor,
+                    "superadmin",
+                    ip,
+                    "snapshot_delete",
+                    "",
+                    &format!("#{id}"),
+                    &json!({ "snapshot_id": id }),
+                    true,
+                    "ok",
+                );
+                json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    200,
+                    json!({ "ok": true, "deleted": id }),
+                    &[],
+                )
+            }
+            Ok(false) => json_resp(
+                ctx,
+                headers,
+                user.as_ref(),
+                404,
+                json!({ "ok": false, "error": "快照不存在" }),
+                &[],
+            ),
+            Err(e) => json_resp(
+                ctx,
+                headers,
+                user.as_ref(),
+                500,
+                json!({ "ok": false, "error": e }),
+                &[],
+            ),
+        };
+    }
     let Some(target) = path.strip_prefix("/api/admin/users/") else {
         return json_resp(
             ctx,

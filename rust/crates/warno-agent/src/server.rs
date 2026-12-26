@@ -27,7 +27,7 @@ use warno_core::crypto::{
 };
 use warno_core::deck::guard_filter;
 use warno_core::eugen::{MAX_RCON_LEN, READONLY_RCON_HEADS};
-use warno_core::ini::VALID_ROOM_RE;
+use warno_core::ini::{VALID_ROOM_RE, delete_backup, list_backups_with_diff, restore_backup};
 use warno_core::rcon::RconClient;
 
 use crate::docker::{DockerClient, read_json_log_backfill, read_log_tail_incremental};
@@ -673,6 +673,32 @@ async fn handle_get(
                 }),
             )
         }
+        "/backups" => {
+            let Some(name) = query.get("container").filter(|s| !s.is_empty()) else {
+                return json_resp(400, json!({ "ok": false, "error": "缺少 container 参数" }));
+            };
+            if !VALID_ROOM_RE.is_match(name) || !ctx.states.read().await.contains_key(name.as_str())
+            {
+                return json_resp(
+                    404,
+                    json!({ "ok": false, "error": format!("未知容器 {name}") }),
+                );
+            }
+            let Some(dir) = ctx.docker.settings_dir(name).await else {
+                return json_resp(400, json!({ "ok": false, "error": "找不到 settings 目录" }));
+            };
+            let kind = query.get("kind").map(String::as_str);
+            match list_backups_with_diff(&dir, kind) {
+                Ok(mut val) => {
+                    val["container"] = json!(name);
+                    json_resp(200, val)
+                }
+                Err(e) => json_resp(
+                    500,
+                    json!({ "ok": false, "error": e.to_string(), "container": name }),
+                ),
+            }
+        }
         "/" | "/index.html" => json_resp(
             200,
             json!({
@@ -691,10 +717,12 @@ async fn handle_get(
                     "GET /health", "GET /servers", "GET /state", "GET /states",
                     "GET /events", "GET /log", "GET /debug", "GET /maps",
                     "GET /variables", "GET /deckguard", "GET /emptyrestart",
+                    "GET /backups",
                     "POST /ban", "POST /unban", "POST /ban-sync", "POST /admins",
                     "POST /maps", "POST /vars (410)", "POST /variables", "POST /rcon",
                     "POST /bans", "POST /restart", "POST /audit", "POST /deckguard",
-                    "POST /emptyrestart", "POST /meta"
+                    "POST /emptyrestart", "POST /meta", "POST /backups/restore",
+                    "POST /backups/delete"
                 ]
             }),
         ),
@@ -738,6 +766,12 @@ fn parse_string_array(val: Option<&Value>) -> Vec<String> {
 
 async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
     let who = "token";
+    let actor = body
+        .get("actor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("system");
     match path {
         // BUG-022：永久禁用 /vars
         "/vars" => json_resp(
@@ -772,7 +806,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                     results.insert(room.clone(), "找不到 settings 目录".to_string());
                     continue;
                 };
-                match op_ban_dir(&dir, &ids, hours, now) {
+                match op_ban_dir(&dir, &ids, hours, now, actor) {
                     Ok(ts) => {
                         end_ts = ts;
                         results.insert(room.clone(), "ok".to_string());
@@ -810,7 +844,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                     results.insert(room.clone(), "找不到 settings 目录".to_string());
                     continue;
                 };
-                match op_unban_dir(&dir, &ids) {
+                match op_unban_dir(&dir, &ids, actor) {
                     Ok(n) => {
                         results.insert(room.clone(), format!("ok（删了 {n} 条）"));
                         if let Some(st_arc) = ctx.states.read().await.get(room).cloned() {
@@ -863,6 +897,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                 merge_all,
                 &add_map,
                 now_unix_secs(),
+                actor,
             );
             for room in dirty_rooms {
                 if let Some(st_arc) = ctx.states.read().await.get(&room).cloned() {
@@ -893,7 +928,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                     json!({ "ok": false, "action": "admins", "result": { "ok": false, "error": "找不到 settings 目录" } }),
                 );
             };
-            let res = op_admins_dir(&dir, &entries);
+            let res = op_admins_dir(&dir, &entries, actor);
             let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
             ctx.audit.record(
                 "admins",
@@ -918,7 +953,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                 .get("confirm_drop")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let (status, res) = op_maps_dir(&dir, &maps, expect.as_deref(), confirm_drop);
+            let (status, res) = op_maps_dir(&dir, &maps, expect.as_deref(), confirm_drop, actor);
             let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
             if ok && let Some(st_arc) = ctx.states.read().await.get(room).cloned() {
                 let mut st = st_arc.lock().await;
@@ -973,7 +1008,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                 entries.push((k.to_string(), v));
             }
             let exp_sha = body.get("expected_sha256").and_then(Value::as_str);
-            let (status, res) = op_set_variables_dir(room, &dir, &entries, exp_sha);
+            let (status, res) = op_set_variables_dir(room, &dir, &entries, exp_sha, actor);
             if status == 200 {
                 if let Some(st_arc) = ctx.states.read().await.get(room).cloned() {
                     let mut st = st_arc.lock().await;
@@ -1214,11 +1249,96 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                 Err(e) => json_resp(400, json!({ "ok": false, "error": e })),
             }
         }
+        "/backups/restore" => {
+            let room = body.get("room").and_then(Value::as_str).unwrap_or("");
+            if !VALID_ROOM_RE.is_match(room) || !ctx.states.read().await.contains_key(room) {
+                return json_resp(400, json!({ "ok": false, "error": "room 未知" }));
+            }
+            let Some(file) = body
+                .get("file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json_resp(400, json!({ "ok": false, "error": "file 必填" }));
+            };
+            let Some(dir) = ctx.docker.settings_dir(room).await else {
+                return json_resp(400, json!({ "ok": false, "error": "找不到 settings 目录" }));
+            };
+            match restore_backup(&dir, file, actor) {
+                Ok(res) => {
+                    if let Some(st_arc) = ctx.states.read().await.get(room).cloned() {
+                        st_arc.lock().await.dirty = true;
+                    }
+                    ctx.audit.record(
+                        "backup_restore",
+                        json!({ "from": who, "actor": actor, "room": room, "file": file, "result": res }),
+                    );
+                    json_resp(200, res)
+                }
+                Err(e) => {
+                    let err = e.to_string();
+                    ctx.audit.record(
+                        "backup_restore",
+                        json!({ "from": who, "actor": actor, "room": room, "file": file, "ok": false, "error": err }),
+                    );
+                    json_resp(400, json!({ "ok": false, "error": err }))
+                }
+            }
+        }
+        "/backups/delete" => {
+            let room = body.get("room").and_then(Value::as_str).unwrap_or("");
+            if !VALID_ROOM_RE.is_match(room) || !ctx.states.read().await.contains_key(room) {
+                return json_resp(400, json!({ "ok": false, "error": "room 未知" }));
+            }
+            let mut targets: Vec<String> = Vec::new();
+            if let Some(f) = body
+                .get("file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                targets.push(f.to_string());
+            }
+            for f in parse_string_array(body.get("files")) {
+                let f = f.trim();
+                if !f.is_empty() {
+                    targets.push(f.to_string());
+                }
+            }
+            if targets.is_empty() {
+                return json_resp(400, json!({ "ok": false, "error": "file 或 files 必填" }));
+            }
+            let Some(dir) = ctx.docker.settings_dir(room).await else {
+                return json_resp(400, json!({ "ok": false, "error": "找不到 settings 目录" }));
+            };
+            let mut deleted: Vec<String> = Vec::new();
+            let mut errors: Vec<Value> = Vec::new();
+            for f in targets {
+                match delete_backup(&dir, &f) {
+                    Ok(true) => deleted.push(f),
+                    Ok(false) => {
+                        errors.push(json!({ "file": f, "error": "备份不存在" }));
+                    }
+                    Err(e) => {
+                        errors.push(json!({ "file": f, "error": e.to_string() }));
+                    }
+                }
+            }
+            ctx.audit.record(
+                "backup_delete",
+                json!({ "from": who, "actor": actor, "room": room, "deleted": deleted, "errors": errors }),
+            );
+            json_resp(
+                200,
+                json!({ "ok": true, "deleted": deleted, "errors": errors }),
+            )
+        }
         _ => json_resp(
             404,
             json!({
                 "ok": false,
-                "error": "未知写接口。支持 /ban /unban /ban-sync /admins /maps /vars /variables /rcon /bans /restart /audit /deckguard /emptyrestart /meta"
+                "error": "未知写接口。支持 /ban /unban /ban-sync /admins /maps /vars /variables /rcon /bans /restart /audit /deckguard /emptyrestart /meta /backups/restore /backups/delete"
             }),
         ),
     }

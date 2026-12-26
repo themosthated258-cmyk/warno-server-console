@@ -2,7 +2,9 @@ import type {
   AuditLogItem,
   AuthMeResponse,
   BanDetail,
+  BanRoomResult,
   BanSyncPersist,
+  BansDiffSummary,
   ConfigSnapshotItem,
   DataSyncCheckResponse,
   DecodedDeck,
@@ -16,6 +18,7 @@ import type {
   PlayerArchiveItem,
   RconHistoryItem,
   RoleKey,
+  RoomBackupItem,
   RoomVariablesResponse,
   RoomRconItem,
   SaveVariablesResponse,
@@ -200,7 +203,17 @@ export const api = {
     };
     if (Array.isArray(player_id)) payload.player_ids = player_id;
     else payload.player_id = player_id;
-    return req<{ ok: boolean; command: string; reply: string; persist?: BanSyncPersist }>(
+    return req<{
+      ok: boolean;
+      command: string;
+      reply: string;
+      summary?: string;
+      rooms_count?: number;
+      rcon_ok_count?: number;
+      file_ok_count?: number;
+      per_room?: BanRoomResult[];
+      persist?: BanSyncPersist;
+    }>(
       `/api/rooms/${encodeURIComponent(room)}/ban`,
       { method: "POST", body: JSON.stringify(payload) }
     );
@@ -218,7 +231,17 @@ export const api = {
     };
     if (Array.isArray(player_id)) payload.player_ids = player_id;
     else payload.player_id = player_id;
-    return req<{ ok: boolean; command: string; reply: string; persist?: BanSyncPersist }>(
+    return req<{
+      ok: boolean;
+      command: string;
+      reply: string;
+      summary?: string;
+      rooms_count?: number;
+      rcon_ok_count?: number;
+      file_ok_count?: number;
+      per_room?: BanRoomResult[];
+      persist?: BanSyncPersist;
+    }>(
       `/api/rooms/${encodeURIComponent(room)}/unban`,
       { method: "POST", body: JSON.stringify(payload) }
     );
@@ -233,9 +256,11 @@ export const api = {
       hours?: number;
       merge_all?: boolean;
       reason?: string;
+      exclude_ids?: string[];
+      dry_run?: boolean;
     }
   ) =>
-    req<{ ok: boolean; persist: BanSyncPersist }>(
+    req<{ ok: boolean; dry_run?: boolean; persist: BanSyncPersist }>(
       `/api/rooms/${encodeURIComponent(room)}/ban-sync`,
       { method: "POST", body: JSON.stringify(payload) }
     ),
@@ -244,6 +269,9 @@ export const api = {
     req<{ ok: boolean; room: string; bans: Record<string, string>; details?: Record<string, BanDetail> }>(
       `/api/rooms/${encodeURIComponent(room)}/bans`
     ),
+
+  getBansDiff: (room: string) =>
+    req<BansDiffSummary>(`/api/rooms/${encodeURIComponent(room)}/bans-diff`),
 
   changeMap: (room: string, map: string) =>
     req<{ ok: boolean; command: string; reply: string }>(
@@ -405,7 +433,7 @@ export const api = {
     return req<{ ok: boolean; items: ConfigSnapshotItem[] }>(`/api/admin/snapshots?${q.toString()}`);
   },
   createSnapshot: (payload: {
-    scope: "guard" | "rotation" | "users" | "variables";
+    scope: "guard" | "rotation" | "users" | "variables" | "bans";
     room?: string;
     label?: string;
   }) =>
@@ -418,6 +446,46 @@ export const api = {
       `/api/admin/snapshots/${encodeURIComponent(String(id))}/rollback`,
       { method: "POST", body: JSON.stringify({}) }
     ),
+  deleteSnapshot: (id: number) =>
+    req<{ ok: boolean; deleted: number }>(
+      `/api/admin/snapshots/${encodeURIComponent(String(id))}`,
+      { method: "DELETE" }
+    ),
+
+  listRoomBackups: (room: string, kind?: string) =>
+    req<{
+      ok: boolean;
+      room: string;
+      backup_dir: string;
+      settings_dir: string;
+      items: RoomBackupItem[];
+    }>(
+      `/api/rooms/${encodeURIComponent(room)}/backups${
+        kind ? `?kind=${encodeURIComponent(kind)}` : ""
+      }`
+    ),
+  restoreRoomBackup: (room: string, file: string) =>
+    req<{
+      ok: boolean;
+      file: string;
+      target: string;
+      kind: string;
+      live_path: string;
+      pre_rollback_backup?: string;
+      note?: string;
+    }>(`/api/rooms/${encodeURIComponent(room)}/backups/restore`, {
+      method: "POST",
+      body: JSON.stringify({ file }),
+    }),
+  deleteRoomBackups: (room: string, files: string[]) =>
+    req<{
+      ok: boolean;
+      deleted: string[];
+      errors: Array<{ file: string; error: string }>;
+    }>(`/api/rooms/${encodeURIComponent(room)}/backups/delete`, {
+      method: "POST",
+      body: JSON.stringify({ files }),
+    }),
 
   // Steam64 头像批量缓存查询（免 Key）
   getAvatars: (ids: string[]) =>

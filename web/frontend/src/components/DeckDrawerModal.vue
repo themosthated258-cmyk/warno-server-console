@@ -38,7 +38,7 @@ const emit = defineEmits<{
   (e: "close"): void;
 }>();
 
-const { state, divisions, can, toast, confirmDialog, askConfirm, textOnly, ensureAllUnits, allUnits, imageBaseUrl } = useAppState();
+const { state, divisions, can, toast, confirmDialog, askConfirm, textOnly, ensureAllUnits, allUnits, effectiveImageBaseUrl, handleImageError } = useAppState();
 
 const CATEGORY_ORDER = ["Logistic", "Infantry", "Art", "Tanks", "Recons", "DCA", "Helis", "Planes"] as const;
 const CATEGORY_LABELS: Record<string, string> = {
@@ -73,6 +73,7 @@ const copied = ref(false);
 const draftDivision = ref<number>(0);
 const draftCards = ref<DraftCard[]>([]);
 const dirty = ref(false);
+const divImgFailed = ref(false);
 let cardKeySeq = 1;
 
 const selectedCardKey = ref<number | null>(null);
@@ -97,6 +98,18 @@ const pasteError = ref("");
 
 const dataVersion = computed(() => state.value.data_version || "v1");
 const canEdit = computed(() => can("deck_edit", props.room));
+watch(
+  () => [draftDivision.value, dataVersion.value, effectiveImageBaseUrl.value],
+  () => {
+    divImgFailed.value = false;
+  }
+);
+
+function onDivImgError(ev: Event) {
+  if (!handleImageError(ev)) {
+    divImgFailed.value = true;
+  }
+}
 
 const unitNameById = computed(() => {
   const m = new Map<number, { name: string; price: number | null }>();
@@ -699,11 +712,11 @@ onUnmounted(() => {
         <div class="h-6 w-px bg-[var(--border)] hidden sm:block" />
 
         <img
-          v-if="!textOnly && draftDivision"
-          :src="`${imageBaseUrl}/images/divisions/${draftDivision}.webp?v=${encodeURIComponent(dataVersion)}`"
+          v-if="!textOnly && draftDivision && !divImgFailed"
+          :src="`${effectiveImageBaseUrl}/images/divisions/${draftDivision}.webp?v=${encodeURIComponent(dataVersion)}`"
           alt=""
           class="w-11 h-11 rounded-xl bg-[var(--bg-subtle)] object-contain shrink-0"
-          @error="($event.target as HTMLImageElement).style.display = 'none'"
+          @error="onDivImgError"
         />
 
         <div class="min-w-0 space-y-1">

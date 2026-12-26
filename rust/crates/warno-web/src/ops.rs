@@ -1,6 +1,7 @@
 //! 业务操作桥（对齐 `web/ops_bridge.py` + `web/rcon_policy.py`）。
 //! 所有发往节点的请求一律剥离 `<site>/` 前缀，只发裸容器名。
 
+use futures_util::future::join_all;
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -11,12 +12,139 @@ use warno_core::eugen::{
     build_rename_cmd, build_setsvar_cmd, build_switch_side_cmd, build_unban_cmd,
     check_eugen_hard_limit, check_variable_conflicts, is_known_server_var, validate_rcon_command,
 };
-use warno_core::ini::{VALID_ID_RE, clamp_ban_ts};
+use warno_core::ini::{VALID_ID_RE, clamp_ban_ts, clean_ban_entries};
 
 use crate::agent_client::{AgentClient, AgentError};
 use crate::db::{AuthDB, AuthUser, now_epoch};
 use crate::stats_db::StatsDB;
 use crate::store::Store;
+
+#[derive(Debug, Clone)]
+pub struct BanSyncRequest {
+    pub rooms: Vec<String>,
+    pub add_ids: Vec<String>,
+    pub remove_ids: Vec<String>,
+    pub exclude_ids: Vec<String>,
+    pub add_map: IndexMap<String, i64>,
+    pub hours: f64,
+    pub merge_all: bool,
+    pub dry_run: bool,
+    pub reason: String,
+}
+
+impl Default for BanSyncRequest {
+    fn default() -> Self {
+        Self {
+            rooms: Vec::new(),
+            add_ids: Vec::new(),
+            remove_ids: Vec::new(),
+            exclude_ids: Vec::new(),
+            add_map: IndexMap::new(),
+            hours: 24.0,
+            merge_all: false,
+            dry_run: false,
+            reason: String::new(),
+        }
+    }
+}
+
+fn build_merged_union(
+    maps: &[IndexMap<String, i64>],
+    add_ids: &[String],
+    add_expires_at: i64,
+    add_map: &IndexMap<String, i64>,
+    remove_ids: &[String],
+) -> IndexMap<String, i64> {
+    let mut merged: IndexMap<String, i64> = IndexMap::new();
+    for map in maps {
+        for (id, ts) in map {
+            let entry = merged.entry(id.clone()).or_insert(*ts);
+            if *ts > *entry {
+                *entry = *ts;
+            }
+        }
+    }
+    for id in add_ids {
+        merged.insert(id.clone(), add_expires_at);
+    }
+    for (id, ts) in add_map {
+        if *ts > 0 {
+            merged.insert(id.clone(), clamp_ban_ts(*ts));
+        }
+    }
+    for id in remove_ids {
+        merged.shift_remove(id);
+    }
+    merged
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_room_target(
+    current: &IndexMap<String, i64>,
+    merge_base: Option<&IndexMap<String, i64>>,
+    add_ids: &[String],
+    add_expires_at: i64,
+    add_map: &IndexMap<String, i64>,
+    remove_ids: &[String],
+    exclude_ids: &[String],
+) -> IndexMap<String, i64> {
+    let mut target = match merge_base {
+        Some(base) => base.clone(),
+        None => current.clone(),
+    };
+    if merge_base.is_some() {
+        for id in exclude_ids {
+            if !current.contains_key(id) {
+                target.shift_remove(id);
+            }
+        }
+    }
+    for id in add_ids {
+        target.insert(id.clone(), add_expires_at);
+    }
+    for (id, ts) in add_map {
+        if *ts > 0 {
+            target.insert(id.clone(), clamp_ban_ts(*ts));
+        }
+    }
+    for id in remove_ids {
+        target.shift_remove(id);
+    }
+    target
+}
+
+#[derive(Debug, Default)]
+struct RoomDiff {
+    add_map: IndexMap<String, i64>,
+    remove_ids: Vec<String>,
+    will_add_ids: Vec<String>,
+    will_remove_ids: Vec<String>,
+    ts_changed: usize,
+}
+
+fn diff_room(current: &IndexMap<String, i64>, target: &IndexMap<String, i64>) -> RoomDiff {
+    let mut diff = RoomDiff::default();
+    for (id, ts) in target {
+        match current.get(id) {
+            None => {
+                diff.will_add_ids.push(id.clone());
+                diff.add_map.insert(id.clone(), *ts);
+            }
+            Some(cur_ts) if cur_ts != ts => {
+                diff.ts_changed += 1;
+                diff.add_map.insert(id.clone(), *ts);
+            }
+            _ => {}
+        }
+    }
+    for id in current.keys() {
+        if !target.contains_key(id) {
+            diff.will_remove_ids.push(id.clone());
+            diff.remove_ids.push(id.clone());
+        }
+    }
+    diff
+}
 
 #[derive(Clone)]
 pub struct OpsBridge {
@@ -226,7 +354,35 @@ impl OpsBridge {
         Ok(res)
     }
 
+    fn online_players_for(&self, canon: &str) -> i64 {
+        let snap = self.store.snapshot_for(None);
+        let Some(sites) = snap.get("sites").and_then(Value::as_object) else {
+            return 0;
+        };
+        for rooms in sites.values() {
+            let Some(arr) = rooms.as_array() else {
+                continue;
+            };
+            for room in arr {
+                if room.get("id").and_then(Value::as_str) != Some(canon) {
+                    continue;
+                }
+                if let Some(n) = room.get("players_online").and_then(Value::as_i64) {
+                    return n;
+                }
+                if let Some(n) = room.get("online_players").and_then(Value::as_i64) {
+                    return n;
+                }
+                if let Some(players) = room.get("players").and_then(Value::as_array) {
+                    return players.len() as i64;
+                }
+            }
+        }
+        0
+    }
+
     /// 封禁前先拍在线玩家快照（保留原名/SteamID），并钳制 int32 到期时间戳（BUG-015）。
+    /// 并发对每个目标房下发 RCON，同时按节点写盘；任一房失败不阻断其它房。
     #[allow(clippy::too_many_arguments)]
     pub async fn ban(
         &self,
@@ -276,22 +432,22 @@ impl OpsBridge {
         } else {
             clamp_ban_ts((now + hours * 3600.0) as i64)
         };
-        let mut grouped: HashMap<String, (AgentClient, Vec<String>)> = HashMap::new();
         let rooms_to_hit = if target_rooms.is_empty() {
             vec![canon.clone()]
         } else {
             target_rooms.to_vec()
         };
+        let mut targets: Vec<(String, String, AgentClient)> = Vec::new();
+        let mut seen = HashSet::new();
         for r in &rooms_to_hit {
             let (c, b, rcli) = self.resolve(r)?;
-            let entry = grouped
-                .entry(rcli.base_url.clone())
-                .or_insert_with(|| (rcli.clone(), Vec::new()));
-            if !entry.1.contains(&b) {
-                entry.1.push(b);
+            if seen.insert(c.clone()) {
+                targets.push((c, b, rcli));
             }
-            if let Some(ref db) = self.db {
-                let actor = user.map(|u| u.username.as_str()).unwrap_or("");
+        }
+        if let Some(ref db) = self.db {
+            let actor = user.map(|u| u.username.as_str()).unwrap_or("");
+            for (c, _, _) in &targets {
                 for pid in pids {
                     let (name, steam) = snaps.get(pid).cloned().unwrap_or_default();
                     if !name.is_empty() || !steam.is_empty() {
@@ -306,24 +462,95 @@ impl OpsBridge {
                         actor,
                         expires_at,
                         if merge_all { "all" } else { scope },
-                        std::slice::from_ref(&c),
+                        std::slice::from_ref(c),
                     );
                 }
             }
         }
-        // RCON 实时封禁当前房间
+        // 并发给每个目标房下发 RCON 实时封禁
         let ban_hours = if hours <= 0.0 { 1_000_000.0 } else { hours };
-        for pid in pids {
-            if let Ok(cmd) = build_ban_cmd(pid, ban_hours, now as i64) {
-                let _ = self
-                    .exec_rcon_inner(&cli, &canon, &bare, &cmd, "ban", user, ip)
-                    .await;
+        let now_i = now as i64;
+        let rcon_outcomes: Vec<bool> = join_all(targets.iter().map(|(c, b, rcli)| async move {
+            let mut room_ok = true;
+            for pid in pids {
+                match build_ban_cmd(pid, ban_hours, now_i) {
+                    Ok(cmd) => {
+                        match self
+                            .exec_rcon_inner(rcli, c, b, &cmd, "ban", user, ip)
+                            .await
+                        {
+                            Ok(v) => {
+                                if !v.get("ok").and_then(Value::as_bool).unwrap_or(true) {
+                                    room_ok = false;
+                                }
+                            }
+                            Err(_) => room_ok = false,
+                        }
+                    }
+                    Err(_) => room_ok = false,
+                }
+            }
+            room_ok
+        }))
+        .await;
+        // 按节点写盘
+        let mut grouped: HashMap<String, (AgentClient, Vec<usize>)> = HashMap::new();
+        for (idx, (_c, b, rcli)) in targets.iter().enumerate() {
+            let entry = grouped
+                .entry(rcli.base_url.clone())
+                .or_insert_with(|| (rcli.clone(), Vec::new()));
+            if !entry.1.iter().any(|i| targets[*i].1 == *b) {
+                entry.1.push(idx);
             }
         }
+        let mut file_outcomes: Vec<(bool, String)> =
+            vec![(false, "未写盘".to_string()); targets.len()];
         let mut results = Vec::new();
-        for (rcli, rlist) in grouped.values() {
-            let res = rcli.ban(rlist, pids, hours).await?;
-            results.push(res);
+        let ban_actor = user.map(|u| u.username.as_str()).unwrap_or("system");
+        for (_base, (rcli, idxs)) in grouped {
+            let rlist: Vec<String> = idxs.iter().map(|i| targets[*i].1.clone()).collect();
+            match rcli.ban(&rlist, pids, hours, ban_actor).await {
+                Ok(v) => {
+                    for idx in &idxs {
+                        let b = &targets[*idx].1;
+                        let status = v
+                            .get("results")
+                            .and_then(|r| r.get(b))
+                            .and_then(Value::as_str)
+                            .unwrap_or("ok")
+                            .to_string();
+                        let ok = status.starts_with("ok");
+                        file_outcomes[*idx] = (ok, status);
+                    }
+                    results.push(v);
+                }
+                Err(e) => {
+                    for idx in &idxs {
+                        file_outcomes[*idx] = (false, e.message.clone());
+                    }
+                    results.push(json!({ "ok": false, "error": e.message }));
+                }
+            }
+        }
+        let mut per_room = Vec::with_capacity(targets.len());
+        let mut rcon_ok_count = 0usize;
+        let mut file_ok_count = 0usize;
+        for (idx, (c, _, _)) in targets.iter().enumerate() {
+            let rcon_ok = rcon_outcomes[idx];
+            if rcon_ok {
+                rcon_ok_count += 1;
+            }
+            let (file_ok, file_note) = file_outcomes[idx].clone();
+            if file_ok {
+                file_ok_count += 1;
+            }
+            per_room.push(json!({
+                "room": c,
+                "rcon_ok": rcon_ok,
+                "rcon_note": if rcon_ok { "即时生效" } else { "RCON 跳过（已写盘，重启或空房重载后生效）" },
+                "file_ok": file_ok,
+                "file_note": file_note,
+            }));
         }
         if let Some(ref st) = self.stats {
             let ban_until = if hours <= 0.0 || expires_at >= 2_147_483_647 {
@@ -336,7 +563,20 @@ impl OpsBridge {
             }
         }
         self.store.poke_room(&canon);
-        Ok(json!({ "ok": true, "expires_at": expires_at, "results": results }))
+        let rooms_count = targets.len();
+        Ok(json!({
+            "ok": true,
+            "expires_at": expires_at,
+            "rooms_count": rooms_count,
+            "rcon_ok_count": rcon_ok_count,
+            "file_ok_count": file_ok_count,
+            "summary": format!(
+                "共 {} 房：RCON 即时生效 {} 房，写盘成功 {} 房",
+                rooms_count, rcon_ok_count, file_ok_count
+            ),
+            "per_room": per_room,
+            "results": results,
+        }))
     }
 
     pub async fn unban(
@@ -348,38 +588,109 @@ impl OpsBridge {
         user: Option<&AuthUser>,
         ip: &str,
     ) -> Result<Value, AgentError> {
-        let (canon, bare, cli) = self.resolve(room)?;
+        let (canon, _bare, _cli) = self.resolve(room)?;
         let rooms_to_hit = if target_rooms.is_empty() {
             vec![canon.clone()]
         } else {
             target_rooms.to_vec()
         };
-        let mut grouped: HashMap<String, (AgentClient, Vec<String>)> = HashMap::new();
+        let mut targets: Vec<(String, String, AgentClient)> = Vec::new();
+        let mut seen = HashSet::new();
         for r in &rooms_to_hit {
-            let (_c, b, rcli) = self.resolve(r)?;
+            let (c, b, rcli) = self.resolve(r)?;
+            if seen.insert(c.clone()) {
+                targets.push((c, b, rcli));
+            }
+        }
+        // 并发给每个目标房下发 RCON 解封
+        let rcon_outcomes: Vec<bool> = join_all(targets.iter().map(|(c, b, rcli)| async move {
+            let mut room_ok = true;
+            for pid in pids {
+                match build_unban_cmd(pid) {
+                    Ok(cmd) => {
+                        match self
+                            .exec_rcon_inner(rcli, c, b, &cmd, "unban", user, ip)
+                            .await
+                        {
+                            Ok(v) => {
+                                if !v.get("ok").and_then(Value::as_bool).unwrap_or(true) {
+                                    room_ok = false;
+                                }
+                            }
+                            Err(_) => room_ok = false,
+                        }
+                    }
+                    Err(_) => room_ok = false,
+                }
+            }
+            room_ok
+        }))
+        .await;
+        // 按节点写盘
+        let mut grouped: HashMap<String, (AgentClient, Vec<usize>)> = HashMap::new();
+        for (idx, (_c, b, rcli)) in targets.iter().enumerate() {
             let entry = grouped
                 .entry(rcli.base_url.clone())
                 .or_insert_with(|| (rcli.clone(), Vec::new()));
-            if !entry.1.contains(&b) {
-                entry.1.push(b);
+            if !entry.1.iter().any(|i| targets[*i].1 == *b) {
+                entry.1.push(idx);
             }
         }
-        for pid in pids {
-            if let Ok(cmd) = build_unban_cmd(pid) {
-                let _ = self
-                    .exec_rcon_inner(&cli, &canon, &bare, &cmd, "unban", user, ip)
-                    .await;
-            }
-        }
+        let mut file_outcomes: Vec<(bool, String)> =
+            vec![(false, "未写盘".to_string()); targets.len()];
         let mut results = Vec::new();
-        for (rcli, rlist) in grouped.values() {
-            results.push(rcli.unban(rlist, pids).await?);
+        let unban_actor = user.map(|u| u.username.as_str()).unwrap_or("system");
+        for (_base, (rcli, idxs)) in grouped {
+            let rlist: Vec<String> = idxs.iter().map(|i| targets[*i].1.clone()).collect();
+            match rcli.unban(&rlist, pids, unban_actor).await {
+                Ok(v) => {
+                    for idx in &idxs {
+                        let b = &targets[*idx].1;
+                        let status = v
+                            .get("results")
+                            .and_then(|r| r.get(b))
+                            .and_then(Value::as_str)
+                            .unwrap_or("ok")
+                            .to_string();
+                        let ok = status.starts_with("ok");
+                        file_outcomes[*idx] = (ok, status);
+                    }
+                    results.push(v);
+                }
+                Err(e) => {
+                    for idx in &idxs {
+                        file_outcomes[*idx] = (false, e.message.clone());
+                    }
+                    results.push(json!({ "ok": false, "error": e.message }));
+                }
+            }
+        }
+        let mut per_room = Vec::with_capacity(targets.len());
+        let mut rcon_ok_count = 0usize;
+        let mut file_ok_count = 0usize;
+        for (idx, (c, _, _)) in targets.iter().enumerate() {
+            let rcon_ok = rcon_outcomes[idx];
+            if rcon_ok {
+                rcon_ok_count += 1;
+            }
+            let (file_ok, file_note) = file_outcomes[idx].clone();
+            if file_ok {
+                file_ok_count += 1;
+            }
+            per_room.push(json!({
+                "room": c,
+                "rcon_ok": rcon_ok,
+                "rcon_note": if rcon_ok { "即时生效" } else { "RCON 跳过（已写盘，重启或空房重载后生效）" },
+                "file_ok": file_ok,
+                "file_note": file_note,
+            }));
         }
         if let Some(ref db) = self.db {
+            let canon_rooms: Vec<String> = targets.iter().map(|(c, _, _)| c.clone()).collect();
             if merge_all {
                 db.remove_ban_records(pids, None);
             } else {
-                db.remove_ban_records(pids, Some(&rooms_to_hit));
+                db.remove_ban_records(pids, Some(&canon_rooms));
             }
         }
         if let Some(ref st) = self.stats {
@@ -388,7 +699,19 @@ impl OpsBridge {
             }
         }
         self.store.poke_room(&canon);
-        Ok(json!({ "ok": true, "results": results }))
+        let rooms_count = targets.len();
+        Ok(json!({
+            "ok": true,
+            "rooms_count": rooms_count,
+            "rcon_ok_count": rcon_ok_count,
+            "file_ok_count": file_ok_count,
+            "summary": format!(
+                "共 {} 房：RCON 即时生效 {} 房，写盘成功 {} 房",
+                rooms_count, rcon_ok_count, file_ok_count
+            ),
+            "per_room": per_room,
+            "results": results,
+        }))
     }
 
     pub async fn get_bans(&self, room: &str) -> Result<Value, AgentError> {
@@ -429,94 +752,514 @@ impl OpsBridge {
         Ok(res)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn ban_sync(
         &self,
         room: &str,
-        target_rooms: &[String],
-        add_ids: &[String],
-        remove_ids: &[String],
-        hours: f64,
-        merge_all: bool,
-        reason: &str,
+        req: &BanSyncRequest,
         user: Option<&AuthUser>,
     ) -> Result<Value, AgentError> {
         let (canon, _bare, _cli) = self.resolve(room)?;
-        let rooms_to_hit = if target_rooms.is_empty() {
-            if merge_all {
-                self.store.all_canonical_rooms()
+        let all_rooms = self.store.all_canonical_rooms();
+        let rooms_to_hit = if req.rooms.is_empty() {
+            if req.merge_all {
+                all_rooms
             } else {
                 vec![canon.clone()]
             }
         } else {
-            target_rooms.to_vec()
+            req.rooms.clone()
         };
-        let mut grouped: HashMap<String, (AgentClient, Vec<String>)> = HashMap::new();
+        let mut targets: Vec<(String, String, AgentClient)> = Vec::new();
+        let mut seen = HashSet::new();
         for r in &rooms_to_hit {
-            let (_c, b, rcli) = self.resolve(r)?;
-            let entry = grouped
-                .entry(rcli.base_url.clone())
-                .or_insert_with(|| (rcli.clone(), Vec::new()));
-            if !entry.1.contains(&b) {
-                entry.1.push(b);
+            let (c, b, rcli) = self.resolve(r)?;
+            if seen.insert(c.clone()) {
+                targets.push((c, b, rcli));
             }
         }
+        if targets.is_empty() {
+            return Ok(json!({
+                "ok": true,
+                "dry_run": req.dry_run,
+                "persist": {
+                    "ok": true,
+                    "total_bans": 0,
+                    "rooms_count": 0,
+                    "updated_rooms": 0,
+                    "skipped_rooms": 0,
+                    "expired_pruned": 0,
+                    "clamped_overflow": 0,
+                    "comments_stripped": 0,
+                    "partial_ids": [],
+                    "per_room": [],
+                    "results": [],
+                }
+            }));
+        }
         let now = now_epoch();
-        let expires_at = if hours <= 0.0 {
+        let now_i = now as i64;
+        let fetched = join_all(targets.iter().map(|t| t.2.get_bans(&t.1))).await;
+        let mut current_maps: Vec<IndexMap<String, i64>> = Vec::with_capacity(targets.len());
+        let mut room_cleanup: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
+        let mut expired_pruned = 0usize;
+        let mut clamped_overflow = 0usize;
+        for res in fetched {
+            let v = res?;
+            let mut raw: IndexMap<String, String> = IndexMap::new();
+            if let Some(obj) = v.get("bans").and_then(Value::as_object) {
+                for (k, val) in obj {
+                    let s = match val {
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        _ => continue,
+                    };
+                    raw.insert(k.clone(), s);
+                }
+            }
+            let cleaned = clean_ban_entries(&raw, now_i);
+            expired_pruned += cleaned.expired_pruned;
+            clamped_overflow += cleaned.clamped_overflow;
+            room_cleanup.push((cleaned.expired_pruned, cleaned.clamped_overflow));
+            let mut map = IndexMap::new();
+            for (k, ts_s) in &cleaned.bans {
+                if let Ok(ts) = ts_s.parse::<i64>() {
+                    map.insert(k.clone(), ts);
+                }
+            }
+            current_maps.push(map);
+        }
+        let add_expires_at = if req.hours <= 0.0 {
             2147483647
         } else {
-            clamp_ban_ts((now + hours * 3600.0) as i64)
+            clamp_ban_ts(now_i + (req.hours * 3600.0) as i64)
         };
-        let mut results = Vec::new();
-        for (rcli, rlist) in grouped.values() {
-            let payload = json!({
-                "rooms": rlist,
-                "add_ids": add_ids,
-                "remove_ids": remove_ids,
-                "hours": if hours > 0.0 { hours } else { 24.0 },
-                "merge_all": merge_all,
-            });
-            results.push(rcli.ban_sync(&payload).await?);
+        let mut add_map_clean: IndexMap<String, i64> = IndexMap::new();
+        for (k, ts) in &req.add_map {
+            if *ts > 0 {
+                add_map_clean.insert(k.clone(), clamp_ban_ts(*ts));
+            }
         }
+        let merged_union = if req.merge_all {
+            Some(build_merged_union(
+                &current_maps,
+                &req.add_ids,
+                add_expires_at,
+                &add_map_clean,
+                &req.remove_ids,
+            ))
+        } else {
+            None
+        };
+        // partial_ids：在至少 1 个房存在、且在至少 1 个房缺失的 ID
+        let partial_raw: Vec<(String, i64, Vec<String>, Vec<String>)> = if req.merge_all {
+            let mut union_cur: IndexMap<String, i64> = IndexMap::new();
+            for map in &current_maps {
+                for (id, ts) in map {
+                    let entry = union_cur.entry(id.clone()).or_insert(*ts);
+                    if *ts > *entry {
+                        *entry = *ts;
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            for (id, ts) in &union_cur {
+                let present_rooms: Vec<String> = targets
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| current_maps[*i].contains_key(id))
+                    .map(|(_, t)| t.0.clone())
+                    .collect();
+                if present_rooms.is_empty() || present_rooms.len() == targets.len() {
+                    continue;
+                }
+                let missing_rooms: Vec<String> = targets
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !current_maps[*i].contains_key(id))
+                    .map(|(_, t)| t.0.clone())
+                    .collect();
+                out.push((id.clone(), *ts, present_rooms, missing_rooms));
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        let mut target_maps: Vec<IndexMap<String, i64>> = Vec::with_capacity(targets.len());
+        let mut plans: Vec<RoomDiff> = Vec::with_capacity(targets.len());
+        for cur_map in &current_maps {
+            let target = build_room_target(
+                cur_map,
+                merged_union.as_ref(),
+                &req.add_ids,
+                add_expires_at,
+                &add_map_clean,
+                &req.remove_ids,
+                &req.exclude_ids,
+            );
+            let diff = diff_room(cur_map, &target);
+            target_maps.push(target);
+            plans.push(diff);
+        }
+        let mut needed_ids: HashSet<String> = HashSet::new();
+        for plan in &plans {
+            for id in plan.add_map.keys() {
+                needed_ids.insert(id.clone());
+            }
+            for id in &plan.will_remove_ids {
+                needed_ids.insert(id.clone());
+            }
+        }
+        for (id, _, _, _) in &partial_raw {
+            needed_ids.insert(id.clone());
+        }
+        let needed_vec: Vec<String> = needed_ids.into_iter().collect();
+        let profiles = self
+            .db
+            .as_ref()
+            .map(|db| db.get_player_profiles(&needed_vec))
+            .unwrap_or_default();
+        let name_of = |id: &str| -> String {
+            profiles
+                .get(id)
+                .and_then(|p| {
+                    let last = p.get("last_name").and_then(Value::as_str).unwrap_or("");
+                    let orig = p.get("original_name").and_then(Value::as_str).unwrap_or("");
+                    if !last.is_empty() {
+                        Some(last.to_string())
+                    } else if !orig.is_empty() {
+                        Some(orig.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default()
+        };
+        let partial_ids_json: Vec<Value> = partial_raw
+            .iter()
+            .map(|(id, ts, present_rooms, missing_rooms)| {
+                json!({
+                    "id": id,
+                    "name": name_of(id),
+                    "expires_at": ts,
+                    "present_rooms": present_rooms,
+                    "missing_rooms": missing_rooms,
+                })
+            })
+            .collect();
+        let mut all_target_ids = HashSet::new();
+        for map in &target_maps {
+            for id in map.keys() {
+                all_target_ids.insert(id.clone());
+            }
+        }
+        let total_bans = all_target_ids.len();
+        let mut per_room = Vec::with_capacity(targets.len());
+        let mut updated_rooms = 0usize;
+        let mut skipped_rooms = 0usize;
+        if req.dry_run {
+            for i in 0..targets.len() {
+                let plan = &plans[i];
+                let cleanup_changed = room_cleanup[i].0 > 0 || room_cleanup[i].1 > 0;
+                let changed =
+                    !plan.add_map.is_empty() || !plan.remove_ids.is_empty() || cleanup_changed;
+                if !changed {
+                    skipped_rooms += 1;
+                }
+                let will_add: Vec<Value> = plan
+                    .will_add_ids
+                    .iter()
+                    .map(|id| {
+                        json!({
+                            "id": id,
+                            "name": name_of(id),
+                            "ts": target_maps[i].get(id).copied().unwrap_or(0),
+                        })
+                    })
+                    .collect();
+                let will_remove: Vec<Value> = plan
+                    .will_remove_ids
+                    .iter()
+                    .map(|id| json!({ "id": id, "name": name_of(id) }))
+                    .collect();
+                per_room.push(json!({
+                    "room": targets[i].0,
+                    "online_players": self.online_players_for(&targets[i].0),
+                    "changed": changed,
+                    "will_add": will_add,
+                    "will_remove": will_remove,
+                    "ts_changed": plan.ts_changed,
+                    "expired_pruned": room_cleanup[i].0,
+                    "clamped_overflow": room_cleanup[i].1,
+                    "updated": false,
+                    "status": if changed { "预演（未写盘）" } else { "无变化" },
+                }));
+            }
+            return Ok(json!({
+                "ok": true,
+                "dry_run": true,
+                "persist": {
+                    "ok": true,
+                    "total_bans": total_bans,
+                    "rooms_count": targets.len(),
+                    "updated_rooms": 0,
+                    "skipped_rooms": skipped_rooms,
+                    "expired_pruned": expired_pruned,
+                    "clamped_overflow": clamped_overflow,
+                    "comments_stripped": 0,
+                    "partial_ids": partial_ids_json,
+                    "per_room": per_room,
+                }
+            }));
+        }
+        let actor = user.map(|u| u.username.as_str()).unwrap_or("system");
+        let mut all_ok = true;
+        let mut comments_stripped = 0usize;
+        let mut results = Vec::new();
+        for i in 0..targets.len() {
+            let plan = &plans[i];
+            let cleanup_changed = room_cleanup[i].0 > 0 || room_cleanup[i].1 > 0;
+            let changed =
+                !plan.add_map.is_empty() || !plan.remove_ids.is_empty() || cleanup_changed;
+            let mut updated = false;
+            let status: String;
+            if !changed {
+                skipped_rooms += 1;
+                status = "无变化（已跳过）".to_string();
+            } else {
+                let mut add_map_obj = Map::new();
+                for (id, ts) in &plan.add_map {
+                    add_map_obj.insert(id.clone(), json!(ts));
+                }
+                let payload = json!({
+                    "rooms": [&targets[i].1],
+                    "add_ids": [],
+                    "remove_ids": &plan.remove_ids,
+                    "add_map": Value::Object(add_map_obj),
+                    "hours": req.hours,
+                    "merge_all": false,
+                    "actor": actor,
+                });
+                match targets[i].2.ban_sync(&payload).await {
+                    Ok(v) => {
+                        let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                        if let Some(n) = v.get("comments_stripped").and_then(Value::as_u64) {
+                            comments_stripped += n as usize;
+                        }
+                        if ok {
+                            updated = true;
+                            updated_rooms += 1;
+                            status = "已更新".to_string();
+                            self.store.poke_room(&targets[i].0);
+                        } else {
+                            all_ok = false;
+                            status = v
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("写盘失败")
+                                .to_string();
+                        }
+                        results.push(v);
+                    }
+                    Err(e) => {
+                        all_ok = false;
+                        status = e.message.clone();
+                        results.push(json!({ "ok": false, "error": e.message }));
+                    }
+                }
+            }
+            let will_add: Vec<Value> = plan
+                .will_add_ids
+                .iter()
+                .map(|id| {
+                    json!({
+                        "id": id,
+                        "name": name_of(id),
+                        "ts": target_maps[i].get(id).copied().unwrap_or(0),
+                    })
+                })
+                .collect();
+            let will_remove: Vec<Value> = plan
+                .will_remove_ids
+                .iter()
+                .map(|id| json!({ "id": id, "name": name_of(id) }))
+                .collect();
+            per_room.push(json!({
+                "room": targets[i].0,
+                "online_players": self.online_players_for(&targets[i].0),
+                "changed": changed,
+                "will_add": will_add,
+                "will_remove": will_remove,
+                "ts_changed": plan.ts_changed,
+                "expired_pruned": room_cleanup[i].0,
+                "clamped_overflow": room_cleanup[i].1,
+                "updated": updated,
+                "status": status,
+            }));
+        }
+        let canon_rooms: Vec<String> = targets.iter().map(|(c, _, _)| c.clone()).collect();
         if let Some(ref db) = self.db {
-            let actor = user.map(|u| u.username.as_str()).unwrap_or("");
-            if !add_ids.is_empty() {
-                for pid in add_ids {
+            let db_actor = user.map(|u| u.username.as_str()).unwrap_or("");
+            if !req.add_ids.is_empty() {
+                for pid in &req.add_ids {
                     db.upsert_ban_record(
                         pid,
                         "",
                         "",
                         "",
-                        reason,
-                        actor,
-                        expires_at,
-                        if merge_all { "all" } else { "global" },
-                        &rooms_to_hit,
+                        &req.reason,
+                        db_actor,
+                        add_expires_at,
+                        if req.merge_all { "all" } else { "global" },
+                        &canon_rooms,
                     );
                 }
             }
-            if !remove_ids.is_empty() {
+            if !req.remove_ids.is_empty() {
                 db.remove_ban_records(
-                    remove_ids,
-                    if merge_all { None } else { Some(&rooms_to_hit) },
+                    &req.remove_ids,
+                    if req.merge_all {
+                        None
+                    } else {
+                        Some(&canon_rooms)
+                    },
                 );
             }
         }
         if let Some(ref st) = self.stats {
-            let ban_until = if hours <= 0.0 {
+            let ban_until = if req.hours <= 0.0 {
                 None
             } else {
-                Some(expires_at as f64)
+                Some(add_expires_at as f64)
             };
-            for pid in add_ids {
-                let _ = st.record_ban(pid, now, ban_until, reason);
+            for pid in &req.add_ids {
+                let _ = st.record_ban(pid, now, ban_until, &req.reason);
             }
-            for pid in remove_ids {
+            for pid in &req.remove_ids {
                 let _ = st.clear_ban(pid);
             }
         }
         self.store.poke_room(&canon);
-        Ok(json!({ "ok": true, "persist": { "ok": true, "results": results } }))
+        Ok(json!({
+            "ok": true,
+            "dry_run": false,
+            "persist": {
+                "ok": all_ok,
+                "total_bans": total_bans,
+                "rooms_count": targets.len(),
+                "updated_rooms": updated_rooms,
+                "skipped_rooms": skipped_rooms,
+                "expired_pruned": expired_pruned,
+                "clamped_overflow": clamped_overflow,
+                "comments_stripped": comments_stripped,
+                "partial_ids": partial_ids_json,
+                "per_room": per_room,
+                "results": results,
+            }
+        }))
+    }
+
+    pub async fn bans_diff(
+        &self,
+        room: &str,
+        allowed_rooms: &[String],
+    ) -> Result<Value, AgentError> {
+        let (canon, _bare, _cli) = self.resolve(room)?;
+        let all_rooms = self.store.all_canonical_rooms();
+        let requested: Vec<String> =
+            if allowed_rooms.is_empty() || allowed_rooms.iter().any(|r| r == "*") {
+                all_rooms.clone()
+            } else {
+                allowed_rooms.to_vec()
+            };
+        let mut targets: Vec<(String, String, AgentClient)> = Vec::new();
+        let mut seen = HashSet::new();
+        for r in &requested {
+            if let Ok((c, b, cli)) = self.resolve(r)
+                && seen.insert(c.clone())
+            {
+                targets.push((c, b, cli));
+            }
+        }
+        if !seen.contains(&canon) {
+            let (c, b, cli) = self.resolve(&canon)?;
+            seen.insert(c.clone());
+            targets.push((c, b, cli));
+        }
+        let now_i = now_epoch() as i64;
+        let fetched = join_all(targets.iter().map(|t| t.2.get_bans(&t.1))).await;
+        let mut maps: Vec<(String, IndexMap<String, i64>)> = Vec::new();
+        for (i, res) in fetched.into_iter().enumerate() {
+            let Ok(v) = res else {
+                continue;
+            };
+            let mut raw: IndexMap<String, String> = IndexMap::new();
+            if let Some(obj) = v.get("bans").and_then(Value::as_object) {
+                for (k, val) in obj {
+                    let s = match val {
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        _ => continue,
+                    };
+                    raw.insert(k.clone(), s);
+                }
+            }
+            let cleaned = clean_ban_entries(&raw, now_i);
+            let mut map = IndexMap::new();
+            for (k, ts_s) in &cleaned.bans {
+                if let Ok(ts) = ts_s.parse::<i64>() {
+                    map.insert(k.clone(), ts);
+                }
+            }
+            maps.push((targets[i].0.clone(), map));
+        }
+        let own_map = maps
+            .iter()
+            .find(|(c, _)| c == &canon)
+            .map(|(_, m)| m.clone())
+            .unwrap_or_default();
+        let synced_rooms = maps.iter().filter(|(_, m)| m == &own_map).count();
+        let room_count = maps.len();
+        let total_rooms = all_rooms.len();
+        let mut union_ids: HashSet<String> = HashSet::new();
+        for (_, m) in &maps {
+            for id in m.keys() {
+                union_ids.insert(id.clone());
+            }
+        }
+        let union_count = union_ids.len();
+        let mut missing_in_this_room: Vec<String> = union_ids
+            .iter()
+            .filter(|id| !own_map.contains_key(id.as_str()))
+            .cloned()
+            .collect();
+        missing_in_this_room.sort();
+        let mut others_union: HashSet<String> = HashSet::new();
+        for (c, m) in &maps {
+            if c == &canon {
+                continue;
+            }
+            for id in m.keys() {
+                others_union.insert(id.clone());
+            }
+        }
+        let mut extra_in_this_room: Vec<String> = own_map
+            .keys()
+            .filter(|id| !others_union.contains(id.as_str()))
+            .cloned()
+            .collect();
+        extra_in_this_room.sort();
+        let diff_rooms = room_count.saturating_sub(synced_rooms);
+        Ok(json!({
+            "ok": true,
+            "room": canon,
+            "room_count": room_count,
+            "total_rooms": total_rooms,
+            "synced_rooms": synced_rooms,
+            "diff_rooms": diff_rooms,
+            "union_count": union_count,
+            "missing_in_this_room": missing_in_this_room,
+            "extra_in_this_room": extra_in_this_room,
+        }))
     }
 
     pub async fn get_guard(&self, room: &str) -> Result<Value, AgentError> {
@@ -697,7 +1440,7 @@ impl OpsBridge {
             .await
             .ok()
             .and_then(|v| v.get("maps").cloned());
-        let mut res = match cli.set_maps(&bare, maps, expect, confirm_drop).await {
+        let mut res = match cli.set_maps(&bare, maps, expect, confirm_drop, actor).await {
             Ok(v) => v,
             Err(mut e) => {
                 // 把 Agent 嵌套在 result 里的 409 conflict / would_drop 字段展平到顶层，方便前端识别
@@ -737,6 +1480,112 @@ impl OpsBridge {
         }
         self.store.poke_room(&canon);
         Ok(res)
+    }
+
+    pub async fn list_backups(&self, room: &str, kind: Option<&str>) -> Result<Value, AgentError> {
+        let (canon, bare, cli) = self.resolve(room)?;
+        let mut res = cli.list_backups(&bare, kind).await?;
+        if let Value::Object(ref mut m) = res {
+            m.insert("room".to_string(), json!(canon));
+        }
+        let rollback_keys = [
+            "to_rollback_add",
+            "to_rollback_remove",
+            "to_rollback_change",
+        ];
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(items) = res.get("items").and_then(Value::as_array) {
+            for item in items {
+                if item.get("kind").and_then(Value::as_str) != Some("bans") {
+                    continue;
+                }
+                let Some(diff) = item.get("diff").and_then(Value::as_object) else {
+                    continue;
+                };
+                for key in rollback_keys {
+                    if let Some(arr) = diff.get(key).and_then(Value::as_array) {
+                        for entry in arr {
+                            let Some(id) = entry.get("id").and_then(|v| {
+                                v.as_str()
+                                    .map(String::from)
+                                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                            }) else {
+                                continue;
+                            };
+                            if !ids.contains(&id) {
+                                ids.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !ids.is_empty()
+            && let Some(ref db) = self.db
+        {
+            let profs = db.get_player_profiles(&ids);
+            if let Some(items) = res.get_mut("items").and_then(Value::as_array_mut) {
+                for item in items {
+                    if item.get("kind").and_then(Value::as_str) != Some("bans") {
+                        continue;
+                    }
+                    let Some(diff) = item.get_mut("diff").and_then(Value::as_object_mut) else {
+                        continue;
+                    };
+                    for key in rollback_keys {
+                        if let Some(arr) = diff.get_mut(key).and_then(Value::as_array_mut) {
+                            for entry in arr {
+                                let Some(id) = entry.get("id").and_then(|v| {
+                                    v.as_str()
+                                        .map(String::from)
+                                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                                }) else {
+                                    continue;
+                                };
+                                let Some(prof) = profs.get(&id) else {
+                                    continue;
+                                };
+                                let last =
+                                    prof.get("last_name").and_then(Value::as_str).unwrap_or("");
+                                let orig = prof
+                                    .get("original_name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let name = if !last.is_empty() { last } else { orig };
+                                if !name.is_empty()
+                                    && let Some(obj) = entry.as_object_mut()
+                                {
+                                    obj.insert("name".to_string(), json!(name));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    pub async fn restore_backup(
+        &self,
+        room: &str,
+        file: &str,
+        actor: &str,
+    ) -> Result<Value, AgentError> {
+        let (canon, bare, cli) = self.resolve(room)?;
+        let res = cli.restore_backup(&bare, file, actor).await?;
+        self.store.poke_room(&canon);
+        Ok(res)
+    }
+
+    pub async fn delete_backups(
+        &self,
+        room: &str,
+        files: &[String],
+        actor: &str,
+    ) -> Result<Value, AgentError> {
+        let (_canon, bare, cli) = self.resolve(room)?;
+        cli.delete_backups(&bare, files, actor).await
     }
 
     pub async fn get_variables(&self, room: &str, can_edit: bool) -> Result<Value, AgentError> {
@@ -846,7 +1695,12 @@ impl OpsBridge {
             .collect::<Vec<_>>()
             .into();
         let mut res = cli
-            .set_variables(&bare, &clean_json, expected_sha256)
+            .set_variables(
+                &bare,
+                &clean_json,
+                expected_sha256,
+                user.map(|u| u.username.as_str()).unwrap_or("system"),
+            )
             .await?;
 
         // 仅在保存成功后自动快照（409 冲突绝不留垃圾快照）
@@ -1038,5 +1892,139 @@ impl OpsBridge {
             "fail_count": fail_count,
             "sites": results,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(pairs: &[(&str, i64)]) -> IndexMap<String, i64> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn cross_room_union_takes_max_timestamp_and_merges_adds() {
+        let room_a = map(&[("1001", 100)]);
+        let room_b = map(&[("1001", 200), ("1002", 300)]);
+        let add_ids = ids(&["1003"]);
+        let add_map = map(&[("1004", 400)]);
+        let union = build_merged_union(
+            &[room_a.clone(), room_b.clone()],
+            &add_ids,
+            500,
+            &add_map,
+            &[],
+        );
+        assert_eq!(union.get("1001"), Some(&200));
+        assert_eq!(union.get("1002"), Some(&300));
+        assert_eq!(union.get("1003"), Some(&500));
+        assert_eq!(union.get("1004"), Some(&400));
+
+        let target_a = build_room_target(&room_a, Some(&union), &add_ids, 500, &add_map, &[], &[]);
+        let diff_a = diff_room(&room_a, &target_a);
+        assert_eq!(diff_a.ts_changed, 1);
+        assert_eq!(diff_a.will_add_ids, ids(&["1002", "1003", "1004"]));
+        assert!(diff_a.remove_ids.is_empty());
+        assert_eq!(diff_a.add_map.get("1001"), Some(&200));
+
+        // 完全一致且无清理时无变化
+        let diff_same = diff_room(&target_a, &target_a);
+        assert!(diff_same.add_map.is_empty());
+        assert!(diff_same.remove_ids.is_empty());
+        assert_eq!(diff_same.ts_changed, 0);
+    }
+
+    #[test]
+    fn exclude_ids_does_not_resurrect_unbanned_id_but_keeps_existing() {
+        let room_a = map(&[("1001", 100)]);
+        let room_b = map(&[]);
+        let exclude = ids(&["1001"]);
+        let union = build_merged_union(&[room_a.clone(), room_b.clone()], &[], 0, &map(&[]), &[]);
+        assert_eq!(union.get("1001"), Some(&100));
+
+        let target_a = build_room_target(&room_a, Some(&union), &[], 0, &map(&[]), &[], &exclude);
+        let target_b = build_room_target(&room_b, Some(&union), &[], 0, &map(&[]), &[], &exclude);
+        assert_eq!(target_a.get("1001"), Some(&100));
+        assert!(!target_b.contains_key("1001"));
+        let diff_b = diff_room(&room_b, &target_b);
+        assert!(diff_b.add_map.is_empty());
+        assert!(diff_b.remove_ids.is_empty());
+        assert_eq!(diff_b.ts_changed, 0);
+    }
+
+    #[test]
+    fn unchanged_room_is_skipped_while_changed_room_is_written() {
+        let room_a = map(&[("1001", 100)]);
+        let room_b = map(&[("1001", 100)]);
+        let union = build_merged_union(
+            &[room_a.clone(), room_b.clone()],
+            &ids(&["1002"]),
+            500,
+            &map(&[]),
+            &[],
+        );
+        let target_a = build_room_target(
+            &room_a,
+            Some(&union),
+            &ids(&["1002"]),
+            500,
+            &map(&[]),
+            &[],
+            &[],
+        );
+        let target_b = build_room_target(
+            &room_b,
+            Some(&union),
+            &ids(&["1002"]),
+            500,
+            &map(&[]),
+            &[],
+            &[],
+        );
+        let diff_a = diff_room(&room_a, &target_a);
+        let diff_b = diff_room(&room_b, &target_b);
+        // 两个房都缺 1002，都会写盘
+        assert_eq!(diff_a.will_add_ids, ids(&["1002"]));
+        assert_eq!(diff_b.will_add_ids, ids(&["1002"]));
+
+        // 仅在 B 房有 1002，按全服解封移除 1002 -> A 房无变化应跳过，B 房有移除应写盘
+        let room_a2 = map(&[("1001", 100)]);
+        let room_b2 = map(&[("1001", 100), ("1002", 500)]);
+        let union2 = build_merged_union(
+            &[room_a2.clone(), room_b2.clone()],
+            &[],
+            0,
+            &map(&[]),
+            &ids(&["1002"]),
+        );
+        let target_a2 = build_room_target(
+            &room_a2,
+            Some(&union2),
+            &[],
+            0,
+            &map(&[]),
+            &ids(&["1002"]),
+            &[],
+        );
+        let target_b2 = build_room_target(
+            &room_b2,
+            Some(&union2),
+            &[],
+            0,
+            &map(&[]),
+            &ids(&["1002"]),
+            &[],
+        );
+        let diff_a2 = diff_room(&room_a2, &target_a2);
+        let diff_b2 = diff_room(&room_b2, &target_b2);
+        assert!(diff_a2.add_map.is_empty());
+        assert!(diff_a2.remove_ids.is_empty());
+        assert!(diff_b2.add_map.is_empty());
+        assert_eq!(diff_b2.remove_ids, ids(&["1002"]));
     }
 }

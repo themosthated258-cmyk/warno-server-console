@@ -565,11 +565,13 @@ impl AgentClient {
         maps: &[String],
         expect: Option<&[String]>,
         confirm_drop: bool,
+        actor: &str,
     ) -> Result<Value, AgentError> {
         let mut body = json!({
             "room": room,
             "maps": maps,
             "confirm_drop": confirm_drop,
+            "actor": actor,
         });
         if let Some(ex) = expect {
             body["expect"] = json!(ex);
@@ -587,10 +589,12 @@ impl AgentClient {
         room: &str,
         entries: &Value,
         expected_sha256: Option<&str>,
+        actor: &str,
     ) -> Result<Value, AgentError> {
         let mut body = json!({
             "room": room,
             "entries": entries,
+            "actor": actor,
         });
         if let Some(sha) = expected_sha256 {
             body["expected_sha256"] = json!(sha);
@@ -607,21 +611,69 @@ impl AgentClient {
         rooms: &[String],
         ids: &[String],
         hours: f64,
+        actor: &str,
     ) -> Result<Value, AgentError> {
         self.post_json(
             "/ban",
-            &json!({ "rooms": rooms, "ids": ids, "hours": hours }),
+            &json!({ "rooms": rooms, "ids": ids, "hours": hours, "actor": actor }),
         )
         .await
     }
 
-    pub async fn unban(&self, rooms: &[String], ids: &[String]) -> Result<Value, AgentError> {
-        self.post_json("/unban", &json!({ "rooms": rooms, "ids": ids }))
-            .await
+    pub async fn unban(
+        &self,
+        rooms: &[String],
+        ids: &[String],
+        actor: &str,
+    ) -> Result<Value, AgentError> {
+        self.post_json(
+            "/unban",
+            &json!({ "rooms": rooms, "ids": ids, "actor": actor }),
+        )
+        .await
     }
 
     pub async fn ban_sync(&self, payload: &Value) -> Result<Value, AgentError> {
         self.post_json("/ban-sync", payload).await
+    }
+
+    pub async fn list_backups(
+        &self,
+        container: &str,
+        kind: Option<&str>,
+    ) -> Result<Value, AgentError> {
+        let enc = percent_encode_component(container);
+        let mut path = format!("/backups?container={enc}");
+        if let Some(k) = kind.filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&kind={}", percent_encode_component(k)));
+        }
+        self.get_json(&path).await
+    }
+
+    pub async fn restore_backup(
+        &self,
+        room: &str,
+        file: &str,
+        actor: &str,
+    ) -> Result<Value, AgentError> {
+        self.post_json(
+            "/backups/restore",
+            &json!({ "room": room, "file": file, "actor": actor }),
+        )
+        .await
+    }
+
+    pub async fn delete_backups(
+        &self,
+        room: &str,
+        files: &[String],
+        actor: &str,
+    ) -> Result<Value, AgentError> {
+        self.post_json(
+            "/backups/delete",
+            &json!({ "room": room, "files": files, "actor": actor }),
+        )
+        .await
     }
 
     pub async fn restart(&self, rooms: &[String]) -> Result<Value, AgentError> {

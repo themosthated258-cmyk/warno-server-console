@@ -57,15 +57,68 @@ export interface BanDetail {
   scope?: "room" | "global";
 }
 
+export type BanRoomResult = {
+  room: string;
+  rcon_ok?: boolean;
+  rcon_note?: string;
+  file_ok?: boolean;
+  file_note?: string;
+};
+
+export type BanSyncDiffItem = {
+  id: string;
+  name?: string;
+  ts?: string;
+};
+
+export type BanSyncPartialId = {
+  id: string;
+  name?: string;
+  expires_at: number;
+  present_rooms: string[];
+  missing_rooms: string[];
+};
+
+export type BanSyncRoomPlan = {
+  room: string;
+  current_count: number;
+  target_count: number;
+  will_add: BanSyncDiffItem[];
+  will_remove: BanSyncDiffItem[];
+  expired_pruned: number;
+  clamped_overflow: number;
+  online_players: number;
+  changed: boolean;
+  updated: boolean;
+  status: string;
+};
+
+export type BansDiffSummary = {
+  ok: boolean;
+  room: string;
+  room_count: number;
+  total_rooms: number;
+  synced_rooms: number;
+  diff_rooms: number;
+  union_count: number;
+  missing_in_this_room: number;
+  extra_in_this_room: number;
+};
+
 export interface BanSyncPersist {
   ok: boolean;
   total_bans: number;
+  rooms_count?: number;
+  updated_rooms?: number;
+  skipped_rooms?: number;
   expired_pruned: number;
   clamped_overflow: number;
-  comments_stripped: number;
-  end_timestamp: number;
-  merge_all: boolean;
-  results: Record<string, string>;
+  comments_stripped?: number;
+  partial_ids?: BanSyncPartialId[];
+  per_room?: BanSyncRoomPlan[];
+  end_timestamp?: number;
+  merge_all?: boolean;
+  results?: Record<string, string>;
 }
 
 export interface Room {
@@ -335,7 +388,7 @@ export interface TrafficSnapshot {
 export interface ConfigSnapshotItem {
   id: number;
   at: number;
-  scope: "guard" | "rotation" | "users" | "variables";
+  scope: "guard" | "rotation" | "users" | "variables" | "bans";
   room: string;
   label: string;
   created_by: string;
@@ -343,6 +396,44 @@ export interface ConfigSnapshotItem {
   summary: string;
   payload: Record<string, any>;
 }
+
+export type BackupDiffBanItem = {
+  id: string;
+  backup_ts?: string;
+  live_ts?: string;
+  name?: string;
+};
+
+export type BackupDiffVarItem = {
+  key: string;
+  backup_value?: string;
+  live_value?: string;
+};
+
+export type BackupDiff = {
+  to_rollback_add: any[];
+  to_rollback_remove: any[];
+  to_rollback_change: any[];
+  backup_count: number;
+  live_count: number;
+  same: boolean;
+  summary: string;
+};
+
+export type RoomBackupItem = {
+  file: string;
+  target: string;
+  kind: "bans" | "maps" | "variables" | "admins" | "other";
+  created_at: number;
+  created_date: string;
+  created_time: string;
+  actor: string;
+  action: string;
+  size_bytes: number;
+  path: string;
+  live_path: string;
+  diff: BackupDiff;
+};
 
 export interface VariableEntry {
   key: string;

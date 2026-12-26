@@ -136,6 +136,29 @@ const roomPasswords = ref<Record<string, string>>({});
 const rconLogsByRoom = ref<Record<string, RoomRconItem[]>>({});
 /** 卡图 CDN 前缀（服务端 /api/hello 下发），留空则走相对路径 */
 export const imageBaseUrl = ref<string>("");
+/** 外部图床兜底标记：一旦加载失败切换到同源 /images/，避免重复回退循环 */
+export const imageCdnFallback = ref<boolean>(false);
+export const effectiveImageBaseUrl = computed(() =>
+  imageCdnFallback.value ? "" : (imageBaseUrl.value || "").replace(/\/+$/, "")
+);
+
+export function handleImageError(ev?: Event): boolean {
+  const base = (imageBaseUrl.value || "").trim().replace(/\/+$/, "");
+  if (!base) return false;
+  const el = ev?.target as HTMLImageElement | null | undefined;
+  const attrSrc = el?.getAttribute("src") || "";
+  if (attrSrc.startsWith(`${base}/`)) {
+    if (!imageCdnFallback.value) {
+      imageCdnFallback.value = true;
+    }
+    return true;
+  }
+  if (!imageCdnFallback.value) {
+    imageCdnFallback.value = true;
+    return true;
+  }
+  return false;
+}
 
 const toasts = reactive<ToastItem[]>([]);
 let toastSeq = 1;
@@ -608,6 +631,9 @@ export function useAppState() {
     divisions,
     roomPasswords,
     imageBaseUrl,
+    imageCdnFallback,
+    effectiveImageBaseUrl,
+    handleImageError,
     setLocalRoomPassword,
     rconLogsByRoom,
     loadRoomRconHistory,
