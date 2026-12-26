@@ -613,14 +613,6 @@ pub fn run_sync(args: SyncArgs) -> Result<(), String> {
         &serde_json::to_vec_pretty(&data_manifest).map_err(|e| e.to_string())?,
     )?;
 
-    // 同步拷贝 agent/{divisions_meta.json, unit_names.json}
-    for fn_name in ["divisions_meta.json", "unit_names.json"] {
-        let rel = format!("meta/{fn_name}");
-        if let Some(bytes) = file_bytes_map.get(&rel) {
-            write_bytes_atomic(&args.out_root.join("agent").join(fn_name), bytes)?;
-        }
-    }
-
     // 导出 shared_export/
     let (units_val, divs_val, shared_manifest) =
         build_shared_exports(&game_data, &maps, rev, &data_version);
