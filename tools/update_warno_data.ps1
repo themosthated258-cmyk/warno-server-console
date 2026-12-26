@@ -2,7 +2,7 @@
     [string]$GameDir = "E:\SteamLibrary\steamapps\common\WARNO",
     [string]$DataRepo = "themosthated258-cmyk/warno-data",
     [string]$DataRepoDir = "D:\warno-cargo-target\warno-data-git",
-    [string]$VpsUrl = "https://warno.dingzhenzhengzhu.eu.cc",
+    [string]$VpsUrl = $(if ($env:WARNO_VPS_URL) { $env:WARNO_VPS_URL } else { "" }),
     [switch]$SkipSync,
     [switch]$SkipPush,
     [switch]$NoPrompt,
@@ -232,11 +232,18 @@ try {
     # 6. 可选：自动触发线上 VPS1 拉取云端热更（方案 2 融合）
     $DoNotify = $NotifyVps1.IsPresent
     if (-not $DoNotify -and -not $NoPrompt) {
-        $Ans = Read-Host "是否顺手触发线上控制台 ($VpsUrl) 立即拉取最新云端数据？(y/N)"
+        $PromptTarget = if ($VpsUrl) { " ($VpsUrl)" } else { "" }
+        $Ans = Read-Host "是否顺手触发线上控制台$PromptTarget 立即拉取最新云端数据？(y/N)"
         if ($Ans -match '^[Yy]') { $DoNotify = $true }
     }
 
     if ($DoNotify) {
+        if (-not $VpsUrl) {
+            $VpsUrl = (Read-Host "请输入线上控制台地址（例如 https://warno.example.com）").Trim().TrimEnd('/')
+        }
+        if (-not $VpsUrl) {
+            Write-Warning "未提供控制台地址，已跳过线上拉取。"
+        } else {
         Write-Host "正在等待 GitHub Pages 发布新版本 $($Summary.new_version)（最多 90 秒）..." -ForegroundColor Yellow
         $PagesReady = $false
         for ($i = 0; $i -lt 18; $i++) {
@@ -270,6 +277,7 @@ try {
                 [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Bstr)
                 Remove-Variable PlainPass, SecPass, LoginBody -ErrorAction SilentlyContinue
             }
+        }
         }
     }
 

@@ -2,10 +2,16 @@
 name = "warno-tools"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WARNO Game Data Extractor & Publisher (warno-tools)"
 
 [[bin]]
 name = "warno-tools"
 path = "src/main.rs"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [dependencies]
 serde.workspace = true

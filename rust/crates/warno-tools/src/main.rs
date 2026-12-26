@@ -38,7 +38,7 @@ enum Commands {
         push: String,
         #[arg(long)]
         push_only: bool,
-        #[arg(long, default_value = "2779304136")]
+        #[arg(long, default_value = "admin")]
         user: String,
         #[arg(long, default_value = "")]
         password: String,

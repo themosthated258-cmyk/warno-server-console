@@ -1,0 +1,196 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v2.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+  actions: read
+
+jobs:
+  build-frontend:
+    name: Build Embedded Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/frontend/package-lock.json
+
+      - name: Install, verify and build frontend
+        working-directory: web/frontend
+        run: |
+          npm ci
+          npm run typecheck
+          npm run test
+          npm run build
+
+      - name: Upload web/static
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-static
+          path: web/static
+          retention-days: 1
+
+  build-linux:
+    name: Build Linux Static Binary (warno)
+    needs: build-frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download web/static
+        uses: actions/download-artifact@v4
+        with:
+          name: web-static
+          path: web/static
+
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          key: linux-musl
+
+      - name: Build static warno
+        working-directory: rust
+        run: cargo build --release --target x86_64-unknown-linux-musl -p warno-cli
+
+      - name: Stage Linux artifact
+        run: |
+          mkdir -p dist-linux
+          cp rust/target/x86_64-unknown-linux-musl/release/warno dist-linux/warno-linux-x86_64-musl
+          chmod +x dist-linux/warno-linux-x86_64-musl
+          file dist-linux/warno-linux-x86_64-musl
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: warno-linux-x86_64-musl
+          path: dist-linux/warno-linux-x86_64-musl
+          retention-days: 7
+
+  build-windows:
+    name: Build Windows Tools (warno-tools.exe)
+    runs-on: windows-latest
+    outputs:
+      artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          key: windows-tools
+
+      - name: Build warno-tools.exe
+        working-directory: rust
+        run: cargo build --release -p warno-tools
+
+      - name: Stage Windows artifact & verify PE metadata
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          Copy-Item rust/target/release/warno-tools.exe dist-win/warno-tools-windows-x86_64.exe
+          (Get-Item dist-win/warno-tools-windows-x86_64.exe).VersionInfo | Format-List ProductName, FileDescription, CompanyName, FileVersion
+
+      - name: Upload unsigned Windows artifact
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: warno-tools-unsigned
+          path: dist-win/warno-tools-windows-x86_64.exe
+          retention-days: 7
+
+  sign-windows:
+    name: Sign Windows Binary via SignPath Foundation
+    needs: build-windows
+    if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Submit signing request to SignPath
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'warno-server-console' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ needs.build-windows.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-win
+
+      - name: Upload signed Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: warno-tools-signed
+          path: signed-win/warno-tools-windows-x86_64.exe
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release & Attestations
+    needs: [build-linux, build-windows, sign-windows]
+    if: ${{ !cancelled() && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux binary
+        uses: actions/download-artifact@v4
+        with:
+          name: warno-linux-x86_64-musl
+          path: release-assets
+
+      - name: Download signed Windows binary (if SignPath enabled)
+        if: ${{ needs.sign-windows.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: warno-tools-signed
+          path: release-assets
+
+      - name: Download unsigned Windows binary (fallback before SignPath approval)
+        if: ${{ needs.sign-windows.result != 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: warno-tools-unsigned
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum warno-linux-x86_64-musl warno-tools-windows-x86_64.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance (SLSA)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/warno-linux-x86_64-musl
+            release-assets/warno-tools-windows-x86_64.exe
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release-assets/warno-linux-x86_64-musl
+            release-assets/warno-tools-windows-x86_64.exe
+            release-assets/SHA256SUMS.txt

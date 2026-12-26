@@ -16,8 +16,7 @@ use warno_core::crypto::{hash_password, hash_token, redact_detail, verify_passwo
 
 pub const DEFAULT_SESSION_TTL_S: f64 = 7.0 * 86400.0;
 pub const MAX_SNAPSHOTS_PER_KEY: i64 = 30;
-pub const DEFAULT_SUPERADMINS: &[(&str, &str)] =
-    &[("2779304136", "主管理员"), ("273200529", "合伙人")];
+pub const DEFAULT_SUPERADMINS: &[(&str, &str)] = &[("admin", "主管理员")];
 
 pub const ALL_PERMISSIONS: &[&str] = &[
     "view",

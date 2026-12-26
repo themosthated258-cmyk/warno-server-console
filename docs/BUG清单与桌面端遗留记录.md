@@ -241,7 +241,7 @@ con.py 等）已正式退役并作为历史资产冻结在本仓库内，不再�
 
 
 ### BUG-019 源码版卡组窗口没有单位图和师徽（2026-11-24 21:34，用户截图）
-- 根因：`config.json` 的 `data_dir` 和 `backend.py` 源码态 `DEFAULT_DATA_DIR` 都写死在 `C:\Users\huwei\Desktop\WARNO卡组解析器\…\_更新\versions\212400_…\img`，2026-11-22 整理时卡组解析器搬进了「服务器」文件夹，旧路径不存在。`ImageCache` 找不到文件只返回 None、不报错，界面就是空白。exe 版不受影响（图片打包在 exe 旁 `data\`）。
+- 根因：`config.json` 的 `data_dir` 和 `backend.py` 源码态 `DEFAULT_DATA_DIR` 都写死在 `C:\Users\<user>\Desktop\WARNO卡组解析器\…\_更新\versions\212400_…\img`，2026-11-22 整理时卡组解析器搬进了「服务器」文件夹，旧路径不存在。`ImageCache` 找不到文件只返回 None、不报错，界面就是空白。exe 版不受影响（图片打包在 exe 旁 `data\`）。
 - 改法：`config.json` 的 `data_dir` 改成 `服务器\WARNO卡组解析器\WARNO本地卡组解析器\img`（3358 张，备份 `config.json.bak-20261124-213443`）；`backend.py` 源码默认路径改为相对项目位置计算，新增 `resolve_data_dir()`：配置路径里没有 `units\` 就依次试 exe 旁 `data\`、源码默认目录；`.spec` 的默认打包数据源同步改成相对路径（否则重新打包也会缺图）。
 - 测试：`test_hotfix_20261124.py` 新增 2 例（失效路径回退、有效路径保留）。
 
@@ -416,9 +416,9 @@ con.py 等）已正式退役并作为历史资产冻结在本仓库内，不再�
 
 ### BUG-028 打包出来的程序，放在工作区某些文件夹里启动即退出（2026-11-25 04:57 起，**2026-11-26 已解决**，原因见本节末尾）
 - **现象**：`正式程序与分发\WARNO控制器2.5-测试版-已配置\WARNO控制器2.0.exe` 启动约 0.3 秒就弹窗退出，退出码 -1（4294967295）。弹窗标题 `Error`，内容：
-  `Could not load PyInstaller's embedded PKG archive from the executable (C:\Users\huwei\Desktop\服务器\正式程序与分发\WARNO控制器2.5-测试版-已配置\WARNO控制器2.0.exe)`
+  `Could not load PyInstaller's embedded PKG archive from the executable (C:\Users\<user>\Desktop\服务器\正式程序与分发\WARNO控制器2.5-测试版-已配置\WARNO控制器2.0.exe)`
   这是 PyInstaller 引导程序（还没走到 Python）在读自己这个 EXE 时失败。复现 5 次以上，包括用系统的 `Start-Process` 直接启动。**不写任何日志**（还没到 Python）。
-- **同一份文件能正常启动的位置**：系统临时目录（纯英文名、中文名、带不带 `config.json` 都试过）、`C:\Users\huwei\_warno_probe\…`、`桌面\_warno_probe_d\…`、`桌面\服务器\_warno_probe_f\…`、`C:\Users\huwei\_warno_probe_e\服务器\…`。
+- **同一份文件能正常启动的位置**：系统临时目录（纯英文名、中文名、带不带 `config.json` 都试过）、`C:\Users\<user>\_warno_probe\…`、`桌面\_warno_probe_d\…`、`桌面\服务器\_warno_probe_f\…`、`C:\Users\<user>\_warno_probe_e\服务器\…`。
 - **同一份文件启动失败的位置**：`已配置` 文件夹；`正式程序与分发\_probe_ascii`、`_probe_短名`、`_probe_ps`、`_probe_ps2`（探针副本，已删）；`桌面\服务器\_warno_probe\…`（已删）。
 - **已排除**：文件内容（EXE 的 SHA-256 与发布目录一致，`filecmp` 3650 个文件零差异，属性和数据流一致）；文件夹名字（中文名、英文名都有成功也都有失败）；路径长短（成功过 74 字符，失败过 67 字符）；单纯的位置（`桌面\服务器` 这一级既有成功也有失败）；启动方式（Python 子进程和 `Start-Process` 都失败）。
 - **没排除、也解释不通的线索**：工作区里**失败的全是带 `config.json` 的副本**，不带的全部成功；但临时目录里带 `config.json` 的两个副本又成功，而且读配置发生在引导程序之后，按理影响不到这一步。决定性的对照（同一位置：先不带配置启动一次，再放进配置启动一次）**被主人 05:09 打断，没有结果**。
@@ -426,7 +426,7 @@ con.py 等）已正式退役并作为历史资产冻结在本仓库内，不再�
 - **下一步（按顺序）**：
   1. 请主人在资源管理器里直接双击 `已配置` 文件夹里的 EXE，看弹窗内容——这是真值。
   2. 把干净发布包拷到 `正式程序与分发\` 下一个新文件夹（不带 `config.json`）启动一次；再放入 `config.json` 启动一次。
-  3. 把 `已配置` 文件夹整个移到 `C:\Users\huwei\` 下启动一次（测「位置」）。
+  3. 把 `已配置` 文件夹整个移到 `C:\Users\<user>\` 下启动一次（测「位置」）。
   4. 把 EXE 改成纯英文名再启动一次（测「EXE 自己的名字」）。
   5. 在 `正式程序与分发\WARNO控制器2.0-临时版-2026-11-22\` 里那份 11-22 的旧 EXE 是在同一层运行过的（那里有它写出的 `config.json` 和 `audit.jsonl`）——对比两份 EXE 的打包方式（PyInstaller 版本、spec 差异）。
 - **对交付的影响**：干净包 `WARNO控制器2.5-测试版-2026-11-25.zip` 的启动验收只在临时目录做过（通过），**在工作区里没有验证过**。带配置的股东包**还没打**。BUG-028 没解决之前，不要把任何包发给股东。
@@ -562,7 +562,7 @@ con.py 等）已正式退役并作为历史资产冻结在本仓库内，不再�
 > **阶段更新（2026-12-13 22:19）**：`BUG-035` ~ `BUG-040` 已于提交 `bed6144` 全部修复、通过全量测试（前端 18 项 + `vue-tsc` 0 错、后端 392 项、采集器 146 项）并上线至 VPS1 / VPS3（采集器 `v0.2.2`、网页版 `v0.3.1` + Nginx 直连 HTTPS + `cdn.` 卡图 CDN）。新登记 **`BUG-041`（卡组推送无效）** 与 **保安功能待核验项**。
 
 ### BUG-035 所有房间地图页显示「无匹配地图」且地图名未显示中文（2026-12-13 20:45 实测发现 · **P0 阻塞 · 状态：fixed @ `bed6144`**）
-- **现象**：线上 https://warno.dingzhenzhengzhu.eu.cc 打开任意房间的「地图」页签，列表全部显示「无匹配地图」，无法执行换图或加入轮换池；地图显示原始代码（如 `_3x3_Eiche_10vs10_CONQ`）而非官方中文名。
+- **现象**：线上 https://warno.<your-domain> 打开任意房间的「地图」页签，列表全部显示「无匹配地图」，无法执行换图或加入轮换池；地图显示原始代码（如 `_3x3_Eiche_10vs10_CONQ`）而非官方中文名。
 - **已查实根因**：
   - `web/warno_web.py:1841` 的 `load_maps_list()` 仅读取 `data/maps_pool.json`。
   - `data/` 在 `.gitignore` 内且首次部署未同步该文件，且 `load_maps_list()` 未回退读取 `meta/`，使 `/api/meta/maps` 返回空数组 `[]`。
@@ -587,7 +587,7 @@ con.py 等）已正式退役并作为历史资产冻结在本仓库内，不再�
 - **现象**：点按钮发 RCON/跳边/改参数/切图延迟大，状态上屏明显比老桌面端慢。
 - **已查实双重大瓶颈**：代码层默认 2s 串行轮询 + 跨国等 VPS3（合计 2~3 秒）且无写后秒刷；网络层 Cloudflare 免费 Tunnel 跨洲绕路（914~1165ms）。
 - **修复与上线结果**：
-  - **网络层**：`warno.dingzhenzhengzhu.eu.cc` 切换灰云直连 VPS1 Nginx + Let's Encrypt ECDSA 证书（RTT 降至 **~308ms**）；3435 张静态 WebP 卡图分流至 `cdn.dingzhenzhengzhu.eu.cc`（橙云 Tunnel 仅放行 `^/images/`，实测连续 `cf-cache-status: HIT`）。
+  - **网络层**：`warno.<your-domain>` 切换灰云直连 VPS1 Nginx + Let's Encrypt ECDSA 证书（RTT 降至 **~308ms**）；3435 张静态 WebP 卡图分流至 `cdn.<your-domain>`（橙云 Tunnel 仅放行 `^/images/`，实测连续 `cf-cache-status: HIT`）。
   - **代码层**：采集器 `v0.2.2` 新增批量 `GET /states`（VPS1 10 房 ~60ms、VPS3 4 房 ~58ms）；网页 `v0.3.1` 改为每站点独立轮询线程 + `--interval 0.5` + 13 个写操作写后秒刷 + `--image-base-url` 与卡图跨域头。
 
 ### BUG-039 多节点同名容器 `warno-server1~4` 撞车串房（2026-12-13 20:53 实测发现 · **P0 严重 · 状态：fixed @ `bed6144`**）
