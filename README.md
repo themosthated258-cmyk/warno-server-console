@@ -4,8 +4,8 @@
 
 面向多节点 / 多容器 **WARNO 专用服务器**的纯 Rust 单文件控制台、实时卡组保安与游戏数据一键解包套件。
 
-- **极致轻量（原生适配 1C1G）**：服务端编译为单个纯静态 Linux 二进制 `warno`（`x86_64-unknown-linux-musl` + `mimalloc` + 进程级禁用 2MB 透明大页 + 角色线程上限），无 Python/Node 运行时依赖；托管 10 个真实游戏房间时 `warno-agent` + `warno-web` + `warno-watchdog` 三件套总 RSS 仅约 **40–50 MB**。
-- **现代前端内嵌**：Vue 3 + TypeScript + Tailwind CSS（Apple HIG 风格）直接编译并内嵌进 `warno` 单文件，零额外前端部署步骤。
+- **极致轻量（原生适配 1C1G）**：服务端编译为单个纯静态 Linux 二进制 `warno`（`x86_64-unknown-linux-musl` + `mimalloc` + 进程级禁用 2MB 透明大页 + 角色线程上限 + 心跳去噪增量推送），无 Python/Node 运行时依赖；托管 10 个真实游戏房间长稳运行时，`warno-agent` + `warno-web` + `warno-watchdog` 三件套真实物理内存（PSS）仅约 **50–65 MB**。
+- **现代前端内嵌与图床自动兜底**：Vue 3 + TypeScript + Tailwind CSS（Apple HIG 风格）直接编译并内嵌进 `warno` 单文件，零额外前端部署步骤；支持独立图床 CDN 与同源 Nginx 磁盘零拷贝直出，外链异常时前端自动无缝回退同源图床。
 - **数据解包与热更新流水线**：Windows 工具 `warno-tools.exe` 支持多核并发解包 Steam WARNO 游戏数据（地图、师团、单位属性、WebP 卡图与战术数值），支持直推自建服务器或发布到公开静态数据仓库免重启热更。
 
 ---
@@ -25,7 +25,8 @@
 ## 核心功能
 
 - **实时看板与名单自愈**：`warno-agent` 结合容器日志流与周期性 RCON 校验，实时同步在线玩家、阵营与房间状态，防止人数与阵营错乱。
-- **全功能房控与可视化卡组保安**：跨房搜索玩家、一键换图/轮换池、实时 RCON 参数与 `variables.ini` 永久配置双轨隔离（防误改写盘、自动快照与回滚）、全自动黑名单卡组检测拦截、网页端可视化改卡。
+- **全功能房控与可视化卡组保安**：跨房搜索玩家、一键换图/轮换池、实时 RCON 参数与 `variables.ini` 永久配置双轨隔离、全自动黑名单卡组检测拦截、网页端可视化改卡。
+- **跨节点封禁协同与配置备份管理**：支持单房独立封禁、多节点跨服真并集同步（带 `dry_run` 预演对比、防单房解封“复活”排除项、无变更房间自动跳过与并发多房 RCON 实时踢封）；所有配置文件（`banned_clients.ini` / `variables.ini` / `maps.txt` / `admins.ini`）写入前自动归档至 `settings/backup/`（带时间、操作人、操作说明元数据索引），支持网页端可视化增删对比、一键回滚与清理。
 - **安全与权限体系**：SQLite WAL 持久化 + `scrypt` 密码哈希 + 细粒度 RBAC 权限与操作审计；`warno-web` 默认仅监听 `127.0.0.1:8765`，支持反向代理与 Cloudflare Tunnel 零端口暴露部署。
 - **云端数据热更新**：支持从静态数据 Feed 一键增量校验并热重载地图/单位/师团数据，无需重启游戏容器或 Web 服务。
 
