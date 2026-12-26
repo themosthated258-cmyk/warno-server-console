@@ -9,8 +9,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
@@ -19,6 +19,13 @@ use warno_core::crypto::{cert_der_sha256_fingerprint, normalize_fingerprint, ver
 pub const DEFAULT_AGENT_TIMEOUT_S: u64 = 6;
 pub const MAX_FEED_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_REDIRECTS: usize = 6;
+const POOL_MAX_IDLE: usize = 4;
+const POOL_IDLE_TTL_S: u64 = 45;
+
+struct PooledSender {
+    sender: http1::SendRequest<Full<Bytes>>,
+    used_at: Instant,
+}
 
 #[derive(Debug, Clone)]
 pub enum StatesPollResult {
@@ -144,6 +151,7 @@ pub struct AgentClient {
     pub fingerprint: String,
     pub timeout: Duration,
     tls_connector: Option<TlsConnector>,
+    pool: Arc<StdMutex<Vec<PooledSender>>>,
 }
 
 impl AgentClient {
@@ -196,7 +204,75 @@ impl AgentClient {
             fingerprint: norm_fp,
             timeout: Duration::from_secs(timeout_s.max(1)),
             tls_connector,
+            pool: Arc::new(StdMutex::new(Vec::new())),
         })
+    }
+
+    fn pop_pooled_sender(&self) -> Option<http1::SendRequest<Full<Bytes>>> {
+        let mut guard = self.pool.lock().expect("agent pool lock");
+        let now = Instant::now();
+        let ttl = Duration::from_secs(POOL_IDLE_TTL_S);
+        while let Some(item) = guard.pop() {
+            if now.duration_since(item.used_at) < ttl && !item.sender.is_closed() {
+                return Some(item.sender);
+            }
+        }
+        None
+    }
+
+    fn return_pooled_sender(&self, sender: http1::SendRequest<Full<Bytes>>) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut guard = self.pool.lock().expect("agent pool lock");
+        let now = Instant::now();
+        let ttl = Duration::from_secs(POOL_IDLE_TTL_S);
+        guard.retain(|item| now.duration_since(item.used_at) < ttl && !item.sender.is_closed());
+        if guard.len() < POOL_MAX_IDLE {
+            guard.push(PooledSender {
+                sender,
+                used_at: now,
+            });
+        }
+    }
+
+    async fn connect_http1(&self) -> Result<http1::SendRequest<Full<Bytes>>, AgentError> {
+        let addr = format!("{}:{}", self.host, self.port);
+        let tcp = tokio::time::timeout(self.timeout, TcpStream::connect(&addr))
+            .await
+            .map_err(|_| AgentError::transport(format!("连接节点超时: {addr}")))?
+            .map_err(|e| AgentError::transport(format!("连接节点失败 ({addr}): {e}")))?;
+        let _ = tcp.set_nodelay(true);
+
+        if self.is_https {
+            let connector = self.tls_connector.as_ref().ok_or_else(|| {
+                AgentError::transport("HTTPS 节点未配置 agent_fingerprint，拒绝连接")
+            })?;
+            let clean_host = self.host.trim_start_matches('[').trim_end_matches(']');
+            let sname = ServerName::try_from(clean_host.to_string())
+                .unwrap_or_else(|_| ServerName::try_from("warno-agent".to_string()).expect("dns"));
+            let tls_stream = tokio::time::timeout(self.timeout, connector.connect(sname, tcp))
+                .await
+                .map_err(|_| AgentError::transport("TLS 握手超时"))?
+                .map_err(|e| AgentError::transport(format!("TLS 校验失败: {e}")))?;
+            let io = TokioIo::new(tls_stream);
+            let (sender, conn) = http1::handshake(io)
+                .await
+                .map_err(|e| AgentError::transport(format!("HTTP 握手失败: {e}")))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            Ok(sender)
+        } else {
+            let io = TokioIo::new(tcp);
+            let (sender, conn) = http1::handshake(io)
+                .await
+                .map_err(|e| AgentError::transport(format!("HTTP 握手失败: {e}")))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            Ok(sender)
+        }
     }
 
     pub async fn get_json(&self, path_and_query: &str) -> Result<Value, AgentError> {
@@ -242,13 +318,6 @@ impl AgentClient {
         timeout_override: Option<Duration>,
     ) -> Result<(u16, Option<u64>, Bytes), AgentError> {
         let req_timeout = timeout_override.unwrap_or(self.timeout);
-        let addr = format!("{}:{}", self.host, self.port);
-        let tcp = tokio::time::timeout(self.timeout, TcpStream::connect(&addr))
-            .await
-            .map_err(|_| AgentError::transport(format!("连接节点超时: {addr}")))?
-            .map_err(|e| AgentError::transport(format!("连接节点失败 ({addr}): {e}")))?;
-        let _ = tcp.set_nodelay(true);
-
         let payload_bytes = if let Some(b) = body {
             serde_json::to_vec(b).map_err(|e| AgentError::transport(e.to_string()))?
         } else {
@@ -266,108 +335,103 @@ impl AgentClient {
             format!("/{path_and_query}")
         };
 
-        let mut req_builder = Request::builder()
-            .method(method)
-            .uri(&uri)
-            .header("Host", host_header)
-            .header("Connection", "close");
-        if !self.token.is_empty() {
-            req_builder = req_builder.header("X-Agent-Token", &self.token);
-        }
-        if let Some(etag) = if_none_match {
-            req_builder = req_builder.header("If-None-Match", etag);
-        }
-        if body.is_some() {
-            req_builder = req_builder
-                .header("Content-Type", "application/json; charset=utf-8")
-                .header("Content-Length", payload_bytes.len().to_string());
-        }
-        let req = req_builder
-            .body(Full::new(Bytes::from(payload_bytes)))
-            .map_err(|e| AgentError::transport(e.to_string()))?;
-
-        let (status, rev_hdr, raw_bytes) = if self.is_https {
-            let connector = self.tls_connector.as_ref().ok_or_else(|| {
-                AgentError::transport("HTTPS 节点未配置 agent_fingerprint，拒绝连接")
-            })?;
-            let clean_host = self.host.trim_start_matches('[').trim_end_matches(']');
-            let sname = ServerName::try_from(clean_host.to_string())
-                .unwrap_or_else(|_| ServerName::try_from("warno-agent".to_string()).expect("dns"));
-            let tls_stream = tokio::time::timeout(self.timeout, connector.connect(sname, tcp))
-                .await
-                .map_err(|_| AgentError::transport("TLS 握手超时"))?
-                .map_err(|e| AgentError::transport(format!("TLS 校验失败: {e}")))?;
-
-            let io = TokioIo::new(tls_stream);
-            let (mut sender, conn) = http1::handshake(io)
-                .await
-                .map_err(|e| AgentError::transport(format!("HTTP 握手失败: {e}")))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let resp = tokio::time::timeout(req_timeout, sender.send_request(req))
-                .await
-                .map_err(|_| AgentError::transport("等待节点响应超时"))?
-                .map_err(|e| AgentError::transport(format!("发送请求失败: {e}")))?;
-            let status = resp.status().as_u16();
-            let rev_hdr = resp
-                .headers()
-                .get("X-Agent-Rev")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .or_else(|| {
-                    resp.headers()
-                        .get("ETag")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| {
-                            s.trim()
-                                .trim_start_matches("W/")
-                                .trim_matches('"')
-                                .parse::<u64>()
-                                .ok()
-                        })
-                });
-            let collected = tokio::time::timeout(self.timeout, resp.into_body().collect())
-                .await
-                .map_err(|_| AgentError::transport("读取节点响应体超时"))?
-                .map_err(|e| AgentError::transport(format!("读取响应体失败: {e}")))?;
-            (status, rev_hdr, collected.to_bytes())
-        } else {
-            let io = TokioIo::new(tcp);
-            let (mut sender, conn) = http1::handshake(io)
-                .await
-                .map_err(|e| AgentError::transport(format!("HTTP 握手失败: {e}")))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let resp = tokio::time::timeout(req_timeout, sender.send_request(req))
-                .await
-                .map_err(|_| AgentError::transport("等待节点响应超时"))?
-                .map_err(|e| AgentError::transport(format!("发送请求失败: {e}")))?;
-            let status = resp.status().as_u16();
-            let rev_hdr = resp
-                .headers()
-                .get("X-Agent-Rev")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .or_else(|| {
-                    resp.headers()
-                        .get("ETag")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| {
-                            s.trim()
-                                .trim_start_matches("W/")
-                                .trim_matches('"')
-                                .parse::<u64>()
-                                .ok()
-                        })
-                });
-            let collected = tokio::time::timeout(self.timeout, resp.into_body().collect())
-                .await
-                .map_err(|_| AgentError::transport("读取节点响应体超时"))?
-                .map_err(|e| AgentError::transport(format!("读取响应体失败: {e}")))?;
-            (status, rev_hdr, collected.to_bytes())
+        let build_req = || -> Result<Request<Full<Bytes>>, AgentError> {
+            let mut req_builder = Request::builder()
+                .method(method.clone())
+                .uri(&uri)
+                .header("Host", &host_header)
+                .header("Connection", "keep-alive");
+            if !self.token.is_empty() {
+                req_builder = req_builder.header("X-Agent-Token", &self.token);
+            }
+            if let Some(etag) = if_none_match {
+                req_builder = req_builder.header("If-None-Match", etag);
+            }
+            if body.is_some() {
+                req_builder = req_builder
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .header("Content-Length", payload_bytes.len().to_string());
+            }
+            req_builder
+                .body(Full::new(Bytes::from(payload_bytes.clone())))
+                .map_err(|e| AgentError::transport(e.to_string()))
         };
+
+        // 优先复用空闲 Keep-Alive 连接（省掉跨节点每次 TCP + TLS 握手）；
+        // 若空闲连接已被服务端回收，透明新建 1 条连接重试。
+        let (mut sender, from_pool) = match self.pop_pooled_sender() {
+            Some(s) => (s, true),
+            None => (self.connect_http1().await?, false),
+        };
+
+        let resp = if from_pool {
+            let ready_ok = tokio::time::timeout(Duration::from_millis(200), sender.ready())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some();
+            if ready_ok {
+                let req = build_req()?;
+                match tokio::time::timeout(req_timeout, sender.send_request(req)).await {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(_)) => {
+                        sender = self.connect_http1().await?;
+                        let req2 = build_req()?;
+                        tokio::time::timeout(req_timeout, sender.send_request(req2))
+                            .await
+                            .map_err(|_| AgentError::transport("等待节点响应超时"))?
+                            .map_err(|e| AgentError::transport(format!("发送请求失败: {e}")))?
+                    }
+                    Err(_) => return Err(AgentError::transport("等待节点响应超时")),
+                }
+            } else {
+                sender = self.connect_http1().await?;
+                let req2 = build_req()?;
+                tokio::time::timeout(req_timeout, sender.send_request(req2))
+                    .await
+                    .map_err(|_| AgentError::transport("等待节点响应超时"))?
+                    .map_err(|e| AgentError::transport(format!("发送请求失败: {e}")))?
+            }
+        } else {
+            let req = build_req()?;
+            tokio::time::timeout(req_timeout, sender.send_request(req))
+                .await
+                .map_err(|_| AgentError::transport("等待节点响应超时"))?
+                .map_err(|e| AgentError::transport(format!("发送请求失败: {e}")))?
+        };
+
+        let status = resp.status().as_u16();
+        let server_wants_close = resp
+            .headers()
+            .get("connection")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.to_ascii_lowercase().contains("close"));
+        let rev_hdr = resp
+            .headers()
+            .get("X-Agent-Rev")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| {
+                resp.headers()
+                    .get("ETag")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| {
+                        s.trim()
+                            .trim_start_matches("W/")
+                            .trim_matches('"')
+                            .parse::<u64>()
+                            .ok()
+                    })
+            });
+        let collected = tokio::time::timeout(self.timeout, resp.into_body().collect())
+            .await
+            .map_err(|_| AgentError::transport("读取节点响应体超时"))?
+            .map_err(|e| AgentError::transport(format!("读取响应体失败: {e}")))?;
+        let raw_bytes = collected.to_bytes();
+
+        if !server_wants_close {
+            self.return_pooled_sender(sender);
+        }
         Ok((status, rev_hdr, raw_bytes))
     }
 

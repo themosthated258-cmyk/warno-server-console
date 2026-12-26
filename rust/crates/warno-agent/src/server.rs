@@ -67,6 +67,7 @@ pub struct AppCtx {
     pub selfprobe_fails: Arc<StdMutex<u64>>,
     pub telemetry: Arc<StdMutex<TelemetrySnapshot>>,
     pub rev_tx: Arc<watch::Sender<u64>>,
+    pub log_wakes: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
 }
 
 impl AppCtx {
@@ -95,6 +96,26 @@ impl AppCtx {
             selfprobe_fails: Arc::new(StdMutex::new(0)),
             telemetry: Arc::new(StdMutex::new(TelemetrySnapshot::default())),
             rev_tx: Arc::new(rev_tx),
+            log_wakes: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn room_log_wake(&self, room: &str) -> Arc<tokio::sync::Notify> {
+        let mut g = self.log_wakes.lock().expect("log_wakes lock");
+        g.entry(room.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+            .clone()
+    }
+
+    pub fn wake_room_log(&self, room: &str) {
+        if let Some(n) = self
+            .log_wakes
+            .lock()
+            .expect("log_wakes lock")
+            .get(room)
+            .cloned()
+        {
+            n.notify_one();
         }
     }
 
@@ -980,9 +1001,9 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
         }
         "/rcon" => {
             let room = body.get("container").and_then(Value::as_str).unwrap_or("");
-            if !ctx.states.read().await.contains_key(room) {
+            let Some(st_arc) = ctx.states.read().await.get(room).cloned() else {
                 return json_resp(400, json!({ "ok": false, "error": "container 未知" }));
-            }
+            };
             let cmd = body
                 .get("command")
                 .and_then(Value::as_str)
@@ -1008,16 +1029,34 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
             if !READONLY_RCON_HEADS.contains(&head.as_str()) && !ctx.allow_write {
                 return json_resp(403, json!({ "ok": false, "error": "需要 --allow-write" }));
             }
-            let Some(ep) = ctx.docker.rcon_endpoint(room).await else {
-                return json_resp(
-                    400,
-                    json!({ "ok": false, "error": "读不到这个容器的 RCON 端口或口令" }),
-                );
+            // 优先复用该房间常驻 RCON 长连接（零重复握手 + 零重复 docker inspect）
+            let cached_link = { st_arc.lock().await.rcon_link.clone() };
+            let (client, port_hint) = if let Some(link) = cached_link {
+                (link, 0u16)
+            } else {
+                let Some(ep) = ctx.docker.rcon_endpoint(room).await else {
+                    return json_resp(
+                        400,
+                        json!({ "ok": false, "error": "读不到这个容器的 RCON 端口或口令" }),
+                    );
+                };
+                let p = ep.port;
+                let c = Arc::new(RconClient::new(
+                    ep.host,
+                    ep.port,
+                    ep.password,
+                    Duration::from_secs(2),
+                    true,
+                ));
+                st_arc.lock().await.rcon_link = Some(c.clone());
+                (c, p)
             };
-            let client =
-                RconClient::new(ep.host, ep.port, ep.password, Duration::from_secs(2), false);
             match client.command(cmd).await {
                 Ok(reply) => {
+                    // 写命令执行成功后立刻唤醒该房间日志读取，不等 600ms 休眠
+                    if !READONLY_RCON_HEADS.contains(&head.as_str()) {
+                        ctx.wake_room_log(room);
+                    }
                     let preview: String = cmd.chars().take(200).collect();
                     ctx.audit.record(
                         "rcon",
@@ -1028,10 +1067,19 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                         json!({ "ok": true, "action": "rcon", "container": room, "command": cmd, "reply": reply }),
                     )
                 }
-                Err(_) => json_resp(
-                    502,
-                    json!({ "ok": false, "error": format!("RCON 没响应（端口 {} 不通或口令不对）", ep.port) }),
-                ),
+                Err(_) => {
+                    // 失败时丢弃缓存连接，避免端口/口令变化后卡死旧连接
+                    st_arc.lock().await.rcon_link = None;
+                    let port_str = if port_hint > 0 {
+                        format!("端口 {port_hint} ")
+                    } else {
+                        String::new()
+                    };
+                    json_resp(
+                        502,
+                        json!({ "ok": false, "error": format!("RCON 没响应（{port_str}不通或口令不对）") }),
+                    )
+                }
             }
         }
         "/bans" => {
@@ -1062,6 +1110,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                             st.server.settings.clear();
                             st.server.password_set = false;
                             st.server.password_plain.clear();
+                            st.rcon_link = None;
                             st.dirty = false;
                             st.empty_since = None;
                             if let Some(ref d) = sdir {
@@ -1348,7 +1397,8 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
             }
         });
 
-        // 自适应日志增量追踪循环
+        // 自适应日志增量追踪循环（支持写操作后通过 log_wake 瞬时唤醒）
+        let log_wake = ctx.room_log_wake(&room);
         let mut last_activity = Instant::now();
         let mut last_container_check = Instant::now();
         loop {
@@ -1437,7 +1487,14 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
             } else {
                 200
             };
-            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                _ = log_wake.notified() => {
+                    // 给游戏容器短暂落盘时间后立即读日志，并重置为高频窗口
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    last_activity = Instant::now();
+                }
+            }
         }
     });
 }

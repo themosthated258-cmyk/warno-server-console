@@ -155,6 +155,9 @@ export const api = {
       division: number | null;
       coalition: number | null;
       deck_code: string;
+      deck?: DecodedDeck;
+      catalog?: DivisionCatalog | null;
+      guard?: { enabled: boolean; banned: Array<{ id: number; name?: string }> };
     }>(`/api/rooms/${encodeURIComponent(room)}/deck/${encodeURIComponent(playerId)}`),
 
   pushDeck: (room: string, player_id: string, deck_code: string) =>
@@ -446,7 +449,8 @@ export const api = {
   statsOverview: (days = 7) =>
     req<StatsOverviewResponse>(`/api/stats/overview?days=${encodeURIComponent(String(days))}`),
 
-  telemetry: () => req<TelemetryResponse>("/api/telemetry"),
+  telemetry: (opts?: { live?: boolean }) =>
+    req<TelemetryResponse>(opts?.live ? "/api/telemetry?live=1" : "/api/telemetry"),
 
   checkDataSync: (feedUrl?: string) => {
     const q = feedUrl ? `?feed_url=${encodeURIComponent(feedUrl)}` : "";

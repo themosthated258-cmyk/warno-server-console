@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, Semaphore};
@@ -17,6 +18,7 @@ use crate::db::now_epoch;
 use crate::stats_db::StatsDB;
 
 pub const AVATAR_TTL_SECS: f64 = 7.0 * 86400.0;
+pub const AVATAR_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 pub const AVATAR_NEGATIVE_TTL_SECS: f64 = 1800.0;
 pub const AVATAR_RATE_LIMIT_COOLDOWN_SECS: f64 = 45.0;
 const MAX_QUEUE_LEN: usize = 256;
@@ -157,6 +159,59 @@ fn read_disk_cache(dir: &Path, steam64: &str) -> Option<(Vec<u8>, &'static str)>
     Some((bytes, ct))
 }
 
+static CACHE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn prune_disk_cache_to_budget(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let mut files: Vec<(PathBuf, u64, f64)> = Vec::new();
+    let mut total: u64 = 0;
+
+    for ent in entries.flatten() {
+        let path = ent.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("img") {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        if now > 0.0 && now - mtime > AVATAR_TTL_SECS {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let len = meta.len();
+        total = total.saturating_add(len);
+        files.push((path, len, mtime));
+    }
+
+    if total <= max_bytes {
+        return;
+    }
+    // 按修改时间从旧到新淘汰，清理到上限的 80% 避免频繁扫描
+    files.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let target = (max_bytes * 4) / 5;
+    for (path, len, _) in files {
+        if total <= target {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 fn write_disk_cache(dir: &Path, steam64: &str, bytes: &[u8]) {
     if !is_valid_steam64(steam64) || bytes.is_empty() || bytes.len() > MAX_AVATAR_IMAGE_BYTES {
         return;
@@ -168,6 +223,10 @@ fn write_disk_cache(dir: &Path, steam64: &str, bytes: &[u8]) {
     let tmp_path = dir.join(format!("{steam64}.tmp"));
     if fs::write(&tmp_path, bytes).is_ok() {
         let _ = fs::rename(&tmp_path, &final_path);
+        let n = CACHE_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_multiple_of(64) {
+            prune_disk_cache_to_budget(dir, AVATAR_CACHE_MAX_BYTES);
+        }
     }
 }
 
@@ -550,5 +609,27 @@ mod tests {
         let (read_bytes, ct) = read_disk_cache(dir.path(), "76561198011223344").unwrap();
         assert_eq!(read_bytes, png);
         assert_eq!(ct, "image/png");
+    }
+
+    #[test]
+    fn disk_cache_prunes_oldest_files_when_over_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = vec![0xABu8; 40];
+        for i in 0..5u64 {
+            let sid = format!("7656119800000000{i}");
+            write_disk_cache(dir.path(), &sid, &payload);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        // 5 * 40 = 200B，预算设 120B（目标清理到 96B），应留下最新的 2 个文件（80B）
+        prune_disk_cache_to_budget(dir.path(), 120);
+        let mut remaining: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&"76561198000000003.img".to_string()));
+        assert!(remaining.contains(&"76561198000000004.img".to_string()));
     }
 }

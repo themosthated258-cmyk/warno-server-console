@@ -27,7 +27,9 @@ const errorMsg = ref("");
 const sites = ref<Record<string, SiteTelemetryEntry>>({});
 const overview = ref<StatsOverviewResponse | null>(null);
 const matches = ref<MatchHistoryItem[]>([]);
-let refreshTimer: ReturnType<typeof setInterval> | null = null;
+const lastRefreshedAt = ref<number>(0);
+let telemetryTimer: ReturnType<typeof setInterval> | null = null;
+let statsTimer: ReturnType<typeof setInterval> | null = null;
 
 const siteList = computed(() => Object.entries(sites.value));
 const divZhMap = computed(() => {
@@ -46,17 +48,29 @@ const totalAlerts = computed(() => {
 
 const onlineSitesCount = computed(() => siteList.value.filter(([, e]) => e.ok).length);
 
-async function loadAll() {
+async function loadTelemetryOnly(live = false) {
+  try {
+    const res = await api.telemetry(live ? { live: true } : undefined);
+    sites.value = res.sites || {};
+    lastRefreshedAt.value = Math.floor(Date.now() / 1000);
+    errorMsg.value = "";
+  } catch (e: any) {
+    errorMsg.value = e?.message || "读取节点遥测失败";
+  }
+}
+
+async function loadAll(opts: { live?: boolean } = {}) {
   loading.value = true;
   errorMsg.value = "";
   try {
     const [telRes, ovRes, mRes] = await Promise.allSettled([
-      api.telemetry(),
+      api.telemetry(opts.live ? { live: true } : undefined),
       api.statsOverview(7),
       api.statsMatches({ limit: 24 }),
     ]);
     if (telRes.status === "fulfilled") {
       sites.value = telRes.value.sites || {};
+      lastRefreshedAt.value = Math.floor(Date.now() / 1000);
     } else {
       errorMsg.value = (telRes.reason as any)?.message || "读取节点遥测失败";
     }
@@ -150,6 +164,13 @@ function formatTs(ts: number): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function formatClock(ts?: number | null): string {
+  if (!ts || !Number.isFinite(Number(ts))) return "—";
+  const d = new Date(Number(ts) * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 function mapTitle(code: string): string {
   if (!code) return "未知地图";
   return formatMapTitle(maps.value[code] || code, code);
@@ -188,12 +209,24 @@ const maxDivCount = computed(() =>
 );
 
 onMounted(() => {
-  loadAll();
-  refreshTimer = setInterval(loadAll, 20_000);
+  loadAll({ live: true });
+  // 停留遥测页时每 5 秒轻拉硬件指标（后台无感更新，不刷统计大表）；统计大表每 30 秒刷一次
+  telemetryTimer = setInterval(() => {
+    void loadTelemetryOnly(false);
+  }, 5_000);
+  statsTimer = setInterval(() => {
+    void Promise.allSettled([api.statsOverview(7), api.statsMatches({ limit: 24 })]).then(
+      ([ovRes, mRes]) => {
+        if (ovRes.status === "fulfilled") overview.value = ovRes.value;
+        if (mRes.status === "fulfilled") matches.value = mRes.value.items || [];
+      }
+    );
+  }, 30_000);
 });
 
 onUnmounted(() => {
-  if (refreshTimer) clearInterval(refreshTimer);
+  if (telemetryTimer) clearInterval(telemetryTimer);
+  if (statsTimer) clearInterval(statsTimer);
 });
 </script>
 
@@ -207,10 +240,15 @@ onUnmounted(() => {
           零子进程宿主机与容器硬件遥测（/proc + cgroup），叠加 7 天活跃人数、热门地图/师团与完赛流水。
         </p>
       </div>
-      <button type="button" class="btn btn-subtle" :disabled="loading" @click="loadAll">
-        <RefreshCw class="w-3.5 h-3.5" :class="loading ? 'animate-spin' : ''" />
-        <span>刷新遥测</span>
-      </button>
+      <div class="flex items-center gap-2.5">
+        <span v-if="lastRefreshedAt" class="text-xs mono text-[var(--ink-3)]">
+          每 5s 自动刷新 · {{ formatClock(lastRefreshedAt) }}
+        </span>
+        <button type="button" class="btn btn-subtle" :disabled="loading" @click="loadAll({ live: true })">
+          <RefreshCw class="w-3.5 h-3.5" :class="loading ? 'animate-spin' : ''" />
+          <span>立即刷新</span>
+        </button>
+      </div>
     </div>
 
     <div v-if="errorMsg" class="alert-banner is-danger mb-4">{{ errorMsg }}</div>
@@ -262,6 +300,7 @@ onUnmounted(() => {
             </div>
             <div v-if="entry.telemetry?.host" class="mt-1 section-sub mono text-xs">
               Load {{ hostLoadText(entry.telemetry.host) }} · 运行 {{ formatUptime(entry.telemetry.host.uptime_s) }}
+              <template v-if="entry.telemetry?.sampled_at"> · 采样 {{ formatClock(entry.telemetry.sampled_at) }}</template>
             </div>
           </div>
           <span class="status-tag" :class="entry.ok ? 'is-ok' : 'is-danger'">

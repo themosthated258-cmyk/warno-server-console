@@ -114,7 +114,6 @@ export function stripOuterQuotes(raw: string | null | undefined): string {
  * 前端实时校验永久配置草稿（规则与后端 validate_variable_entries 对齐）：
  * - 键名 ^[A-Za-z][A-Za-z0-9_]{0,63}$、重复键、空键名
  * - 值不能含换行 / 空字符
- * - ServerName 禁止 [ 或 ]
  * - 标出会自动套双引号的键、不在 knownVars 中的未知自定义键（温和提示，不阻断）
  * - MapRotationType=0 但未设置 Map 告警
  */
@@ -184,14 +183,6 @@ export function validateVariableEntriesDraft(
         key: rawKey,
         field: "value",
         message: `变量值不能包含换行或空字符：${rawKey}`,
-      });
-    }
-    if (rawKey === "ServerName" && /[\[\]]/.test(rawVal)) {
-      errors.push({
-        index: idx,
-        key: rawKey,
-        field: "value",
-        message: "ServerName 不能包含方括号 [ 或 ]",
       });
     }
 

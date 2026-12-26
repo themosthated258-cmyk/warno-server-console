@@ -89,12 +89,10 @@ describe("validateVariableEntriesDraft 基础校验", () => {
     }
   });
 
-  it("ServerName 禁止方括号", () => {
+  it("ServerName 允许包含 [CN] 方括号前缀", () => {
     const v1 = validateVariableEntriesDraft([{ key: "ServerName", value: "[CN] Room" }], KNOWN);
-    expect(v1.ok).toBe(false);
-    expect(v1.errorMessages.some((m) => m.includes("方括号"))).toBe(true);
-    const v2 = validateVariableEntriesDraft([{ key: "ServerName", value: "Room]X" }], KNOWN);
-    expect(v2.ok).toBe(false);
+    expect(v1.ok).toBe(true);
+    expect(v1.errors).toEqual([]);
   });
 
   it("Eugen 5 条硬下限/范围：非整数或越界阻断保存", () => {

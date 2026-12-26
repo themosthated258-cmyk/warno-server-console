@@ -1248,6 +1248,7 @@ impl AuthDB {
     ) -> Result<Value, String> {
         let now = now_epoch();
         let payload_json = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+        let summary = summarize_snapshot(scope, payload);
         let g = self.conn.lock().expect("db lock");
         g.execute(
             "INSERT INTO config_snapshots(at, scope, room, label, created_by, auto, payload_json)
@@ -1279,6 +1280,7 @@ impl AuthDB {
             "label": label,
             "created_by": created_by,
             "auto": auto,
+            "summary": summary,
         }))
     }
 
@@ -1292,7 +1294,7 @@ impl AuthDB {
         let g = self.conn.lock().expect("db lock");
         let mut stmt = g
             .prepare(
-                "SELECT id, at, scope, room, label, created_by, auto
+                "SELECT id, at, scope, room, label, created_by, auto, payload_json
                  FROM config_snapshots
                  WHERE (?1='' OR scope=?1) AND (?2='' OR room=?2)
                  ORDER BY id DESC LIMIT ?3",
@@ -1300,14 +1302,20 @@ impl AuthDB {
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![scope, room, lim], |r| {
+                let sc: String = r.get(2)?;
+                let raw_payload: String = r.get(7)?;
+                let payload_val: Value =
+                    serde_json::from_str(&raw_payload).unwrap_or_else(|_| json!({}));
+                let summary = summarize_snapshot(&sc, &payload_val);
                 Ok(json!({
                     "id": r.get::<_, i64>(0)?,
                     "at": r.get::<_, f64>(1)?,
-                    "scope": r.get::<_, String>(2)?,
+                    "scope": sc,
                     "room": r.get::<_, String>(3)?,
                     "label": r.get::<_, String>(4)?,
                     "created_by": r.get::<_, String>(5)?,
                     "auto": r.get::<_, i64>(6)? != 0,
+                    "summary": summary,
                 }))
             })
             .map_err(|e| e.to_string())?;
@@ -1554,6 +1562,73 @@ fn prompt_password_twice(username: &str) -> Result<String, String> {
     Ok(p1)
 }
 
+/// 为配置快照生成简洁可读的内容摘要，避免在列表/回滚弹窗里误选。
+pub fn summarize_snapshot(scope: &str, payload: &Value) -> String {
+    match scope {
+        "variables" => {
+            let entries = payload.get("entries").and_then(Value::as_array);
+            let count = entries.map_or(0, Vec::len);
+            let server_name = entries.and_then(|arr| {
+                arr.iter().find_map(|item| {
+                    let k = item.get("key").and_then(Value::as_str)?;
+                    if k.eq_ignore_ascii_case("ServerName") {
+                        let raw = item.get("value").and_then(Value::as_str).unwrap_or("");
+                        let clean = raw
+                            .trim()
+                            .strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                            .unwrap_or(raw.trim());
+                        if !clean.is_empty() {
+                            return Some(clean.to_string());
+                        }
+                    }
+                    None
+                })
+            });
+            if let Some(name) = server_name {
+                let short: String = if name.chars().count() > 36 {
+                    format!("{}…", name.chars().take(36).collect::<String>())
+                } else {
+                    name
+                };
+                format!("房名: {short} · 共 {count} 项")
+            } else {
+                format!("共 {count} 项参数")
+            }
+        }
+        "guard" => {
+            let enabled = payload
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let banned_n = payload
+                .get("banned")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            format!(
+                "{} · 禁卡 {banned_n} 个",
+                if enabled { "已开启" } else { "已关闭" }
+            )
+        }
+        "rotation" => {
+            let maps_n = payload
+                .get("maps")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            format!("地图池 {maps_n} 张")
+        }
+        "users" => {
+            let users_n = payload
+                .get("users")
+                .and_then(Value::as_array)
+                .or_else(|| payload.as_array())
+                .map_or(0, Vec::len);
+            format!("账号 {users_n} 个")
+        }
+        _ => "已保存".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1659,5 +1734,70 @@ mod tests {
         assert!(rl.check_blocked("1.2.3.4", "alice").is_some());
         rl.record_ok("1.2.3.4", "alice");
         assert!(rl.check_blocked("1.2.3.4", "alice").is_none());
+    }
+
+    #[test]
+    fn snapshots_include_human_readable_summary() {
+        let db = AuthDB::open_in_memory().unwrap();
+        let s1 = db
+            .save_snapshot(
+                "variables",
+                "VPS1/warno-server1",
+                "修改前备份",
+                "admin",
+                true,
+                &json!({
+                    "entries": [
+                        { "key": "ServerName", "value": "\"Hanover 1-1th Arm Cav - 10vs10\"" },
+                        { "key": "InitMoney", "value": "1500" }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            s1["summary"].as_str().unwrap(),
+            "房名: Hanover 1-1th Arm Cav - 10vs10 · 共 2 项"
+        );
+
+        let _ = db
+            .save_snapshot(
+                "guard",
+                "VPS1/warno-server1",
+                "保安快照",
+                "admin",
+                false,
+                &json!({ "enabled": true, "banned": [{ "id": 100 }, { "id": 200 }] }),
+            )
+            .unwrap();
+        let _ = db
+            .save_snapshot(
+                "rotation",
+                "VPS1/warno-server1",
+                "地图池快照",
+                "admin",
+                false,
+                &json!({ "maps": ["MapA", "MapB", "MapC"] }),
+            )
+            .unwrap();
+        let _ = db
+            .save_snapshot(
+                "users",
+                "",
+                "账号快照",
+                "admin",
+                false,
+                &json!({ "users": [{ "username": "a" }, { "username": "b" }] }),
+            )
+            .unwrap();
+
+        let list = db.list_snapshots("", "", 10).unwrap();
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0]["summary"], "账号 2 个");
+        assert_eq!(list[1]["summary"], "地图池 3 张");
+        assert_eq!(list[2]["summary"], "已开启 · 禁卡 2 个");
+        assert_eq!(
+            list[3]["summary"],
+            "房名: Hanover 1-1th Arm Cav - 10vs10 · 共 2 项"
+        );
     }
 }

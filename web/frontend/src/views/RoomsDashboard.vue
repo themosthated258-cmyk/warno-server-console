@@ -2,7 +2,6 @@
 import { computed, ref, watch } from "vue";
 import {
   Activity,
-  AlertTriangle,
   ChevronRight,
   Clock,
   Copy,
@@ -559,15 +558,6 @@ watch(
                 <div class="balance-nato" :style="{ width: `${calcCoalitionBalance(r).natoPct}%` }" />
                 <div class="balance-pact" :style="{ width: `${calcCoalitionBalance(r).pactPct}%` }" />
               </div>
-            </div>
-
-            <!-- Eugen 战绩库超时提醒 -->
-            <div v-if="(r.db_timeout_count || 0) > 0" class="alert-banner is-warn">
-              <span class="inline-flex items-center gap-1.5">
-                <AlertTriangle class="w-3.5 h-3.5" />
-                Eugen 战绩库写入超时 ×{{ r.db_timeout_count }}
-              </span>
-              <span class="text-[11.5px]">对局仍可继续</span>
             </div>
 
             <!-- 在线玩家胶囊（点开直达卡组） -->

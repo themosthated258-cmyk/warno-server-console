@@ -202,6 +202,67 @@ pub fn project_room(room: &Value) -> Value {
     Value::Object(out)
 }
 
+/// 忽略每秒/每轮心跳跳动的非业务字段（`uptime_s`/`rcon_at`/`lines_parsed`），
+/// 防止未发生实质变化的空房反复推入 5000 条 `events` 环形队列导致白占内存与无用 SSE 推送。
+fn rooms_materially_equal(a: &Value, b: &Value) -> bool {
+    const VOLATILE_TOP: &[&str] = &[
+        "uptime_s",
+        "rcon_at",
+        "lines_parsed",
+        "agent_version",
+        "build",
+    ];
+    const VOLATILE_SERVER: &[&str] = &["uptime_s"];
+
+    let (Some(ma), Some(mb)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    let eq_obj_ignoring =
+        |oa: &Map<String, Value>, ob: &Map<String, Value>, skip: &[&str]| -> bool {
+            for (k, va) in oa {
+                if skip.contains(&k.as_str()) {
+                    continue;
+                }
+                match ob.get(k) {
+                    Some(vb) if va == vb => {}
+                    _ => return false,
+                }
+            }
+            for k in ob.keys() {
+                if !skip.contains(&k.as_str()) && !oa.contains_key(k) {
+                    return false;
+                }
+            }
+            true
+        };
+
+    for (k, va) in ma {
+        if VOLATILE_TOP.contains(&k.as_str()) {
+            continue;
+        }
+        let Some(vb) = mb.get(k) else {
+            return false;
+        };
+        if k == "server" {
+            if let (Some(sa), Some(sb)) = (va.as_object(), vb.as_object()) {
+                if !eq_obj_ignoring(sa, sb, VOLATILE_SERVER) {
+                    return false;
+                }
+            } else if va != vb {
+                return false;
+            }
+        } else if va != vb {
+            return false;
+        }
+    }
+    for k in mb.keys() {
+        if !VOLATILE_TOP.contains(&k.as_str()) && !ma.contains_key(k) {
+            return false;
+        }
+    }
+    true
+}
+
 fn json_i64(v: Option<&Value>, fallback: i64) -> i64 {
     match v {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(fallback),
@@ -400,6 +461,8 @@ struct StoreInner {
     events: VecDeque<Value>,
     sites: HashMap<String, SiteSnapshot>,
     room_passwords: HashMap<String, String>,
+    /// 手动清空房密后的短暂竞态保护窗（防止 Agent 尚未读到清空日志前把旧密写回）
+    pw_clear_guard: HashMap<String, f64>,
     data_version: String,
     updated_at: f64,
     expected_sites: HashSet<String>,
@@ -441,6 +504,7 @@ impl Store {
                 events: VecDeque::with_capacity(RING_SIZE),
                 sites: sites_map,
                 room_passwords: HashMap::new(),
+                pw_clear_guard: HashMap::new(),
                 data_version,
                 updated_at: now_epoch(),
                 expected_sites,
@@ -518,8 +582,8 @@ impl Store {
 
     pub fn resolve_room_client(&self, room: &str) -> Option<(String, String, AgentClient)> {
         let g = self.inner.read().expect("store read");
-        if let Some(entry) = g.room_clients.get(room) {
-            return Some(entry.clone());
+        if let Some((site, bare, cli)) = g.room_clients.get(room) {
+            return Some((format!("{site}/{bare}"), bare.clone(), cli.clone()));
         }
         if room.contains('/') {
             return None;
@@ -560,6 +624,12 @@ impl Store {
                 } else {
                     g.room_passwords.insert(canonical.clone(), pw.to_string());
                 }
+            }
+            if pw.is_empty() {
+                g.pw_clear_guard
+                    .insert(canonical.clone(), now_epoch() + 5.0);
+            } else {
+                g.pw_clear_guard.remove(&canonical);
             }
         }
         if let Some(d) = db {
@@ -732,34 +802,50 @@ impl Store {
                     .or_else(|| rdata.get("password_plain").and_then(Value::as_str))
                     .unwrap_or("")
                     .to_string();
+                let pw_set = rdata
+                    .get("server")
+                    .and_then(|s| s.get("password_set"))
+                    .and_then(Value::as_bool)
+                    .or_else(|| rdata.get("password_set").and_then(Value::as_bool))
+                    .unwrap_or(!pw_plain.is_empty());
                 let prev_boot = prev_boots.get(&cname).copied().unwrap_or(boot_cnt);
                 if !pw_plain.is_empty() {
-                    let prev_pw = g.room_passwords.get(&canon_id).cloned().unwrap_or_default();
-                    if prev_pw != pw_plain {
-                        g.room_passwords.insert(canon_id.clone(), pw_plain.clone());
-                        pw_updates.push((canon_id.clone(), pw_plain.clone()));
+                    let guarded = g
+                        .pw_clear_guard
+                        .get(&canon_id)
+                        .is_some_and(|&until| now < until);
+                    if !guarded {
+                        g.pw_clear_guard.remove(&canon_id);
+                        let prev_pw = g.room_passwords.get(&canon_id).cloned().unwrap_or_default();
+                        if prev_pw != pw_plain {
+                            g.room_passwords.insert(canon_id.clone(), pw_plain.clone());
+                            pw_updates.push((canon_id.clone(), pw_plain.clone()));
+                            events_to_emit.push(json!({
+                                "kind": "room_password",
+                                "site": site_id,
+                                "room": cname,
+                                "room_id": canon_id,
+                                "password": pw_plain,
+                            }));
+                        }
+                    }
+                } else if !pw_set || boot_cnt > prev_boot {
+                    g.pw_clear_guard.remove(&canon_id);
+                    if g.room_passwords.remove(&canon_id).is_some() {
+                        pw_updates.push((canon_id.clone(), String::new()));
                         events_to_emit.push(json!({
                             "kind": "room_password",
                             "site": site_id,
                             "room": cname,
                             "room_id": canon_id,
-                            "password": pw_plain,
+                            "password": "",
                         }));
                     }
-                } else if boot_cnt > prev_boot && g.room_passwords.remove(&canon_id).is_some() {
-                    pw_updates.push((canon_id.clone(), String::new()));
-                    events_to_emit.push(json!({
-                        "kind": "room_password",
-                        "site": site_id,
-                        "room": cname,
-                        "room_id": canon_id,
-                        "password": "",
-                    }));
                 }
 
                 let projected = project_room(&rdata);
                 let prev_proj = prev_rooms.get(&cname);
-                if prev_proj != Some(&projected) {
+                if prev_proj.is_none_or(|p| !rooms_materially_equal(p, &projected)) {
                     let pub_room = public_room_json(site_id, &cname, &projected);
                     events_to_emit.push(json!({
                         "kind": "room_upsert",
@@ -969,11 +1055,37 @@ impl Store {
         (out, true, locked_seq)
     }
 
+    pub fn room_guard_entry(&self, canon_room: &str) -> Option<Value> {
+        let (site, bare) = canon_room.split_once('/')?;
+        let g = self.inner.read().expect("store read");
+        g.sites.get(site)?.deckguard_config.get(bare).cloned()
+    }
+
     pub fn apply_site_telemetry(&self, site_id: &str, telemetry: Value) {
         let mut g = self.inner.write().expect("store write");
         if let Some(site) = g.sites.get_mut(site_id) {
             site.telemetry = Some(telemetry);
         }
+    }
+
+    /// 并发实时直拉所有在线节点的 `/telemetry`，供前端手动刷新或实时查看使用。
+    pub async fn refresh_all_telemetry(&self) -> Value {
+        let mut handles = Vec::with_capacity(self.sites_list.len());
+        for site in self.sites_list.clone() {
+            handles.push(tokio::spawn(async move {
+                let res =
+                    tokio::time::timeout(Duration::from_secs(3), site.client.telemetry()).await;
+                (site.site_id, res)
+            }));
+        }
+        for h in handles {
+            if let Ok((sid, Ok(Ok(tel)))) = h.await
+                && tel.get("ok").and_then(Value::as_bool) == Some(true)
+            {
+                self.apply_site_telemetry(&sid, tel);
+            }
+        }
+        self.sites_telemetry_json()
     }
 
     pub fn sites_telemetry_json(&self) -> Value {
@@ -1338,12 +1450,19 @@ pub fn spawn_site_pollers(
                 HashMap::new();
             let mut match_trackers: HashMap<String, ActiveMatchTracker> = HashMap::new();
             loop {
-                let wait_s = if last_rev.is_some() { 10 } else { 0 };
+                let wait_s = if last_rev.is_some() { 5 } else { 0 };
                 let poll_fut = fetch_site_once(&site.client, last_rev, wait_s);
+                let has_long_poll = last_rev.is_some();
                 let result = tokio::select! {
                     r = poll_fut => Some(r),
-                    _ = poke.notified() => {
-                        // 有管理操作主动唤醒时，重置 since_rev 立即拉取最新完整快照
+                    _ = async {
+                        poke.notified().await;
+                        // 新 Rust Agent 写操作后会自己 bump_rev 瞬时唤醒长轮询；
+                        // 留 150ms 优先让长轮询拿到最新帧，避免抢在日志落盘前白拉旧快照。
+                        if has_long_poll {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                    } => {
                         last_rev = None;
                         None
                     }
@@ -1387,8 +1506,8 @@ pub fn spawn_site_pollers(
                         }
                     }
 
-                    // 每 10 秒顺带拉一次零子进程节点遥测（老节点返回 404 时静默忽略）
-                    if last_telemetry_at.elapsed() >= Duration::from_secs(10) {
+                    // 每 5 秒顺带拉一次零子进程节点遥测（老节点返回 404 时静默忽略）
+                    if last_telemetry_at.elapsed() >= Duration::from_secs(5) {
                         last_telemetry_at = std::time::Instant::now();
                         if let Ok(tel) = site.client.telemetry().await
                             && tel.get("ok").and_then(Value::as_bool) == Some(true)
@@ -1560,5 +1679,148 @@ mod tests {
         assert!(!complete);
         assert!(evs.is_empty());
         assert_eq!(seq, 1);
+    }
+
+    #[test]
+    fn password_clear_survives_stale_poll_and_syncs_unset() {
+        let cli = AgentClient::new("http://127.0.0.1:27960", "", "", 2).unwrap();
+        let store = Store::new(
+            vec![SiteConfig {
+                site_id: "VPS1".into(),
+                group_name: "G".into(),
+                client: cli.clone(),
+            }],
+            "r1".into(),
+        );
+        let mut r_with_pw = HashMap::new();
+        r_with_pw.insert(
+            "warno-server1".into(),
+            json!({ "server": { "boot_count": 1, "password_set": true, "password_plain": "333" } }),
+        );
+        store.apply_site_success(
+            "VPS1",
+            &cli,
+            "0.2.7".into(),
+            r_with_pw.clone(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        assert_eq!(
+            store.room_passwords_for(None).get("VPS1/warno-server1"),
+            Some(&json!("333"))
+        );
+        let (canon, bare, _) = store.resolve_room_client("VPS1/warno-server1").unwrap();
+        assert_eq!(canon, "VPS1/warno-server1");
+        assert_eq!(bare, "warno-server1");
+
+        // 手动清除密码后，紧接着到达的旧快照不得把 "333" 写回
+        store.set_room_password("VPS1/warno-server1", "", None);
+        assert!(
+            store
+                .room_passwords_for(None)
+                .get("VPS1/warno-server1")
+                .is_none()
+        );
+        store.apply_site_success(
+            "VPS1",
+            &cli,
+            "0.2.7".into(),
+            r_with_pw,
+            HashMap::new(),
+            None,
+            None,
+        );
+        assert!(
+            store
+                .room_passwords_for(None)
+                .get("VPS1/warno-server1")
+                .is_none()
+        );
+
+        // 若外部渠道直接清密（boot_count 未变但 password_set=false），也应同步清空
+        store.set_room_password("VPS1/warno-server1", "444", None);
+        let mut r_cleared = HashMap::new();
+        r_cleared.insert(
+            "warno-server1".into(),
+            json!({ "server": { "boot_count": 1, "password_set": false, "password_plain": "" } }),
+        );
+        store.apply_site_success(
+            "VPS1",
+            &cli,
+            "0.2.7".into(),
+            r_cleared,
+            HashMap::new(),
+            None,
+            None,
+        );
+        assert!(
+            store
+                .room_passwords_for(None)
+                .get("VPS1/warno-server1")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn volatile_uptime_and_rcon_at_do_not_emit_spurious_room_upsert() {
+        let cli = AgentClient::new("https://127.0.0.1:27960", "tok", "", 3).unwrap();
+        let store = Store::new(
+            vec![SiteConfig {
+                site_id: "VPS1".into(),
+                group_name: "G".into(),
+                client: cli.clone(),
+            }],
+            "v1".into(),
+        );
+        let mk_room = |uptime: u64, rcon_at: f64, lines: u64, map: &str| {
+            let mut m = HashMap::new();
+            m.insert(
+                "warno-server1".into(),
+                json!({
+                    "uptime_s": uptime,
+                    "rcon_at": rcon_at,
+                    "lines_parsed": lines,
+                    "server": { "map": map, "boot_count": 1 },
+                    "online_players": []
+                }),
+            );
+            m
+        };
+
+        store.apply_site_success(
+            "VPS1",
+            &cli,
+            "0.2.7".into(),
+            mk_room(100, 1000.0, 50, "MapA"),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let seq_after_init = store.current_seq();
+
+        // 仅心跳计时字段变动，不应触发新的 room_upsert 塞进环形队列
+        store.apply_site_success(
+            "VPS1",
+            &cli,
+            "0.2.7".into(),
+            mk_room(105, 1060.0, 55, "MapA"),
+            HashMap::new(),
+            None,
+            None,
+        );
+        assert_eq!(store.current_seq(), seq_after_init);
+
+        // 地图发生实质变化时，应立即推送 room_upsert
+        store.apply_site_success(
+            "VPS1",
+            &cli,
+            "0.2.7".into(),
+            mk_room(110, 1065.0, 56, "MapB"),
+            HashMap::new(),
+            None,
+            None,
+        );
+        assert_eq!(store.current_seq(), seq_after_init + 1);
     }
 }

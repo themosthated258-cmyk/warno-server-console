@@ -309,25 +309,8 @@ pub fn build_rename_cmd(player_id: &str, new_name: &str) -> CoreResult<String> {
             "新名字不合法（1-40 字符，不能包含控制字符或换行）".to_string(),
         ));
     }
-    let wrapped = name.len() >= 2 && name.starts_with('[') && name.ends_with(']');
-    let inner = if wrapped {
-        &name[1..name.len() - 1]
-    } else {
-        name
-    };
-    if inner.trim().is_empty() {
-        return Err(CoreError::Validation("新名字不能为空".to_string()));
-    }
-    if inner.contains('[') || inner.contains(']') {
-        return Err(CoreError::Validation(
-            "新名字不能包含方括号 [ 或 ]（会触发 RCON 语法截断）".to_string(),
-        ));
-    }
-    if name.contains(' ') && !wrapped {
-        Ok(format!("setpvar {pid} PlayerName [{name}]"))
-    } else {
-        Ok(format!("setpvar {pid} PlayerName {name}"))
-    }
+    // 实测 WARNO 专用服 RCON 直接吃整行空格与方括号，绝不能外包 [...]
+    Ok(format!("setpvar {pid} PlayerName {name}"))
 }
 
 pub fn build_set_deck_cmd(player_id: &str, deck_code: &str) -> CoreResult<String> {
@@ -361,21 +344,8 @@ pub fn build_setsvar_cmd(key: &str, value: Option<&str>) -> CoreResult<String> {
     if v.is_empty() {
         return Ok(format!("setsvar {k}"));
     }
-    let wrapped = v.len() >= 2 && v.starts_with('[') && v.ends_with(']');
-    let inner = if wrapped { &v[1..v.len() - 1] } else { v };
-    if inner.trim().is_empty() {
-        return Ok(format!("setsvar {k}"));
-    }
-    if inner.contains('[') || inner.contains(']') {
-        return Err(CoreError::Validation(
-            "变量值不能包含方括号 [ 或 ]（会触发 RCON 语法截断）".to_string(),
-        ));
-    }
-    if v.contains(' ') && !wrapped {
-        Ok(format!("setsvar {k} [{v}]"))
-    } else {
-        Ok(format!("setsvar {k} {v}"))
-    }
+    // 实测 WARNO 专用服 RCON 直接吃整行空格与方括号，绝不能外包 [...]
+    Ok(format!("setsvar {k} {v}"))
 }
 
 pub fn build_change_map_cmd(map_code: &str) -> CoreResult<String> {
@@ -438,17 +408,23 @@ mod tests {
         );
         assert_eq!(
             build_rename_cmd("123", "Hello World").unwrap(),
-            "setpvar 123 PlayerName [Hello World]"
+            "setpvar 123 PlayerName Hello World"
         );
-        assert!(build_rename_cmd("123", "Bad[Name]").is_err());
+        assert_eq!(
+            build_rename_cmd("123", "[CN] Ace").unwrap(),
+            "setpvar 123 PlayerName [CN] Ace"
+        );
         assert_eq!(
             build_setsvar_cmd("ServerName", Some("My Room = 10v10")).unwrap(),
-            "setsvar ServerName [My Room = 10v10]"
+            "setsvar ServerName My Room = 10v10"
         );
         assert_eq!(
             build_setsvar_cmd("Password", Some("")).unwrap(),
             "setsvar Password"
         );
-        assert!(build_setsvar_cmd("ServerName", Some("Bad[Tag]")).is_err());
+        assert_eq!(
+            build_setsvar_cmd("ServerName", Some("[CN] Hanover 10v10")).unwrap(),
+            "setsvar ServerName [CN] Hanover 10v10"
+        );
     }
 }

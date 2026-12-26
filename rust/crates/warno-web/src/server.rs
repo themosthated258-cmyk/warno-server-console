@@ -1286,14 +1286,15 @@ async fn handle_api_get(
                     &[],
                 );
             }
-            return json_resp(
-                ctx,
-                headers,
-                user.as_ref(),
-                200,
-                ctx.store.sites_telemetry_json(),
-                &[],
-            );
+            let live = query
+                .get("live")
+                .is_some_and(|s| matches!(s.trim(), "1" | "true" | "yes"));
+            let body = if live {
+                ctx.store.refresh_all_telemetry().await
+            } else {
+                ctx.store.sites_telemetry_json()
+            };
+            return json_resp(ctx, headers, user.as_ref(), 200, body, &[]);
         }
         _ => {}
     }
@@ -1711,9 +1712,45 @@ fn parse_string_vec(v: Option<&Value>) -> Vec<String> {
     match v {
         Some(Value::Array(arr)) => arr
             .iter()
-            .filter_map(|x| x.as_str().map(String::from))
+            .filter_map(|x| match x {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+fn json_to_string(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => {
+            if *b {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn json_to_i64(v: Option<&Value>) -> Option<i64> {
+    match v {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        Some(Value::Bool(b)) => Some(i64::from(*b)),
+        _ => None,
+    }
+}
+
+fn json_to_f64(v: Option<&Value>) -> Option<f64> {
+    match v {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        _ => None,
     }
 }
 
@@ -2283,12 +2320,33 @@ async fn handle_api_post(
                 }
                 "variables" => {
                     let entries = payload.get("entries").cloned().unwrap_or_else(|| json!([]));
-                    ctx.ops
-                        .set_variables(&room, &entries, None, false, user.as_ref(), ip)
-                        .await
+                    let is_empty = entries.as_array().is_none_or(Vec::is_empty);
+                    if is_empty {
+                        Err(AgentError::http(
+                            400,
+                            None,
+                            "永久配置快照内容为空，拒绝回滚",
+                        ))
+                    } else {
+                        // 仅写回 variables.ini，绝不自动下发 RCON，避免影响正在进行中的房间
+                        ctx.ops
+                            .set_variables(&room, &entries, None, false, user.as_ref(), ip)
+                            .await
+                    }
                 }
                 _ => Err(AgentError::http(400, None, "不支持回滚该 scope")),
             };
+            db.log_audit(
+                actor,
+                "superadmin",
+                ip,
+                "snapshot_rollback",
+                &room,
+                &format!("#{snap_id}"),
+                &json!({ "snapshot_id": snap_id, "scope": scope }),
+                detail.is_ok(),
+                if detail.is_ok() { "ok" } else { "error" },
+            );
             return match detail {
                 Ok(r) => json_resp(
                     ctx,
@@ -2361,29 +2419,30 @@ async fn handle_api_post(
 
         let res = match action {
             "kick" => {
-                let pid = body.get("player_id").and_then(Value::as_str).unwrap_or("");
-                ctx.ops.kick(&room, pid, user.as_ref(), ip).await
+                let pid = json_to_string(body.get("player_id"));
+                ctx.ops.kick(&room, &pid, user.as_ref(), ip).await
             }
             "switch-side" => {
-                let pid = body.get("player_id").and_then(Value::as_str).unwrap_or("");
-                let alliance = body.get("alliance").and_then(Value::as_i64).unwrap_or(-1);
+                let pid = json_to_string(body.get("player_id"));
+                let alliance = json_to_i64(body.get("alliance")).unwrap_or(-1);
                 ctx.ops
-                    .switch_side(&room, pid, alliance, user.as_ref(), ip)
+                    .switch_side(&room, &pid, alliance, user.as_ref(), ip)
                     .await
             }
             "rename" => {
-                let pid = body.get("player_id").and_then(Value::as_str).unwrap_or("");
-                let name = body.get("name").and_then(Value::as_str).unwrap_or("");
-                ctx.ops.rename(&room, pid, name, user.as_ref(), ip).await
+                let pid = json_to_string(body.get("player_id"));
+                let name = json_to_string(body.get("name"));
+                ctx.ops.rename(&room, &pid, &name, user.as_ref(), ip).await
             }
             "ban" => {
                 let mut pids = parse_string_vec(body.get("player_ids"));
-                if pids.is_empty()
-                    && let Some(p) = body.get("player_id").and_then(Value::as_str)
-                {
-                    pids.push(p.to_string());
+                if pids.is_empty() {
+                    let p = json_to_string(body.get("player_id"));
+                    if !p.is_empty() {
+                        pids.push(p);
+                    }
                 }
-                let hours = body.get("hours").and_then(Value::as_f64).unwrap_or(24.0);
+                let hours = json_to_f64(body.get("hours")).unwrap_or(24.0);
                 let rooms = parse_string_vec(body.get("rooms"));
                 let merge_all = body
                     .get("merge_all")
@@ -2422,10 +2481,11 @@ async fn handle_api_post(
             }
             "unban" => {
                 let mut pids = parse_string_vec(body.get("player_ids"));
-                if pids.is_empty()
-                    && let Some(p) = body.get("player_id").and_then(Value::as_str)
-                {
-                    pids.push(p.to_string());
+                if pids.is_empty() {
+                    let p = json_to_string(body.get("player_id"));
+                    if !p.is_empty() {
+                        pids.push(p);
+                    }
                 }
                 let rooms = parse_string_vec(body.get("rooms"));
                 let merge_all = body
@@ -2446,11 +2506,27 @@ async fn handle_api_post(
                 r
             }
             "ban-sync" => {
-                let (_canon, _bare, cli) = match ctx.ops.resolve(&room) {
-                    Ok(v) => v,
-                    Err(e) => return agent_err_resp(ctx, headers, user.as_ref(), e),
-                };
-                cli.ban_sync(body).await
+                let rooms = parse_string_vec(body.get("rooms"));
+                let add_ids = parse_string_vec(body.get("add_ids"));
+                let remove_ids = parse_string_vec(body.get("remove_ids"));
+                let hours = json_to_f64(body.get("hours")).unwrap_or(24.0);
+                let merge_all = body
+                    .get("merge_all")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let reason = body.get("reason").and_then(Value::as_str).unwrap_or("");
+                ctx.ops
+                    .ban_sync(
+                        &room,
+                        &rooms,
+                        &add_ids,
+                        &remove_ids,
+                        hours,
+                        merge_all,
+                        reason,
+                        user.as_ref(),
+                    )
+                    .await
             }
             "map" => {
                 let m = body.get("map").and_then(Value::as_str).unwrap_or("");
@@ -2465,9 +2541,27 @@ async fn handle_api_post(
                     .get("confirm_drop")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                ctx.ops
+                let r = ctx
+                    .ops
                     .set_rotation(&room, &maps, expect.as_deref(), confirm_drop, actor)
-                    .await
+                    .await;
+                if let Some(ref db) = ctx.db {
+                    db.log_audit(
+                        actor,
+                        role,
+                        ip,
+                        "room_rotation",
+                        &room,
+                        "",
+                        &json!({
+                            "count": maps.len(),
+                            "confirm_drop": confirm_drop,
+                        }),
+                        r.is_ok(),
+                        if r.is_ok() { "ok" } else { "error" },
+                    );
+                }
+                r
             }
             "variables" => {
                 let entries = body.get("entries").cloned().unwrap_or_else(|| json!([]));
@@ -2476,16 +2570,46 @@ async fn handle_api_post(
                     .get("also_apply_rcon")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                ctx.ops
+                let r = ctx
+                    .ops
                     .set_variables(&room, &entries, exp_sha, also_rcon, user.as_ref(), ip)
-                    .await
+                    .await;
+                if let Some(ref db) = ctx.db {
+                    let count = entries.as_array().map_or(0, Vec::len);
+                    let server_name = entries.as_array().and_then(|arr| {
+                        arr.iter().find_map(|e| {
+                            let k = e.get("key").and_then(Value::as_str)?;
+                            if k.eq_ignore_ascii_case("ServerName") {
+                                e.get("value").and_then(Value::as_str).map(String::from)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    db.log_audit(
+                        actor,
+                        role,
+                        ip,
+                        "room_variables",
+                        &room,
+                        "",
+                        &json!({
+                            "count": count,
+                            "also_apply_rcon": also_rcon,
+                            "server_name": server_name,
+                        }),
+                        r.is_ok(),
+                        if r.is_ok() { "ok" } else { "error" },
+                    );
+                }
+                r
             }
             "setting" => {
-                let key = body.get("key").and_then(Value::as_str).unwrap_or("");
-                let val = body.get("value").and_then(Value::as_str).unwrap_or("");
-                let r = ctx.ops.setting(&room, key, val, user.as_ref(), ip).await;
+                let key = json_to_string(body.get("key"));
+                let val = json_to_string(body.get("value"));
+                let r = ctx.ops.setting(&room, &key, &val, user.as_ref(), ip).await;
                 if r.is_ok() && key.eq_ignore_ascii_case("password") {
-                    ctx.store.set_room_password(&room, val, ctx.db.as_deref());
+                    ctx.store.set_room_password(&room, &val, ctx.db.as_deref());
                 }
                 if let Some(ref db) = ctx.db {
                     let masked_val = if key.eq_ignore_ascii_case("password") {
@@ -2495,7 +2619,7 @@ async fn handle_api_post(
                             "<redacted>"
                         }
                     } else {
-                        val
+                        val.as_str()
                     };
                     db.log_audit(
                         actor,
@@ -2503,7 +2627,7 @@ async fn handle_api_post(
                         ip,
                         "room_setting",
                         &room,
-                        key,
+                        &key,
                         &json!({ "key": key, "value": masked_val }),
                         r.is_ok(),
                         if r.is_ok() { "ok" } else { "error" },
@@ -2511,7 +2635,23 @@ async fn handle_api_post(
                 }
                 r
             }
-            "restart" => ctx.ops.restart(&room).await,
+            "restart" => {
+                let r = ctx.ops.restart(&room).await;
+                if let Some(ref db) = ctx.db {
+                    db.log_audit(
+                        actor,
+                        role,
+                        ip,
+                        "room_restart",
+                        &room,
+                        "",
+                        &json!({}),
+                        r.is_ok(),
+                        if r.is_ok() { "ok" } else { "error" },
+                    );
+                }
+                r
+            }
             "guard" => {
                 let enabled = body
                     .get("enabled")
@@ -2522,14 +2662,34 @@ async fn handle_api_post(
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                ctx.ops
+                let r = ctx
+                    .ops
                     .update_guard_and_rescan(&room, enabled, &banned, user.as_ref(), ip)
-                    .await
+                    .await;
+                if let Some(ref db) = ctx.db {
+                    db.log_audit(
+                        actor,
+                        role,
+                        ip,
+                        "room_guard",
+                        &room,
+                        "",
+                        &json!({
+                            "enabled": enabled,
+                            "banned_count": banned.len(),
+                        }),
+                        r.is_ok(),
+                        if r.is_ok() { "ok" } else { "error" },
+                    );
+                }
+                r
             }
             "deck-push" => {
-                let pid = body.get("player_id").and_then(Value::as_str).unwrap_or("");
+                let pid = json_to_string(body.get("player_id"));
                 let code = body.get("deck_code").and_then(Value::as_str).unwrap_or("");
-                ctx.ops.deck_push(&room, pid, code, user.as_ref(), ip).await
+                ctx.ops
+                    .deck_push(&room, &pid, code, user.as_ref(), ip)
+                    .await
             }
             "rcon" => {
                 let cmd = body.get("command").and_then(Value::as_str).unwrap_or("");
@@ -3232,7 +3392,8 @@ fn embedded_etag(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod etag_tests {
-    use super::embedded_etag;
+    use super::{embedded_etag, json_to_f64, json_to_i64, json_to_string};
+    use serde_json::json;
 
     #[test]
     fn identical_length_index_html_produces_distinct_etags() {
@@ -3241,5 +3402,19 @@ mod etag_tests {
         assert_eq!(old_html.len(), new_html.len());
         assert_ne!(embedded_etag(old_html), embedded_etag(new_html));
         assert_eq!(embedded_etag(new_html), embedded_etag(new_html));
+    }
+
+    #[test]
+    fn json_coercion_handles_numbers_strings_and_bools() {
+        assert_eq!(json_to_string(Some(&json!(1))), "1");
+        assert_eq!(json_to_string(Some(&json!(2500))), "2500");
+        assert_eq!(json_to_string(Some(&json!("Hanover"))), "Hanover");
+        assert_eq!(json_to_string(Some(&json!(true))), "1");
+        assert_eq!(json_to_string(Some(&json!(false))), "0");
+        assert_eq!(json_to_string(Some(&json!(""))), "");
+        assert_eq!(json_to_string(None), "");
+        assert_eq!(json_to_i64(Some(&json!(1))), Some(1));
+        assert_eq!(json_to_i64(Some(&json!("0"))), Some(0));
+        assert_eq!(json_to_f64(Some(&json!("24.5"))), Some(24.5));
     }
 }

@@ -1052,10 +1052,6 @@ function addCustomVar() {
     newVarError.value = "参数值不能包含换行或空字符";
     return;
   }
-  if (k === "ServerName" && /[\[\]]/.test(v)) {
-    newVarError.value = "ServerName 不能包含方括号 [ 或 ]";
-    return;
-  }
   varsRows.value.push(makeVarRow(k, v));
   newVarKey.value = "";
   newVarValue.value = "";

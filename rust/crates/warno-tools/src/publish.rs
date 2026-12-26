@@ -37,6 +37,8 @@ pub fn run_publish(args: PublishArgs) -> Result<(), String> {
     let meta_dir = args.source_root.join("meta");
     if meta_dir.is_dir() {
         collect_files(&args.source_root, &meta_dir, "meta", &mut items);
+        // 排除 meta/data_manifest.json，避免 warno-web 热更 commit 覆写该文件后次次自检产生 1 个伪变更
+        items.retain(|(rel, _)| rel != "meta/data_manifest.json");
     }
     let maps_pool = args.source_root.join("data").join("maps_pool.json");
     if maps_pool.is_file() {
@@ -136,4 +138,48 @@ pub fn run_publish(args: PublishArgs) -> Result<(), String> {
         file_entries.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_excludes_meta_data_manifest_from_files() {
+        let base = std::env::temp_dir().join(format!("warno_pub_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let out = base.join("out");
+        fs::create_dir_all(src.join("meta")).unwrap();
+        fs::write(
+            src.join("meta/data_manifest.json"),
+            r#"{"revision":217301,"data_version":"r217301-test"}"#,
+        )
+        .unwrap();
+        fs::write(src.join("meta/unit_names.json"), r#"{"1":"T-80BV"}"#).unwrap();
+
+        run_publish(PublishArgs {
+            source_root: src.clone(),
+            out_dir: out.clone(),
+            base_url: "https://example.com/warno-data".to_string(),
+            include_images: false,
+            dry_run: false,
+        })
+        .unwrap();
+
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(out.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["data_version"], "r217301-test");
+        assert_eq!(manifest["revision"], 217301);
+        let paths: Vec<&str> = manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert_eq!(paths, vec!["meta/unit_names.json"]);
+        assert!(!out.join("meta/data_manifest.json").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

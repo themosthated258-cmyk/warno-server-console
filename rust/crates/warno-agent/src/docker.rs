@@ -35,10 +35,39 @@ pub struct RconEndpoint {
     pub password: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ContainerTelemetryMeta {
+    pub id: String,
+    pub restart_count: u64,
+    pub oom_killed: bool,
+    pub ports: Vec<u16>,
+}
+
 #[derive(Clone)]
 struct CachedInspect {
-    value: Value,
+    value: Arc<Value>,
+    telemetry: ContainerTelemetryMeta,
     cached_at: Instant,
+}
+
+fn extract_telemetry_meta(info: &Value) -> ContainerTelemetryMeta {
+    ContainerTelemetryMeta {
+        id: info
+            .get("Id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        restart_count: info
+            .get("RestartCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        oom_killed: info
+            .get("State")
+            .and_then(|s| s.get("OOMKilled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        ports: exposed_host_ports(info),
+    }
 }
 
 #[derive(Clone, Default)]
@@ -205,7 +234,7 @@ impl DockerClient {
         names
     }
 
-    pub async fn inspect_raw(&self, container: &str, use_cache: bool) -> Option<Value> {
+    async fn inspect_cached(&self, container: &str, use_cache: bool) -> Option<Arc<Value>> {
         if use_cache {
             let g = self.cache.lock().expect("docker cache lock");
             if let Some(entry) = g.get(container)
@@ -223,14 +252,17 @@ impl DockerClient {
         .await
             && val.is_object()
         {
+            let telemetry = extract_telemetry_meta(&val);
+            let arc = Arc::new(val);
             self.cache.lock().expect("docker cache lock").insert(
                 container.to_string(),
                 CachedInspect {
-                    value: val.clone(),
+                    value: arc.clone(),
+                    telemetry,
                     cached_at: Instant::now(),
                 },
             );
-            return Some(val);
+            return Some(arc);
         }
 
         let out = tokio::time::timeout(
@@ -249,24 +281,47 @@ impl DockerClient {
             Value::Object(_) => parsed,
             _ => return None,
         };
+        let telemetry = extract_telemetry_meta(&val);
+        let arc = Arc::new(val);
         self.cache.lock().expect("docker cache lock").insert(
             container.to_string(),
             CachedInspect {
-                value: val.clone(),
+                value: arc.clone(),
+                telemetry,
                 cached_at: Instant::now(),
             },
         );
-        Some(val)
+        Some(arc)
+    }
+
+    pub async fn inspect_raw(&self, container: &str, use_cache: bool) -> Option<Value> {
+        self.inspect_cached(container, use_cache)
+            .await
+            .map(|v| (*v).clone())
+    }
+
+    /// 供每 5 秒高频遥测循环直接读取轻量元数据，避免整棵克隆 Docker inspect JSON 树。
+    pub async fn telemetry_meta(&self, container: &str) -> Option<ContainerTelemetryMeta> {
+        {
+            let g = self.cache.lock().expect("docker cache lock");
+            if let Some(entry) = g.get(container)
+                && entry.cached_at.elapsed() < INSPECT_CACHE_TTL
+            {
+                return Some(entry.telemetry.clone());
+            }
+        }
+        let info = self.inspect_cached(container, false).await?;
+        Some(extract_telemetry_meta(&info))
     }
 
     pub async fn settings_dir(&self, container: &str) -> Option<PathBuf> {
-        let info = self.inspect_raw(container, true).await?;
+        let info = self.inspect_cached(container, true).await?;
         let mounts = info.get("Mounts")?;
         select_settings_dir_from_mounts(mounts)
     }
 
     pub async fn rcon_endpoint(&self, container: &str) -> Option<RconEndpoint> {
-        let info = self.inspect_raw(container, true).await?;
+        let info = self.inspect_cached(container, true).await?;
         parse_rcon_from_inspect(&info)
     }
 
@@ -307,7 +362,7 @@ impl DockerClient {
         &self,
         container: &str,
     ) -> Option<(Option<PathBuf>, Option<String>, bool)> {
-        let info = self.inspect_raw(container, false).await?;
+        let info = self.inspect_cached(container, false).await?;
         let log_path = info
             .get("LogPath")
             .and_then(Value::as_str)
@@ -355,7 +410,7 @@ impl DockerClient {
             if !use_cache {
                 self.invalidate(container);
             }
-            if let Some(info) = self.inspect_raw(container, use_cache).await
+            if let Some(info) = self.inspect_cached(container, use_cache).await
                 && let Some(lp) = info
                     .get("LogPath")
                     .and_then(Value::as_str)

@@ -4,6 +4,11 @@
 
 mod setup;
 
+// Linux musl 纯静态发行版替换默认 mallocng，避免多线程高频 JSON 分配产生碎片化高水位。
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
 use setup::{InstallServiceArgs, SetupArgs, run_install_service, run_setup};
@@ -188,15 +193,61 @@ fn normalize_cli_args(mut args: Vec<String>) -> Vec<String> {
     args
 }
 
-#[tokio::main]
-async fn main() {
+/// Linux 仅对本进程禁用 2MB 透明大页（THP），避免内核 `always` 策略把 4KB 稀疏堆页折成 2MB 虚胖；
+/// 绝不改动宿主机内核配置，也不影响任何其他进程或游戏容器。
+#[cfg(target_os = "linux")]
+fn disable_process_thp() {
+    unsafe {
+        let _ = libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn disable_process_thp() {}
+
+/// 按子命令角色计算 Tokio 工作线程数（原生适配 1C1G，同时避免 8+ 核机白开大量空闲分配器缓存）。
+/// 支持环境变量 `WARNO_WORKERS` 显式覆盖（范围 1..=16）。
+fn resolve_worker_threads(is_server: bool, env_override: Option<&str>, cpus: usize) -> usize {
+    if let Some(raw) = env_override
+        && let Ok(n) = raw.trim().parse::<usize>()
+        && n >= 1
+    {
+        return n.min(16);
+    }
+    if is_server { cpus.clamp(1, 2) } else { 1 }
+}
+
+fn build_tokio_runtime(workers: usize) -> tokio::runtime::Runtime {
+    let mut builder = if workers <= 1 {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        let mut b = tokio::runtime::Builder::new_multi_thread();
+        b.worker_threads(workers);
+        b
+    };
+    builder.enable_all().build().expect("tokio runtime")
+}
+
+fn main() {
+    disable_process_thp();
+
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let cli = Cli::parse_from(normalize_cli_args(std::env::args().collect()));
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let env_workers = std::env::var("WARNO_WORKERS").ok();
+
     let code = match cli.command {
+        Commands::InitAdmin(a) => {
+            run_init_admin(&a.db, &a.user, &a.name, a.reset, a.password.as_deref())
+        }
+        Commands::InstallService(a) => run_install_service(*a),
         Commands::Web(a) => {
-            run_web(WebConfig {
+            let workers = resolve_worker_threads(true, env_workers.as_deref(), cpus);
+            build_tokio_runtime(workers).block_on(run_web(WebConfig {
                 config_path: a.config,
                 bind: a.bind,
                 port: a.port,
@@ -213,25 +264,38 @@ async fn main() {
                 cert: a.cert,
                 key: a.key,
                 auto_cert: a.auto_cert,
-            })
-            .await
+            }))
         }
-        Commands::Agent(a) => warno_agent::run_serve(a).await,
+        Commands::Agent(a) => {
+            let workers = resolve_worker_threads(true, env_workers.as_deref(), cpus);
+            build_tokio_runtime(workers).block_on(warno_agent::run_serve(a))
+        }
         Commands::Watchdog(a) => {
-            warno_agent::run_watchdog(a).await;
-            0
+            let workers = resolve_worker_threads(false, env_workers.as_deref(), cpus);
+            build_tokio_runtime(workers).block_on(async move {
+                warno_agent::run_watchdog(a).await;
+                0
+            })
         }
         Commands::Probe(a) => {
-            warno_agent::run_probe(a).await;
-            0
+            let workers = resolve_worker_threads(false, env_workers.as_deref(), cpus);
+            build_tokio_runtime(workers).block_on(async move {
+                warno_agent::run_probe(a).await;
+                0
+            })
         }
-        Commands::InitAdmin(a) => {
-            run_init_admin(&a.db, &a.user, &a.name, a.reset, a.password.as_deref())
+        Commands::Doctor(a) => {
+            let workers = resolve_worker_threads(false, env_workers.as_deref(), cpus);
+            build_tokio_runtime(workers).block_on(run_doctor(a))
         }
-        Commands::Doctor(a) => run_doctor(a).await,
-        Commands::InstallService(a) => run_install_service(*a),
-        Commands::Setup(a) => run_setup(a).await,
-        Commands::Run(a) => run_supervisor(a).await,
+        Commands::Setup(a) => {
+            let workers = resolve_worker_threads(false, env_workers.as_deref(), cpus);
+            build_tokio_runtime(workers).block_on(run_setup(a))
+        }
+        Commands::Run(a) => {
+            let workers = resolve_worker_threads(false, env_workers.as_deref(), cpus);
+            build_tokio_runtime(workers).block_on(run_supervisor(a))
+        }
     };
     if code != 0 {
         std::process::exit(code);
@@ -454,4 +518,21 @@ async fn run_supervisor(args: RunArgs) -> i32 {
         let _ = h.await;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_threads_fit_1c1g_and_cap_multicore() {
+        assert_eq!(resolve_worker_threads(true, None, 1), 1);
+        assert_eq!(resolve_worker_threads(true, None, 8), 2);
+        assert_eq!(resolve_worker_threads(false, None, 8), 1);
+        assert_eq!(resolve_worker_threads(true, Some("4"), 8), 4);
+        assert_eq!(resolve_worker_threads(false, Some("3"), 8), 3);
+        assert_eq!(resolve_worker_threads(true, Some("99"), 8), 16);
+        assert_eq!(resolve_worker_threads(true, Some("bad"), 8), 2);
+        assert_eq!(resolve_worker_threads(true, Some("0"), 8), 2);
+    }
 }

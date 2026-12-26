@@ -6,11 +6,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use crate::docker::{DockerClient, exposed_host_ports};
+use crate::docker::DockerClient;
 use crate::state::{CONN_ANOMALY_WINDOW_S, SharedStates, now_epoch_f64, now_epoch_rounded};
 use crate::watchdog::count_proc_net_tcp_external;
 
-pub const TELEMETRY_INTERVAL_S: u64 = 10;
+pub const TELEMETRY_INTERVAL_S: u64 = 5;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DiskUsage {
@@ -351,22 +351,13 @@ pub async fn sample_telemetry(
             db_timeout_count,
             ..ContainerTelemetry::default()
         };
-        if let Some(info) = docker.inspect_raw(&name, true).await {
-            let cid = info.get("Id").and_then(Value::as_str).unwrap_or("");
-            ct.mem_mb = read_container_cgroup_mem_mb(cid);
-            ct.restart_count = info
-                .get("RestartCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            ct.oom_killed = info
-                .get("State")
-                .and_then(|s| s.get("OOMKilled"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let ports = exposed_host_ports(&info);
-            if !ports.is_empty() {
-                ct.external_conns = count_proc_net_tcp_external(&tcp4, &ports)
-                    + count_proc_net_tcp_external(&tcp6, &ports);
+        if let Some(meta) = docker.telemetry_meta(&name).await {
+            ct.mem_mb = read_container_cgroup_mem_mb(&meta.id);
+            ct.restart_count = meta.restart_count;
+            ct.oom_killed = meta.oom_killed;
+            if !meta.ports.is_empty() {
+                ct.external_conns = count_proc_net_tcp_external(&tcp4, &meta.ports)
+                    + count_proc_net_tcp_external(&tcp6, &meta.ports);
             }
         }
         containers.push(ct);

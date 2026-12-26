@@ -154,7 +154,8 @@ async function createManualSnapshot() {
       label: snapCreateLabel.value.trim() || "手动命名快照",
     });
     snapCreateLabel.value = "";
-    toast(`已创建快照 #${res.snapshot.id}（${res.snapshot.summary}）`, "success");
+    const sumHint = res.snapshot.summary ? `（${res.snapshot.summary}）` : "";
+    toast(`已创建快照 #${res.snapshot.id}${sumHint}`, "success");
     await loadSnapshots();
   } catch (e: any) {
     toast(e?.message || "创建快照失败", "error");
@@ -174,10 +175,11 @@ async function doRollbackSnapshot(s: ConfigSnapshotItem) {
       : s.scope === "variables"
       ? "\n仅写回 variables.ini，不自动重启房间；重启房间后生效。"
       : "\n回滚将恢复账号权限与启停状态（保留密码哈希，且不会锁定您当前超管账号）。";
+  const sumText = s.summary ? `（${s.summary}）` : "";
   if (
     !(await askConfirm({
       title: `回滚配置快照 #${s.id}`,
-      message: `确定将${roomHint}「${scopeText}」回滚至快照「${s.label || "自动快照"}」（${s.summary}）吗？\n系统会在回滚前先自动备份当前配置。${extra}`,
+      message: `确定将${roomHint}「${scopeText}」回滚至快照「${s.label || "自动快照"}」${sumText}吗？\n系统会在回滚前先自动备份当前配置。${extra}`,
       confirmText: "确认一键回滚",
       danger: true,
     }))
@@ -187,7 +189,11 @@ async function doRollbackSnapshot(s: ConfigSnapshotItem) {
   rollbackBusyId.value = s.id;
   try {
     await api.rollbackSnapshot(s.id);
-    toast(`已成功回滚至快照 #${s.id}（${scopeText}）`, "success");
+    const doneHint =
+      s.scope === "variables"
+        ? `已将快照 #${s.id} 写回 variables.ini，重启房间后生效`
+        : `已成功回滚至快照 #${s.id}（${scopeText}）`;
+    toast(doneHint, "success");
     await loadSnapshots();
     if (s.scope === "users") await loadUsers();
   } catch (e: any) {
@@ -758,7 +764,7 @@ onUnmounted(() => {
                   </div>
                 </td>
                 <td class="px-4 py-2.5 text-[var(--ink)]">{{ s.label || "-" }}</td>
-                <td class="px-4 py-2.5 font-mono text-[var(--ink-2)]">{{ s.summary }}</td>
+                <td class="px-4 py-2.5 font-mono text-[var(--ink-2)]">{{ s.summary || "-" }}</td>
                 <td class="px-4 py-2.5 text-[var(--ink-2)]">
                   <span>{{ s.created_by }}</span>
                   <span class="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-3)]">

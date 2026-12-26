@@ -297,6 +297,9 @@ async function doSwitchSide(p: Player) {
   busyKey.value = `side-${p.id}`;
   try {
     await api.switchSide(r.id, p.id, targetAlliance);
+    // RCON 成功后立刻乐观更新本地阵营位置，随后由 SSE 权威快照无缝对齐
+    const target = (r.players || []).find((x) => x.id === p.id);
+    if (target) target.coalition = targetAlliance;
     toast(`已将 ${p.name} 切换至${targetAlliance === 0 ? "北约(蓝方)" : "华约(红方)"}`, "success");
   } catch (e: any) {
     toast(e?.message || "跳边失败", "error");
@@ -702,13 +705,6 @@ onUnmounted(() => {
             <div class="balance-pact" :style="{ width: `${100 - natoBarPct}%` }" />
           </div>
         </div>
-      </div>
-
-      <div v-if="(currentRoom.db_timeout_count || 0) > 0" class="alert-banner is-warn">
-        <span class="inline-flex items-center gap-1.5">
-          <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
-          该房间收到 Eugen 战绩库写入超时 ×{{ currentRoom.db_timeout_count }}，不影响当前局对局。
-        </span>
       </div>
     </section>
 

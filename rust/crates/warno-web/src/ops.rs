@@ -429,6 +429,96 @@ impl OpsBridge {
         Ok(res)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ban_sync(
+        &self,
+        room: &str,
+        target_rooms: &[String],
+        add_ids: &[String],
+        remove_ids: &[String],
+        hours: f64,
+        merge_all: bool,
+        reason: &str,
+        user: Option<&AuthUser>,
+    ) -> Result<Value, AgentError> {
+        let (canon, _bare, _cli) = self.resolve(room)?;
+        let rooms_to_hit = if target_rooms.is_empty() {
+            if merge_all {
+                self.store.all_canonical_rooms()
+            } else {
+                vec![canon.clone()]
+            }
+        } else {
+            target_rooms.to_vec()
+        };
+        let mut grouped: HashMap<String, (AgentClient, Vec<String>)> = HashMap::new();
+        for r in &rooms_to_hit {
+            let (_c, b, rcli) = self.resolve(r)?;
+            let entry = grouped
+                .entry(rcli.base_url.clone())
+                .or_insert_with(|| (rcli.clone(), Vec::new()));
+            if !entry.1.contains(&b) {
+                entry.1.push(b);
+            }
+        }
+        let now = now_epoch();
+        let expires_at = if hours <= 0.0 {
+            2147483647
+        } else {
+            clamp_ban_ts((now + hours * 3600.0) as i64)
+        };
+        let mut results = Vec::new();
+        for (rcli, rlist) in grouped.values() {
+            let payload = json!({
+                "rooms": rlist,
+                "add_ids": add_ids,
+                "remove_ids": remove_ids,
+                "hours": if hours > 0.0 { hours } else { 24.0 },
+                "merge_all": merge_all,
+            });
+            results.push(rcli.ban_sync(&payload).await?);
+        }
+        if let Some(ref db) = self.db {
+            let actor = user.map(|u| u.username.as_str()).unwrap_or("");
+            if !add_ids.is_empty() {
+                for pid in add_ids {
+                    db.upsert_ban_record(
+                        pid,
+                        "",
+                        "",
+                        "",
+                        reason,
+                        actor,
+                        expires_at,
+                        if merge_all { "all" } else { "global" },
+                        &rooms_to_hit,
+                    );
+                }
+            }
+            if !remove_ids.is_empty() {
+                db.remove_ban_records(
+                    remove_ids,
+                    if merge_all { None } else { Some(&rooms_to_hit) },
+                );
+            }
+        }
+        if let Some(ref st) = self.stats {
+            let ban_until = if hours <= 0.0 {
+                None
+            } else {
+                Some(expires_at as f64)
+            };
+            for pid in add_ids {
+                let _ = st.record_ban(pid, now, ban_until, reason);
+            }
+            for pid in remove_ids {
+                let _ = st.clear_ban(pid);
+            }
+        }
+        self.store.poke_room(&canon);
+        Ok(json!({ "ok": true, "persist": { "ok": true, "results": results } }))
+    }
+
     pub async fn get_guard(&self, room: &str) -> Result<Value, AgentError> {
         let (_canon, bare, cli) = self.resolve(room)?;
         let dg = cli.deckguard().await?;
@@ -437,7 +527,22 @@ impl OpsBridge {
             .and_then(|c| c.get(&bare))
             .cloned()
             .unwrap_or_else(|| json!({ "enabled": false, "banned": [] }));
-        Ok(json!({ "ok": true, "container": bare, "guard": entry }))
+        let enabled = entry
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let banned = entry
+            .get("banned")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(json!({
+            "ok": true,
+            "container": bare,
+            "enabled": enabled,
+            "banned": banned,
+            "guard": entry,
+        }))
     }
 
     pub async fn update_guard_and_rescan(
@@ -492,13 +597,13 @@ impl OpsBridge {
         }
 
         // 立即复扫在线玩家（跳过不可玩师/Mod 码/复杂尾/空卡组）
-        let mut pushed = 0usize;
+        let mut pushed_list: Vec<Value> = Vec::new();
         if enabled
             && !banned_ids.is_empty()
             && let Ok(st) = cli.state(&bare, false).await
             && let Some(players) = st.get("online_players").and_then(Value::as_array)
         {
-            let actions: Vec<(String, String)> = {
+            let actions: Vec<(String, String, String)> = {
                 let eng = self.deck_engine.read().expect("eng read");
                 let mut out = Vec::new();
                 for p in players {
@@ -511,6 +616,7 @@ impl OpsBridge {
                     if code.is_empty() {
                         continue;
                     }
+                    let pname = p.get("name").and_then(Value::as_str).unwrap_or("");
                     let gf = guard_filter(code, &banned_ids, Some(&eng.unit_names));
                     if gf.ok
                         && gf.modded == 0
@@ -518,19 +624,19 @@ impl OpsBridge {
                         && guard_decision(&gf, &eng.div_meta) == GuardDecision::Push
                         && let Some(nc) = gf.new_code
                     {
-                        out.push((pid.to_string(), nc));
+                        out.push((pid.to_string(), pname.to_string(), nc));
                     }
                 }
                 out
             };
-            for (pid, nc) in actions {
+            for (pid, pname, nc) in actions {
                 let cmd = format!("setpvar {pid} PlayerDeckContent {nc}");
                 if self
                     .exec_rcon_inner(&cli, &canon, &bare, &cmd, "guard", user, ip)
                     .await
                     .is_ok()
                 {
-                    pushed += 1;
+                    pushed_list.push(json!({ "id": pid, "name": pname }));
                 }
             }
         }
@@ -545,7 +651,17 @@ impl OpsBridge {
         self.store.poke_room(&canon);
         let mut out = res;
         if let Value::Object(ref mut m) = out {
-            m.insert("rescanned_pushed".to_string(), json!(pushed));
+            m.insert("enabled".to_string(), Value::Bool(enabled));
+            m.insert("banned".to_string(), json!(banned));
+            m.insert(
+                "guard".to_string(),
+                json!({ "enabled": enabled, "banned": banned }),
+            );
+            m.insert("rescanned_pushed".to_string(), json!(pushed_list.len()));
+            m.insert(
+                "rescan".to_string(),
+                json!({ "pushed": pushed_list, "count": pushed_list.len() }),
+            );
         }
         Ok(out)
     }
@@ -581,7 +697,32 @@ impl OpsBridge {
             .await
             .ok()
             .and_then(|v| v.get("maps").cloned());
-        let res = cli.set_maps(&bare, maps, expect, confirm_drop).await?;
+        let mut res = match cli.set_maps(&bare, maps, expect, confirm_drop).await {
+            Ok(v) => v,
+            Err(mut e) => {
+                // 把 Agent 嵌套在 result 里的 409 conflict / would_drop 字段展平到顶层，方便前端识别
+                if let Some(Value::Object(ref mut data_map)) = e.data
+                    && let Some(Value::Object(inner)) = data_map.get("result").cloned()
+                {
+                    for (k, v) in inner {
+                        data_map.entry(k).or_insert(v);
+                    }
+                    if let Some(msg) = data_map.get("error").and_then(Value::as_str)
+                        && !msg.is_empty()
+                    {
+                        e.message = msg.to_string();
+                    }
+                }
+                return Err(e);
+            }
+        };
+        if let Value::Object(ref mut m) = res
+            && let Some(Value::Object(inner)) = m.get("result").cloned()
+        {
+            for (k, v) in inner {
+                m.entry(k).or_insert(v);
+            }
+        }
         if let Some(ref db) = self.db
             && let Some(prev) = prev_maps
         {
@@ -674,9 +815,6 @@ impl OpsBridge {
             }
             if !seen.insert(kt.clone()) {
                 return Err(AgentError::http(400, None, format!("变量重复: {kt}")));
-            }
-            if kt == "ServerName" && vt.contains(['[', ']']) {
-                return Err(AgentError::http(400, None, "ServerName 不能包含 [ 或 ]"));
             }
             if let Some(msg) = check_eugen_hard_limit(&kt, &vt) {
                 return Err(AgentError::http(400, None, msg));
@@ -824,13 +962,35 @@ impl OpsBridge {
             coalition,
             is_online,
         } = found;
+        let guard_entry = self
+            .store
+            .room_guard_entry(&canon)
+            .unwrap_or_else(|| json!({ "enabled": false, "banned": [] }));
+        let banned_ids: HashSet<u32> = guard_entry
+            .get("banned")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.get("id").and_then(Value::as_u64).map(|n| n as u32))
+                    .collect()
+            })
+            .unwrap_or_default();
         let eng = self.deck_engine.read().expect("eng read");
-        let dec = if code.is_empty() {
-            json!({ "ok": false, "error": "该玩家暂无卡组数据" })
+        let (dec, catalog) = if code.is_empty() {
+            (
+                json!({ "ok": false, "error": "该玩家暂无卡组数据" }),
+                Value::Null,
+            )
         } else {
-            match eng.decode_deck(&code, &HashSet::new()) {
-                Ok(d) => serde_json::to_value(d).unwrap_or_else(|_| json!({})),
-                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            match eng.decode_deck(&code, &banned_ids) {
+                Ok(d) => {
+                    let cat = eng
+                        .division_catalog(d.division)
+                        .and_then(|c| serde_json::to_value(c).ok())
+                        .unwrap_or(Value::Null);
+                    (serde_json::to_value(d).unwrap_or_else(|_| json!({})), cat)
+                }
+                Err(e) => (json!({ "ok": false, "error": e.to_string() }), Value::Null),
             }
         };
         Ok(json!({
@@ -844,6 +1004,8 @@ impl OpsBridge {
             "deck_code": code,
             "code": code,
             "deck": dec,
+            "catalog": catalog,
+            "guard": guard_entry,
         }))
     }
 

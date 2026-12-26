@@ -208,6 +208,9 @@ function emptySlotCosts(cat: string): number[] {
   return rule.slot_costs.slice(used);
 }
 
+// 按「数据版本:师 ID」缓存师单位池，打开/切换同师秒出，数据热更后自动失效
+const divisionCatalogCache = new Map<string, DivisionCatalog>();
+
 async function loadPlayerDeck(opts: { retryOnEmpty?: boolean } = {}) {
   if (!props.player) return;
   loadError.value = "";
@@ -217,13 +220,14 @@ async function loadPlayerDeck(opts: { retryOnEmpty?: boolean } = {}) {
   editErrors.value = [];
   previewCode.value = "";
   dirty.value = false;
+  // 全量单位表放后台静默预载，绝不阻塞首屏打开卡组
+  void ensureAllUnits().catch(() => {});
   try {
-    await ensureAllUnits().catch(() => {});
-    const [deckRes, guardRes] = await Promise.all([
-      api.getPlayerDeck(props.room, props.player.id),
-      api.getGuard(props.room).catch(() => ({ enabled: false, banned: [] })),
-    ]);
-    const bannedIds = (guardRes.banned || []).map((b: any) => b.id);
+    const deckRes = await api.getPlayerDeck(props.room, props.player.id);
+    const guardObj =
+      deckRes.guard ??
+      (await api.getGuard(props.room).catch(() => ({ enabled: false, banned: [] })));
+    const bannedIds = (guardObj.banned || []).map((b: any) => b.id);
     bannedSet.value = new Set(bannedIds);
     rawCode.value = deckRes.deck_code || "";
     if (!rawCode.value) {
@@ -237,14 +241,26 @@ async function loadPlayerDeck(opts: { retryOnEmpty?: boolean } = {}) {
       return;
     }
     emptyRetryCount.value = 0;
-    const dec = await api.decodeDeck(rawCode.value, bannedIds);
+    const dec =
+      deckRes.deck && deckRes.deck.ok
+        ? deckRes.deck
+        : await api.decodeDeck(rawCode.value, bannedIds);
     decoded.value = dec;
     draftDivision.value = dec.division;
-    try {
-      const catRes = await api.divisionCatalog(dec.division);
-      catalog.value = catRes.division;
-    } catch {
-      catalog.value = null;
+    const cacheKey = `${dataVersion.value}:${dec.division}`;
+    if (deckRes.catalog && deckRes.catalog.id === dec.division) {
+      divisionCatalogCache.set(cacheKey, deckRes.catalog);
+      catalog.value = deckRes.catalog;
+    } else if (divisionCatalogCache.has(cacheKey)) {
+      catalog.value = divisionCatalogCache.get(cacheKey)!;
+    } else {
+      try {
+        const catRes = await api.divisionCatalog(dec.division);
+        divisionCatalogCache.set(cacheKey, catRes.division);
+        catalog.value = catRes.division;
+      } catch {
+        catalog.value = null;
+      }
     }
     syncDraftFromDecoded(dec);
   } catch (e: any) {
@@ -319,8 +335,15 @@ async function onSwitchDivision(newDivId: number, selectEl?: HTMLSelectElement) 
   selectedCardKey.value = null;
   closeSlotPicker();
   try {
-    const res = await api.divisionCatalog(newDivId);
-    catalog.value = res.division;
+    const cacheKey = `${dataVersion.value}:${newDivId}`;
+    const cached = divisionCatalogCache.get(cacheKey);
+    if (cached) {
+      catalog.value = cached;
+    } else {
+      const res = await api.divisionCatalog(newDivId);
+      divisionCatalogCache.set(cacheKey, res.division);
+      catalog.value = res.division;
+    }
     draftDivision.value = newDivId;
     draftCards.value = [];
     dirty.value = true;
