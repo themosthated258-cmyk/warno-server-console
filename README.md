@@ -71,11 +71,10 @@ cargo build --release -p warno-tools
 
 ---
 
-## Code Signing & Privacy Policy / 代码签名与隐私声明
+## 构建溯源与安全校验
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-详细签名范围、CI 构建溯源规则与隐私声明请阅读 [CODE_SIGNING.md](CODE_SIGNING.md)。
+- GitHub Release 产物均由 GitHub Actions 公开流水线从本仓库源码直接编译，并附带 `SHA256SUMS.txt` 与 **SLSA Build Provenance** 溯源证明（可用 `gh attestation verify` 验真）。
+- `warno-tools-windows-x86_64.exe` 目前为未签名的独立开源构建，若遇杀毒软件启发式拦截，可按上方说明自行从源码 `cargo build --release -p warno-tools` 编译使用。
 
 ---
 

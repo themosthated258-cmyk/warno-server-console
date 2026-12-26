@@ -93,8 +93,6 @@ jobs:
   build-windows:
     name: Build Windows Tools (warno-tools.exe)
     runs-on: windows-latest
-    outputs:
-      artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
 
@@ -116,42 +114,16 @@ jobs:
           Copy-Item rust/target/release/warno-tools.exe dist-win/warno-tools-windows-x86_64.exe
           (Get-Item dist-win/warno-tools-windows-x86_64.exe).VersionInfo | Format-List ProductName, FileDescription, CompanyName, FileVersion
 
-      - name: Upload unsigned Windows artifact
-        id: upload-unsigned
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: warno-tools-unsigned
+          name: warno-tools-windows-x86_64
           path: dist-win/warno-tools-windows-x86_64.exe
-          retention-days: 7
-
-  sign-windows:
-    name: Sign Windows Binary via SignPath Foundation
-    needs: build-windows
-    if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Submit signing request to SignPath
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'warno-server-console' }}
-          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
-          github-artifact-id: ${{ needs.build-windows.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: signed-win
-
-      - name: Upload signed Windows artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: warno-tools-signed
-          path: signed-win/warno-tools-windows-x86_64.exe
           retention-days: 7
 
   publish-release:
     name: Publish GitHub Release & Attestations
-    needs: [build-linux, build-windows, sign-windows]
-    if: ${{ !cancelled() && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped') }}
+    needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Download Linux binary
@@ -160,18 +132,10 @@ jobs:
           name: warno-linux-x86_64-musl
           path: release-assets
 
-      - name: Download signed Windows binary (if SignPath enabled)
-        if: ${{ needs.sign-windows.result == 'success' }}
+      - name: Download Windows binary
         uses: actions/download-artifact@v4
         with:
-          name: warno-tools-signed
-          path: release-assets
-
-      - name: Download unsigned Windows binary (fallback before SignPath approval)
-        if: ${{ needs.sign-windows.result != 'success' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: warno-tools-unsigned
+          name: warno-tools-windows-x86_64
           path: release-assets
 
       - name: Generate SHA256SUMS.txt
