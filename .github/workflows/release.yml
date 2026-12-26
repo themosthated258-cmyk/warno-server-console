@@ -27,13 +27,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: web/frontend/package-lock.json
 
       - name: Install, verify and build frontend
         working-directory: web/frontend
         run: |
-          npm ci
+          npm install --no-audit --no-fund
           npm run typecheck
           npm run test
           npm run build
@@ -58,8 +56,12 @@ jobs:
           name: web-static
           path: web/static
 
-      - name: Install musl-tools
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Setup Zig & cargo-zigbuild
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - uses: taiki-e/install-action@cargo-zigbuild
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -72,7 +74,7 @@ jobs:
 
       - name: Build static warno
         working-directory: rust
-        run: cargo build --release --target x86_64-unknown-linux-musl -p warno-cli
+        run: cargo zigbuild --release --target x86_64-unknown-linux-musl -p warno-cli
 
       - name: Stage Linux artifact
         run: |

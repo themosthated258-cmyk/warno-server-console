@@ -36,7 +36,7 @@
 ### 1. 前端构建与单测
 ```bash
 cd web/frontend
-npm ci
+npm install
 npm run typecheck
 npm run test
 npm run build
