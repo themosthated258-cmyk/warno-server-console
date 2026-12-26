@@ -7,6 +7,8 @@ import type {
   BansDiffSummary,
   ConfigSnapshotItem,
   DataSyncCheckResponse,
+  DataSyncPullAsyncResponse,
+  DataSyncStatusResponse,
   DecodedDeck,
   DivisionCatalog,
   DivisionSummary,
@@ -525,16 +527,11 @@ export const api = {
     return req<DataSyncCheckResponse>(`/api/admin/data-sync/check${q}`);
   },
 
+  getDataSyncStatus: () => req<DataSyncStatusResponse>("/api/admin/data-sync/status"),
+
   pullDataSync: (feedUrl?: string) =>
-    req<{
-      ok: boolean;
-      data_version?: string;
-      downloaded?: number;
-      skipped?: number;
-      pushed_sites?: Record<string, unknown>;
-      error?: string;
-    }>("/api/admin/data-sync", {
+    req<DataSyncPullAsyncResponse>("/api/admin/data-sync", {
       method: "POST",
-      body: JSON.stringify({ action: "pull", ...(feedUrl ? { feed_url: feedUrl } : {}) }),
+      body: JSON.stringify({ action: "pull_async", ...(feedUrl ? { feed_url: feedUrl } : {}) }),
     }),
 };

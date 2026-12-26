@@ -9,7 +9,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -717,7 +718,147 @@ pub fn percent_encode_component(s: &str) -> String {
     out
 }
 
-/// 使用纯 Rust Mozilla 根证书 (`webpki-roots`) 的标准 HTTPS GET 下载（支持 301/302/307/308 重定向）。
+static PUBLIC_TLS_CONNECTOR: LazyLock<TlsConnector> = LazyLock::new(|| {
+    let root_store =
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
+    let tls_cfg = ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    TlsConnector::from(Arc::new(tls_cfg))
+});
+
+static PUBLIC_HTTP_POOL: LazyLock<StdMutex<HashMap<String, Vec<PooledSender>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+const PUBLIC_POOL_MAX_PER_HOST: usize = 16;
+
+fn take_public_sender(pool_key: &str) -> Option<http1::SendRequest<Full<Bytes>>> {
+    let mut guard = PUBLIC_HTTP_POOL.lock().ok()?;
+    let list = guard.get_mut(pool_key)?;
+    while let Some(item) = list.pop() {
+        if item.used_at.elapsed().as_secs() < POOL_IDLE_TTL_S && !item.sender.is_closed() {
+            return Some(item.sender);
+        }
+    }
+    None
+}
+
+fn return_public_sender(pool_key: &str, sender: http1::SendRequest<Full<Bytes>>) {
+    if sender.is_closed() {
+        return;
+    }
+    if let Ok(mut guard) = PUBLIC_HTTP_POOL.lock() {
+        let list = guard.entry(pool_key.to_string()).or_default();
+        if list.len() < PUBLIC_POOL_MAX_PER_HOST {
+            list.push(PooledSender {
+                sender,
+                used_at: Instant::now(),
+            });
+        }
+    }
+}
+
+async fn connect_public_sender(
+    is_https: bool,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<http1::SendRequest<Full<Bytes>>, String> {
+    let addr = format!("{host}:{port}");
+    let tcp = tokio::time::timeout(timeout, TcpStream::connect(&addr))
+        .await
+        .map_err(|_| format!("连接超时: {addr}"))?
+        .map_err(|e| format!("连接失败 ({addr}): {e}"))?;
+    let _ = tcp.set_nodelay(true);
+
+    if is_https {
+        let sname = ServerName::try_from(host.to_string())
+            .map_err(|_| format!("非法 TLS 主机名: {host}"))?;
+        let tls_stream = tokio::time::timeout(timeout, PUBLIC_TLS_CONNECTOR.connect(sname, tcp))
+            .await
+            .map_err(|_| "TLS 握手超时".to_string())?
+            .map_err(|e| format!("TLS 连接失败: {e}"))?;
+        let (sender, conn) = http1::handshake(TokioIo::new(tls_stream))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
+    } else {
+        let (sender, conn) = http1::handshake(TokioIo::new(tcp))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
+    }
+}
+
+async fn send_public_get_once(
+    sender: &mut http1::SendRequest<Full<Bytes>>,
+    host_hdr: &str,
+    path_q: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<(u16, Option<String>, Bytes, bool), String> {
+    tokio::time::timeout(timeout, sender.ready())
+        .await
+        .map_err(|_| "等待连接就绪超时".to_string())?
+        .map_err(|e| format!("连接不可用: {e}"))?;
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path_q)
+        .header("Host", host_hdr)
+        .header("User-Agent", "warno-web-rust/0.3.5")
+        .header("Connection", "keep-alive")
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| e.to_string())?;
+
+    let resp = tokio::time::timeout(timeout, sender.send_request(req))
+        .await
+        .map_err(|_| "请求超时".to_string())?
+        .map_err(|e| e.to_string())?;
+    let st = resp.status().as_u16();
+    let loc = resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let wants_close = resp
+        .headers()
+        .get("connection")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("close"))
+        .unwrap_or(false);
+
+    if matches!(st, 301 | 302 | 303 | 307 | 308) {
+        // 消费掉短重定向响应体以便连接可安全复用
+        let _ = tokio::time::timeout(Duration::from_secs(3), resp.into_body().collect()).await;
+        return Ok((st, loc, Bytes::new(), !wants_close));
+    }
+    let cl = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+    if let Some(len) = cl
+        && len > max_bytes
+    {
+        return Err(format!("下载文件超过上限（{len} > {max_bytes}）"));
+    }
+    let body = tokio::time::timeout(timeout, resp.into_body().collect())
+        .await
+        .map_err(|_| "读取响应体超时".to_string())?
+        .map_err(|e| e.to_string())?
+        .to_bytes();
+    Ok((st, loc, body, !wants_close))
+}
+
+/// 使用纯 Rust Mozilla 根证书 (`webpki-roots`) 的标准 HTTPS GET 下载（支持 Keep-Alive 连接池复用与 301/302/307/308 重定向）。
 pub async fn fetch_url_bytes(
     url_str: &str,
     timeout_s: u64,
@@ -725,13 +866,6 @@ pub async fn fetch_url_bytes(
 ) -> Result<Vec<u8>, String> {
     let mut current = url_str.trim().to_string();
     let timeout = Duration::from_secs(timeout_s.max(2));
-    let root_store =
-        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[allow(deprecated)]
-    let tls_cfg = ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(tls_cfg));
 
     for _ in 0..MAX_REDIRECTS {
         let parsed = Url::parse(&current).map_err(|e| format!("非法 URL ({current}): {e}"))?;
@@ -756,93 +890,36 @@ pub async fn fetch_url_bytes(
         } else {
             format!("{host}:{port}")
         };
+        let pool_key = format!("{}://{}:{}", parsed.scheme(), host, port);
 
-        let addr = format!("{host}:{port}");
-        let tcp = tokio::time::timeout(timeout, TcpStream::connect(&addr))
-            .await
-            .map_err(|_| format!("连接超时: {addr}"))?
-            .map_err(|e| format!("连接失败 ({addr}): {e}"))?;
-        let _ = tcp.set_nodelay(true);
-
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(&path_q)
-            .header("Host", host_hdr)
-            .header("User-Agent", "warno-web-rust/0.3.5")
-            .header("Connection", "close")
-            .body(Full::new(Bytes::new()))
-            .map_err(|e| e.to_string())?;
-
-        let (status, loc, bytes) = if is_https {
-            let sname = ServerName::try_from(host.clone())
-                .map_err(|_| format!("非法 TLS 主机名: {host}"))?;
-            let tls_stream = tokio::time::timeout(timeout, connector.connect(sname, tcp))
-                .await
-                .map_err(|_| "TLS 握手超时".to_string())?
-                .map_err(|e| format!("TLS 连接失败: {e}"))?;
-            let (mut sender, conn) = http1::handshake(TokioIo::new(tls_stream))
-                .await
-                .map_err(|e| e.to_string())?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let resp = tokio::time::timeout(timeout, sender.send_request(req))
-                .await
-                .map_err(|_| "请求超时".to_string())?
-                .map_err(|e| e.to_string())?;
-            let st = resp.status().as_u16();
-            let loc = resp
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .map(String::from);
-            if matches!(st, 301 | 302 | 303 | 307 | 308) {
-                (st, loc, Bytes::new())
-            } else {
-                let cl = resp
-                    .headers()
-                    .get("content-length")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<usize>().ok());
-                if let Some(len) = cl
-                    && len > max_bytes
-                {
-                    return Err(format!("下载文件超过上限（{len} > {max_bytes}）"));
+        // 先尝试复用空闲 Keep-Alive 连接；若复用连接遇断连则透明新建一次重试
+        let (status, loc, bytes) = if let Some(mut pooled) = take_public_sender(&pool_key) {
+            match send_public_get_once(&mut pooled, &host_hdr, &path_q, timeout, max_bytes).await {
+                Ok((st, loc, body, reusable)) => {
+                    if reusable {
+                        return_public_sender(&pool_key, pooled);
+                    }
+                    (st, loc, body)
                 }
-                let body = tokio::time::timeout(timeout, resp.into_body().collect())
-                    .await
-                    .map_err(|_| "读取响应体超时".to_string())?
-                    .map_err(|e| e.to_string())?
-                    .to_bytes();
-                (st, loc, body)
+                Err(_) => {
+                    let mut fresh = connect_public_sender(is_https, &host, port, timeout).await?;
+                    let (st, loc, body, reusable) =
+                        send_public_get_once(&mut fresh, &host_hdr, &path_q, timeout, max_bytes)
+                            .await?;
+                    if reusable {
+                        return_public_sender(&pool_key, fresh);
+                    }
+                    (st, loc, body)
+                }
             }
         } else {
-            let (mut sender, conn) = http1::handshake(TokioIo::new(tcp))
-                .await
-                .map_err(|e| e.to_string())?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let resp = tokio::time::timeout(timeout, sender.send_request(req))
-                .await
-                .map_err(|_| "请求超时".to_string())?
-                .map_err(|e| e.to_string())?;
-            let st = resp.status().as_u16();
-            let loc = resp
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .map(String::from);
-            if matches!(st, 301 | 302 | 303 | 307 | 308) {
-                (st, loc, Bytes::new())
-            } else {
-                let body = tokio::time::timeout(timeout, resp.into_body().collect())
-                    .await
-                    .map_err(|_| "读取响应体超时".to_string())?
-                    .map_err(|e| e.to_string())?
-                    .to_bytes();
-                (st, loc, body)
+            let mut fresh = connect_public_sender(is_https, &host, port, timeout).await?;
+            let (st, loc, body, reusable) =
+                send_public_get_once(&mut fresh, &host_hdr, &path_q, timeout, max_bytes).await?;
+            if reusable {
+                return_public_sender(&pool_key, fresh);
             }
+            (st, loc, body)
         };
 
         if matches!(status, 301 | 302 | 303 | 307 | 308) {

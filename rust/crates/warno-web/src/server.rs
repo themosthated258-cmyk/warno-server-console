@@ -8,7 +8,7 @@ use axum::routing::any;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http_body_util::BodyExt;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as HyperBuilder;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -1482,6 +1482,16 @@ async fn handle_api_get(
                     ),
                 };
             }
+            "/api/admin/data-sync/status" => {
+                return json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    200,
+                    ctx.sync.pull_status(),
+                    &[],
+                );
+            }
             _ => {}
         }
     }
@@ -2282,7 +2292,14 @@ async fn handle_api_post(
                         let url_opt = body.get("feed_url").and_then(Value::as_str);
                         ctx.sync.pull_from_feed(url_opt).await
                     }
-                    _ => Err("未知 data-sync action（仅支持 begin/upload/commit/pull）".into()),
+                    "pull_async" => {
+                        let url_opt = body.get("feed_url").and_then(Value::as_str);
+                        Ok(ctx.sync.start_pull_async(url_opt))
+                    }
+                    _ => Err(
+                        "未知 data-sync action（仅支持 begin/upload/commit/pull/pull_async）"
+                            .into(),
+                    ),
                 };
                 return match res {
                     Ok(v) => json_resp(ctx, headers, user.as_ref(), 200, v, &[]),
@@ -3576,17 +3593,23 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
                             Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_S),
                             tls_acc.accept(tcp),
                         ).await else { return };
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(HTTP_IDLE_TIMEOUT_S),
-                            HyperBuilder::new(TokioExecutor::new())
-                                .serve_connection(TokioIo::new(tls_stream), hyper_svc),
-                        ).await;
+                        let mut builder = HyperBuilder::new(TokioExecutor::new());
+                        builder
+                            .http1()
+                            .timer(TokioTimer::new())
+                            .header_read_timeout(Duration::from_secs(HTTP_IDLE_TIMEOUT_S));
+                        let _ = builder
+                            .serve_connection(TokioIo::new(tls_stream), hyper_svc)
+                            .await;
                     } else {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(HTTP_IDLE_TIMEOUT_S),
-                            HyperBuilder::new(TokioExecutor::new())
-                                .serve_connection(TokioIo::new(tcp), hyper_svc),
-                        ).await;
+                        let mut builder = HyperBuilder::new(TokioExecutor::new());
+                        builder
+                            .http1()
+                            .timer(TokioTimer::new())
+                            .header_read_timeout(Duration::from_secs(HTTP_IDLE_TIMEOUT_S));
+                        let _ = builder
+                            .serve_connection(TokioIo::new(tcp), hyper_svc)
+                            .await;
                     }
                 });
             }
@@ -3693,5 +3716,47 @@ mod etag_tests {
         assert_eq!(json_to_i64(Some(&json!(1))), Some(1));
         assert_eq!(json_to_i64(Some(&json!("0"))), Some(0));
         assert_eq!(json_to_f64(Some(&json!("24.5"))), Some(24.5));
+    }
+
+    #[tokio::test]
+    async fn hyper_http1_header_read_timeout_works_with_tokio_timer() {
+        use axum::body::Body;
+        use axum::http::{Response, StatusCode};
+        use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+        use hyper_util::server::conn::auto::Builder as HyperBuilder;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let svc = hyper::service::service_fn(|_req| async {
+                let mut r = Response::new(Body::from("ok"));
+                *r.status_mut() = StatusCode::OK;
+                Ok::<_, std::convert::Infallible>(r)
+            });
+            let mut builder = HyperBuilder::new(TokioExecutor::new());
+            builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(5));
+            let _ = builder.serve_connection(TokioIo::new(tcp), svc).await;
+        });
+
+        let mut cli = TcpStream::connect(addr).await.unwrap();
+        cli.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        cli.read_to_end(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "unexpected resp: {resp}"
+        );
+        assert!(resp.ends_with("ok"));
+        let _ = srv.await;
     }
 }

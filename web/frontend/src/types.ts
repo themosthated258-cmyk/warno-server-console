@@ -613,3 +613,42 @@ export interface DataSyncCheckResponse {
   estimated_download_bytes?: number;
   error?: string;
 }
+
+export interface DataSyncJobStatus {
+  state: "idle" | "running" | "done" | "error";
+  job_id: string;
+  feed_url: string;
+  stage: "idle" | "checking" | "downloading" | "committing" | "done" | "error";
+  started_at?: string | null;
+  finished_at?: string | null;
+  remote_version: string;
+  total_files: number;
+  to_download: number;
+  downloaded: number;
+  skipped_unchanged: number;
+  bytes_downloaded: number;
+  message: string;
+  error?: string | null;
+  result?: {
+    ok?: boolean;
+    data_version?: string;
+    applied?: number;
+    downloaded?: number;
+    skipped_unchanged?: number;
+    bytes_downloaded?: number;
+    meta_push?: { ok_count?: number; fail_count?: number };
+  } | null;
+}
+
+export interface DataSyncStatusResponse {
+  ok: boolean;
+  job: DataSyncJobStatus;
+}
+
+export interface DataSyncPullAsyncResponse {
+  ok: boolean;
+  started?: boolean;
+  already_running?: boolean;
+  job?: DataSyncJobStatus;
+  error?: string;
+}

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import {
   Activity,
+  AlertTriangle,
   Camera,
   CheckCircle2,
   CloudDownload,
@@ -24,6 +25,7 @@ import type {
   AuditLogItem,
   ConfigSnapshotItem,
   DataSyncCheckResponse,
+  DataSyncJobStatus,
   PermKey,
   RconHistoryItem,
   RoleKey,
@@ -35,16 +37,92 @@ const { rooms, roomDisplayName, roleLabels, permLabels, roleDefaults, toast, con
 
 const subTab = ref<"users" | "audit" | "snapshots" | "traffic" | "sync">("users");
 
-// 游戏数据增量热更（只读检查补丁差异 + 一键 SHA-256 增量拉取）
+// 游戏数据增量热更（只读检查补丁差异 + 后台并发 SHA-256 增量拉取与实时进度续接）
 const syncFeedUrl = ref("");
 const syncChecking = ref(false);
 const syncPulling = ref(false);
 const syncCheckResult = ref<DataSyncCheckResponse | null>(null);
 const syncPullResult = ref<string>("");
+const syncPullError = ref<string>("");
+const syncJob = ref<DataSyncJobStatus | null>(null);
+let syncPollTimer: number | null = null;
+
+const syncProgressPct = computed(() => {
+  const j = syncJob.value;
+  if (!j || j.state === "idle") return 0;
+  if (j.state === "done") return 100;
+  if (j.stage === "checking") return 5;
+  if (j.stage === "committing") return 98;
+  if (j.stage === "downloading") {
+    if (j.to_download <= 0) return 95;
+    return Math.min(96, Math.max(6, Math.round((j.downloaded / j.to_download) * 90 + 6)));
+  }
+  return 0;
+});
+
+function stopSyncPolling() {
+  if (syncPollTimer !== null) {
+    window.clearInterval(syncPollTimer);
+    syncPollTimer = null;
+  }
+}
+
+function startSyncPolling() {
+  if (syncPollTimer !== null) return;
+  syncPollTimer = window.setInterval(() => {
+    refreshSyncStatus(true);
+  }, 1000);
+}
+
+function formatSyncDoneText(j: DataSyncJobStatus): string {
+  const r = j.result;
+  const ver = r?.data_version || j.remote_version || "最新版";
+  const dl = r?.downloaded ?? j.downloaded ?? 0;
+  const skip = r?.skipped_unchanged ?? j.skipped_unchanged ?? 0;
+  const pushed = r?.meta_push?.ok_count;
+  const pushTxt = pushed != null ? ` · 热推节点 ${pushed} 台` : "";
+  return `已切换至 ${ver} · 增量下载 ${dl} 项 · 跳过未变 ${skip} 项${pushTxt}`;
+}
+
+async function refreshSyncStatus(fromPoll = false) {
+  try {
+    const res = await api.getDataSyncStatus();
+    if (!res?.ok || !res.job) return;
+    const prevState = syncJob.value?.state;
+    const job = res.job;
+    syncJob.value = job;
+
+    if (job.state === "running") {
+      syncPulling.value = true;
+      syncPullError.value = "";
+      startSyncPolling();
+      return;
+    }
+
+    syncPulling.value = false;
+    stopSyncPolling();
+
+    if (job.state === "done") {
+      syncPullError.value = "";
+      syncPullResult.value = formatSyncDoneText(job);
+      if (fromPoll && prevState === "running") {
+        toast("游戏数据增量热更完成！", "success");
+        await checkDataPatch();
+      }
+    } else if (job.state === "error") {
+      syncPullResult.value = "";
+      syncPullError.value = job.error || job.message || "增量热更失败";
+      if (fromPoll && prevState === "running") {
+        toast(syncPullError.value, "error");
+      }
+    }
+  } catch {
+    // 轮询偶发网络抖动不打断状态，下一秒自动重试
+  }
+}
 
 async function checkDataPatch() {
   syncChecking.value = true;
-  syncPullResult.value = "";
   try {
     syncCheckResult.value = await api.checkDataSync(syncFeedUrl.value.trim() || undefined);
     if (syncCheckResult.value.up_to_date) {
@@ -66,7 +144,7 @@ async function pullDataPatch() {
   if (
     !(await askConfirm({
       title: "一键 SHA-256 增量热更",
-      message: "将仅下载 SHA-256 有变化的游戏元数据与图片资源，原子校验切换并自动热推到所有在线节点（绝不重启游戏容器）。确认执行？",
+      message: "将在后台 16 并发仅下载 SHA-256 有变化的游戏元数据与图片资源，校验后原子切换并自动热推到所有在线节点（刷新页面不中断、绝不重启游戏容器）。确认执行？",
       confirmText: "开始增量热更",
     }))
   ) {
@@ -74,15 +152,22 @@ async function pullDataPatch() {
   }
   syncPulling.value = true;
   syncPullResult.value = "";
+  syncPullError.value = "";
   try {
     const res = await api.pullDataSync(syncFeedUrl.value.trim() || undefined);
-    syncPullResult.value = `已切换至 ${res.data_version || "最新版"} · 增量下载 ${res.downloaded ?? 0} 项 · 跳过未变 ${res.skipped ?? 0} 项`;
-    toast("游戏数据增量热更完成！", "success");
-    await checkDataPatch();
+    if (res.job) {
+      syncJob.value = res.job;
+    }
+    toast(
+      res.already_running ? "后台已有热更任务正在进行，已为你同步实时进度" : "已启动后台并发热更任务，请留意实时进度",
+      "info"
+    );
+    startSyncPolling();
+    await refreshSyncStatus(true);
   } catch (e: any) {
-    toast(e?.message || "增量热更失败", "error");
-  } finally {
     syncPulling.value = false;
+    syncPullError.value = e?.message || "启动增量热更失败";
+    toast(syncPullError.value, "error");
   }
 }
 
@@ -418,10 +503,12 @@ onMounted(() => {
   loadUsers();
   loadLogs();
   loadTraffic();
+  refreshSyncStatus();
   document.addEventListener("keydown", onKeydown);
 });
 
 onUnmounted(() => {
+  stopSyncPolling();
   document.removeEventListener("keydown", onKeydown);
 });
 </script>
@@ -466,7 +553,7 @@ onUnmounted(() => {
           type="button"
           class="segmented-item inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium cursor-pointer"
           :class="subTab === 'sync' ? 'segmented-item-active' : ''"
-          @click="subTab = 'sync'"
+          @click="subTab = 'sync'; refreshSyncStatus()"
         >
           <CloudDownload class="w-3.5 h-3.5" />游戏数据增量热更
         </button>
@@ -937,6 +1024,44 @@ onUnmounted(() => {
             <CloudDownload class="w-3.5 h-3.5" />
             <span>{{ syncPulling ? "增量热更中..." : "一键 SHA-256 增量热更" }}</span>
           </button>
+        </div>
+
+        <div
+          v-if="syncJob && syncJob.state === 'running'"
+          class="rounded-xl bg-[var(--bg-subtle)] border border-[var(--border)] p-4 space-y-2.5 text-xs"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 font-semibold text-[var(--ink)]">
+              <RefreshCw class="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
+              <span>{{ syncJob.message || "正在执行后台并发热更..." }}</span>
+            </div>
+            <span class="font-mono text-[11px] text-[var(--ink-2)] tabular-nums">
+              {{ syncProgressPct }}%
+              <template v-if="syncJob.to_download > 0">
+                · {{ syncJob.downloaded }} / {{ syncJob.to_download }} 项
+              </template>
+              <template v-if="syncJob.bytes_downloaded > 0">
+                · {{ formatBytes(syncJob.bytes_downloaded) }}
+              </template>
+            </span>
+          </div>
+          <div class="h-2 w-full rounded-full bg-[var(--border)] overflow-hidden">
+            <div
+              class="h-full rounded-full bg-[var(--cta-bg)] transition-all duration-300"
+              :style="{ width: `${syncProgressPct}%` }"
+            />
+          </div>
+          <div class="text-[11px] text-[var(--ink-3)]">
+            后台任务运行中（刷新或关闭页面不会中断），完成后自动热推到所有在线节点且绝不重启游戏容器。
+          </div>
+        </div>
+
+        <div
+          v-if="syncPullError"
+          class="rounded-xl bg-[var(--danger-soft)] px-3.5 py-2.5 text-xs text-[var(--danger)] flex items-center gap-2 font-medium"
+        >
+          <AlertTriangle class="w-4 h-4 shrink-0" />
+          <span>{{ syncPullError }}</span>
         </div>
 
         <div
