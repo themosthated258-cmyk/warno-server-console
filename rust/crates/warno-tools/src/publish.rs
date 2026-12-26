@@ -165,9 +165,9 @@ pub fn run_publish(args: PublishArgs) -> Result<(), String> {
                         if let Some(obj) = v.as_object_mut()
                             && let Some(sz) = obj.get("source_zip").and_then(Value::as_str)
                         {
-                            let clean = Path::new(sz)
-                                .file_name()
-                                .and_then(|n| n.to_str())
+                            let clean = sz
+                                .rsplit(['/', '\\'])
+                                .find(|part| !part.is_empty())
                                 .unwrap_or("base.zip")
                                 .to_string();
                             obj.insert("source_zip".to_string(), json!(clean));
