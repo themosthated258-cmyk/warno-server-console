@@ -1531,6 +1531,7 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
                 got_new = true;
                 let mut jobs = Vec::new();
                 let mut roster_changed = false;
+                let mut has_material_event = false;
                 {
                     let mut st = st_arc.lock().await;
                     st.log_ok = true;
@@ -1543,6 +1544,9 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
                             &ctx.audit,
                             sdir.as_deref(),
                         );
+                        if out.kind.is_some() {
+                            has_material_event = true;
+                        }
                         if matches!(out.kind, Some("player_join" | "player_leave")) {
                             roster_changed = true;
                         }
@@ -1554,7 +1558,9 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
                 if roster_changed {
                     roster_notify.notify_one();
                 }
-                ctx.bump_rev();
+                if has_material_event || !jobs.is_empty() {
+                    ctx.bump_rev();
+                }
                 // 锁外异步执行卡组保安 RCON 回推
                 for job in jobs {
                     let cmd = format!("setpvar {} PlayerDeckContent {}", job.pid, job.new_code);

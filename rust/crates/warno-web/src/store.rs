@@ -1,4 +1,4 @@
-//! 房间状态聚合、5000 条环形事件队列、多节点独立轮询与密码跨通道同步（对齐 `web/warno_web.py`）。
+//! 房间状态聚合、400 条环形事件队列、多节点独立轮询与密码跨通道同步（对齐 `web/warno_web.py`）。
 
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -12,7 +12,7 @@ use crate::agent_client::{AgentClient, DEFAULT_AGENT_TIMEOUT_S, StatesPollResult
 use crate::db::{AuthDB, now_epoch, room_in_scope};
 use crate::stats_db::{DEFAULT_RETENTION_DAYS, MatchRecordInput, PlayerSighting, StatsDB};
 
-pub const RING_SIZE: usize = 5000;
+pub const RING_SIZE: usize = 400;
 pub const MIN_AGENT_VERSION: &str = "0.1.0";
 pub const REC_AGENT_VERSION: &str = "0.2.4";
 
@@ -202,8 +202,8 @@ pub fn project_room(room: &Value) -> Value {
     Value::Object(out)
 }
 
-/// 忽略每秒/每轮心跳跳动的非业务字段（`uptime_s`/`rcon_at`/`lines_parsed`），
-/// 防止未发生实质变化的空房反复推入 5000 条 `events` 环形队列导致白占内存与无用 SSE 推送。
+/// 忽略每秒/每轮心跳跳动的非业务字段（`uptime_s`/`rcon_at`/`lines_parsed`/`last_event_at` 等），
+/// 防止未发生实质变化的空房反复推入环形事件队列导致白占内存与无用 SSE 推送。
 fn rooms_materially_equal(a: &Value, b: &Value) -> bool {
     const VOLATILE_TOP: &[&str] = &[
         "uptime_s",
@@ -211,8 +211,9 @@ fn rooms_materially_equal(a: &Value, b: &Value) -> bool {
         "lines_parsed",
         "agent_version",
         "build",
+        "last_event_at",
     ];
-    const VOLATILE_SERVER: &[&str] = &["uptime_s"];
+    const VOLATILE_SERVER: &[&str] = &["uptime_s", "last_event_at", "maps_ini_at", "rotation_at"];
 
     let (Some(ma), Some(mb)) = (a.as_object(), b.as_object()) else {
         return a == b;
@@ -1773,7 +1774,7 @@ mod tests {
             }],
             "v1".into(),
         );
-        let mk_room = |uptime: u64, rcon_at: f64, lines: u64, map: &str| {
+        let mk_room = |uptime: u64, rcon_at: f64, lines: u64, last_ev: f64, map: &str| {
             let mut m = HashMap::new();
             m.insert(
                 "warno-server1".into(),
@@ -1781,7 +1782,14 @@ mod tests {
                     "uptime_s": uptime,
                     "rcon_at": rcon_at,
                     "lines_parsed": lines,
-                    "server": { "map": map, "boot_count": 1 },
+                    "last_event_at": last_ev,
+                    "server": {
+                        "map": map,
+                        "boot_count": 1,
+                        "last_event_at": last_ev,
+                        "maps_ini_at": last_ev,
+                        "rotation_at": last_ev,
+                    },
                     "online_players": []
                 }),
             );
@@ -1792,19 +1800,19 @@ mod tests {
             "VPS1",
             &cli,
             "0.2.7".into(),
-            mk_room(100, 1000.0, 50, "MapA"),
+            mk_room(100, 1000.0, 50, 1000.5, "MapA"),
             HashMap::new(),
             None,
             None,
         );
         let seq_after_init = store.current_seq();
 
-        // 仅心跳计时字段变动，不应触发新的 room_upsert 塞进环形队列
+        // 仅心跳计时字段（含 server.last_event_at / maps_ini_at / rotation_at）变动，不应触发新的 room_upsert
         store.apply_site_success(
             "VPS1",
             &cli,
             "0.2.7".into(),
-            mk_room(105, 1060.0, 55, "MapA"),
+            mk_room(105, 1060.0, 55, 1060.8, "MapA"),
             HashMap::new(),
             None,
             None,
@@ -1816,7 +1824,7 @@ mod tests {
             "VPS1",
             &cli,
             "0.2.7".into(),
-            mk_room(110, 1065.0, 56, "MapB"),
+            mk_room(110, 1065.0, 56, 1065.9, "MapB"),
             HashMap::new(),
             None,
             None,
