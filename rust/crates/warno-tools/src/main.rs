@@ -77,6 +77,8 @@ enum Commands {
         #[arg(long)]
         include_images: bool,
         #[arg(long)]
+        include_tactical: bool,
+        #[arg(long)]
         dry_run: bool,
     },
 }
@@ -129,12 +131,14 @@ fn main() {
             out,
             base_url,
             include_images,
+            include_tactical,
             dry_run,
         } => publish::run_publish(publish::PublishArgs {
             source_root,
             out_dir: out,
             base_url,
             include_images,
+            include_tactical,
             dry_run,
         }),
     };

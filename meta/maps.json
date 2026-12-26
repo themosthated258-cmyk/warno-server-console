@@ -1,956 +1,956 @@
 [
   {
-    "name": "HESSE DUEL",
     "code": "_2x2_Hesse_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "HESSE DUEL",
     "zh": "黑森州 - 训练图"
   },
   {
-    "name": "HESSE",
     "code": "_2x2_Hesse_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "HESSE",
     "zh": "黑森州"
   },
   {
-    "name": "HESSE",
     "code": "_2x2_Hesse_2vs2_DEST",
     "mode": "DEST",
+    "name": "HESSE",
     "zh": "黑森州"
   },
   {
-    "name": "TENSION",
     "code": "_2x2_Tension_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "TENSION",
     "zh": "张力"
   },
   {
-    "name": "TENSION",
     "code": "_2x2_Tension_2vs2_DEST",
     "mode": "DEST",
+    "name": "TENSION",
     "zh": "张力"
   },
   {
-    "name": "TEUFELSMOOR",
     "code": "_2x2_Teufelsmoor_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "TEUFELSMOOR",
     "zh": "魔沼"
   },
   {
-    "name": "TEUFELSMOOR",
     "code": "_2x2_Teufelsmoor_2vs2_DEST",
     "mode": "DEST",
+    "name": "TEUFELSMOOR",
     "zh": "魔沼"
   },
   {
-    "name": "ALBION MILITARY BASE DUEL",
     "code": "_2x3_Albion_Military_Base_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "ALBION MILITARY BASE DUEL",
     "zh": "阿尔比恩军事基地 对决"
   },
   {
-    "name": "ALBION MILITARY BASE",
     "code": "_2x3_Albion_Military_Base_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "ALBION MILITARY BASE",
     "zh": "阿尔比恩军事基地"
   },
   {
-    "name": "ALBION MILITARY BASE",
     "code": "_2x3_Albion_Military_Base_2vs2_DEST",
     "mode": "DEST",
+    "name": "ALBION MILITARY BASE",
     "zh": "阿尔比恩军事基地"
   },
   {
-    "name": "BLACK FOREST DUEL",
     "code": "_2x3_BlackForestStorm_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "BLACK FOREST DUEL",
     "zh": "黑森林对决"
   },
   {
-    "name": "BLACK FOREST",
     "code": "_2x3_BlackForestStorm_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "BLACK FOREST",
     "zh": "黑森林"
   },
   {
-    "name": "DEATH ROW DUEL",
     "code": "_2x3_Death_Row_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "DEATH ROW DUEL",
     "zh": "死牢对决"
   },
   {
-    "name": "DEATH ROW TRAINING",
     "code": "_2x3_Death_Row_1vs1_CONQ_TRAINING",
     "mode": "CONQ",
+    "name": "DEATH ROW TRAINING",
     "zh": "死牢 - 训练图"
   },
   {
-    "name": "DEATH ROW",
     "code": "_2x3_Death_Row_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "DEATH ROW",
     "zh": "死牢"
   },
   {
-    "name": "DEATH ROW",
     "code": "_2x3_Death_Row_2vs2_DEST",
     "mode": "DEST",
+    "name": "DEATH ROW",
     "zh": "死牢"
   },
   {
-    "name": "OHMEN DUEL",
     "code": "_2x3_Ohmen_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "OHMEN DUEL",
     "zh": "欧门对决"
   },
   {
-    "name": "RIPPLE",
     "code": "_2x3_Ripple_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "RIPPLE",
     "zh": "波澜"
   },
   {
-    "name": "RIPPLE",
     "code": "_2x3_Ripple_2vs2_DEST",
     "mode": "DEST",
+    "name": "RIPPLE",
     "zh": "波澜"
   },
   {
-    "name": "SCHONDRA DUEL",
     "code": "_2x3_Schondra_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "SCHONDRA DUEL",
     "zh": "雄德拉对决"
   },
   {
-    "name": "SCHONDRA",
     "code": "_2x3_Schondra_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "SCHONDRA",
     "zh": "雄德拉"
   },
   {
-    "name": "TWO WAYS",
     "code": "_2x3_TwoWays_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "TWO WAYS",
     "zh": "狭路相逢"
   },
   {
-    "name": "TWO WAYS",
     "code": "_2x3_TwoWays_2vs2_DEST",
     "mode": "DEST",
+    "name": "TWO WAYS",
     "zh": "狭路相逢"
   },
   {
-    "name": "TWO WAYS",
     "code": "_2x3_TwoWays_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "TWO WAYS",
     "zh": "狭路相逢"
   },
   {
-    "name": "TWO LAKES DUEL",
     "code": "_2x3_Two_lakes_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "TWO LAKES DUEL",
     "zh": "双湖对决"
   },
   {
-    "name": "TWO LAKES",
     "code": "_2x3_Two_lakes_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "TWO LAKES",
     "zh": "双湖"
   },
   {
-    "name": "TWO LAKES",
     "code": "_2x3_Two_lakes_2vs2_DEST",
     "mode": "DEST",
+    "name": "TWO LAKES",
     "zh": "双湖"
   },
   {
-    "name": "VERTIGO DUEL",
     "code": "_2x3_Vertigo_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "VERTIGO DUEL",
     "zh": "眩晕对决"
   },
   {
-    "name": "VERTIGO",
     "code": "_2x3_Vertigo_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "VERTIGO",
     "zh": "眩晕"
   },
   {
-    "name": "VERTIGO",
     "code": "_2x3_Vertigo_2vs2_DEST",
     "mode": "DEST",
+    "name": "VERTIGO",
     "zh": "眩晕"
   },
   {
-    "name": "AIRPORT",
     "code": "_3x3_Airport_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "AIRPORT",
     "zh": "机场"
   },
   {
-    "name": "AIRPORT",
     "code": "_3x3_Airport_10vs10_DEST",
     "mode": "DEST",
+    "name": "AIRPORT",
     "zh": "机场"
   },
   {
-    "name": "AIRPORT DUEL",
     "code": "_3x3_Airport_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "AIRPORT DUEL",
     "zh": "机场对决"
   },
   {
-    "name": "AIRPORT",
     "code": "_3x3_Airport_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "AIRPORT",
     "zh": "机场"
   },
   {
-    "name": "AIRPORT",
     "code": "_3x3_Airport_3vs3_DEST",
     "mode": "DEST",
+    "name": "AIRPORT",
     "zh": "机场"
   },
   {
-    "name": "ALQUIZAR",
     "code": "_3x3_Alquizar_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "ALQUIZAR",
     "zh": "阿尔基萨尔"
   },
   {
-    "name": "ALQUIZAR DUEL",
     "code": "_3x3_Alquizar_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "ALQUIZAR DUEL",
     "zh": "阿尔基萨尔对决"
   },
   {
-    "name": "ALQUIZAR",
     "code": "_3x3_Alquizar_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "ALQUIZAR",
     "zh": "阿尔基萨尔"
   },
   {
-    "name": "ALQUIZAR",
     "code": "_3x3_Alquizar_4vs4_CONQ",
     "mode": "CONQ",
+    "name": "ALQUIZAR",
     "zh": "阿尔基萨尔"
   },
   {
-    "name": "ALQUIZAR",
     "code": "_3x3_Alquizar_4vs4_DEST",
     "mode": "DEST",
+    "name": "ALQUIZAR",
     "zh": "阿尔基萨尔"
   },
   {
-    "name": "BAHIA DUEL",
     "code": "_3x3_Bahia_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "BAHIA DUEL",
     "zh": "巴伊亚对决"
   },
   {
-    "name": "BAHIA",
     "code": "_3x3_Bahia_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "BAHIA",
     "zh": "巴伊亚"
   },
   {
-    "name": "BAHIA",
     "code": "_3x3_Bahia_2vs2_DEST",
     "mode": "DEST",
+    "name": "BAHIA",
     "zh": "巴伊亚"
   },
   {
-    "name": "CIENFUEGOS DUEL",
     "code": "_3x3_Cienfuegos_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "CIENFUEGOS DUEL",
     "zh": "西恩富戈斯决斗"
   },
   {
-    "name": "CIENFUEGOS",
     "code": "_3x3_Cienfuegos_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "CIENFUEGOS",
     "zh": "西恩富戈斯"
   },
   {
-    "name": "CIENFUEGOS",
     "code": "_3x3_Cienfuegos_2vs2_DEST",
     "mode": "DEST",
+    "name": "CIENFUEGOS",
     "zh": "西恩富戈斯"
   },
   {
-    "name": "CYRUS",
     "code": "_3x3_Cyrus_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "CYRUS",
     "zh": "居鲁士"
   },
   {
-    "name": "CYRUS",
     "code": "_3x3_Cyrus_10vs10_DEST",
     "mode": "DEST",
+    "name": "CYRUS",
     "zh": "居鲁士"
   },
   {
-    "name": "CYRUS",
     "code": "_3x3_Cyrus_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "CYRUS",
     "zh": "居鲁士"
   },
   {
-    "name": "CYRUS",
     "code": "_3x3_Cyrus_3vs3_DEST",
     "mode": "DEST",
+    "name": "CYRUS",
     "zh": "居鲁士"
   },
   {
-    "name": "DANGER HILLS",
     "code": "_3x3_DangerHills_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "DANGER HILLS",
     "zh": "丘陵群岛"
   },
   {
-    "name": "DANGER HILLS",
     "code": "_3x3_DangerHills_10vs10_DEST",
     "mode": "DEST",
+    "name": "DANGER HILLS",
     "zh": "丘陵群岛"
   },
   {
-    "name": "DANGER HILLS",
     "code": "_3x3_DangerHills_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "DANGER HILLS",
     "zh": "丘陵群岛"
   },
   {
-    "name": "DANGER HILLS",
     "code": "_3x3_DangerHills_3vs3_DEST",
     "mode": "DEST",
+    "name": "DANGER HILLS",
     "zh": "丘陵群岛"
   },
   {
-    "name": "DELSUR DUEL",
     "code": "_3x3_DelSur_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "DELSUR DUEL",
     "zh": "南方对决"
   },
   {
-    "name": "DELSUR",
     "code": "_3x3_DelSur_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "DELSUR",
     "zh": "南方"
   },
   {
-    "name": "DELSUR",
     "code": "_3x3_DelSur_3vs3_DEST",
     "mode": "DEST",
+    "name": "DELSUR",
     "zh": "南方"
   },
   {
-    "name": "EICHE",
     "code": "_3x3_Eiche_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "EICHE",
     "zh": "橡树"
   },
   {
-    "name": "EICHE",
     "code": "_3x3_Eiche_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "EICHE",
     "zh": "橡树"
   },
   {
-    "name": "EICHE",
     "code": "_3x3_Eiche_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "EICHE",
     "zh": "橡树"
   },
   {
-    "name": "EICHE",
     "code": "_3x3_Eiche_3vs3_DEST",
     "mode": "DEST",
+    "name": "EICHE",
     "zh": "橡树"
   },
   {
-    "name": "FACTORY",
     "code": "_3x3_Factory_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "FACTORY",
     "zh": "工厂"
   },
   {
-    "name": "FACTORY DUEL",
     "code": "_3x3_Factory_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "FACTORY DUEL",
     "zh": "工厂对决"
   },
   {
-    "name": "FACTORY",
     "code": "_3x3_Factory_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "FACTORY",
     "zh": "工厂"
   },
   {
-    "name": "FACTORY",
     "code": "_3x3_Factory_3vs3_DEST",
     "mode": "DEST",
+    "name": "FACTORY",
     "zh": "工厂"
   },
   {
-    "name": "IRON WATERS",
     "code": "_3x3_IronWaters_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "IRON WATERS",
     "zh": "铁水"
   },
   {
-    "name": "IRON WATERS",
     "code": "_3x3_IronWaters_10vs10_DEST",
     "mode": "DEST",
+    "name": "IRON WATERS",
     "zh": "铁水"
   },
   {
-    "name": "JATIBONICO",
     "code": "_3x3_Jatibonico_10vs10_DEST",
     "mode": "DEST",
+    "name": "JATIBONICO",
     "zh": "哈蒂博尼科"
   },
   {
-    "name": "JATIBONICO DUEL",
     "code": "_3x3_Jatibonico_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "JATIBONICO DUEL",
     "zh": "哈蒂博尼科对决"
   },
   {
-    "name": "JATIBONICO",
     "code": "_3x3_Jatibonico_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "JATIBONICO",
     "zh": "哈蒂博尼科"
   },
   {
-    "name": "JATIBONICO",
     "code": "_3x3_Jatibonico_4vs4_CONQ",
     "mode": "CONQ",
+    "name": "JATIBONICO",
     "zh": "哈蒂博尼科"
   },
   {
-    "name": "KREIDE",
     "code": "_3x3_Kreide_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "KREIDE",
     "zh": "白垩岩"
   },
   {
-    "name": "KREIDE",
     "code": "_3x3_Kreide_10vs10_DEST",
     "mode": "DEST",
+    "name": "KREIDE",
     "zh": "白垩岩"
   },
   {
-    "name": "KREIDE DUEL",
     "code": "_3x3_Kreide_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "KREIDE DUEL",
     "zh": "白垩岩对决"
   },
   {
-    "name": "KREIDE",
     "code": "_3x3_Kreide_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "KREIDE",
     "zh": "白垩岩"
   },
   {
-    "name": "KREIDE",
     "code": "_3x3_Kreide_3vs3_DEST",
     "mode": "DEST",
+    "name": "KREIDE",
     "zh": "白垩岩"
   },
   {
-    "name": "MOUNT RIVER DUEL",
     "code": "_3x3_MountRiver_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "MOUNT RIVER DUEL",
     "zh": "山河 - 对决图"
   },
   {
-    "name": "MOUNT RIVER TRAINING",
     "code": "_3x3_MountRiver_1vs1_CONQ_TRAINING",
     "mode": "CONQ",
+    "name": "MOUNT RIVER TRAINING",
     "zh": "山河 - 训练图"
   },
   {
-    "name": "MOUNTRIVER ASSAULT",
     "code": "_3x3_MountRiver_2vs2_CONQ_ASSAULT",
     "mode": "CONQ",
+    "name": "MOUNTRIVER ASSAULT",
     "zh": "山河 - 训练图"
   },
   {
-    "name": "MOUNT RIVER",
     "code": "_3x3_MountRiver_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "MOUNT RIVER",
     "zh": "山河"
   },
   {
-    "name": "MOUNT RIVER",
     "code": "_3x3_MountRiver_3vs3_DEST",
     "mode": "DEST",
+    "name": "MOUNT RIVER",
     "zh": "山河"
   },
   {
-    "name": "RAILWAY",
     "code": "_3x3_Railway_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "RAILWAY",
     "zh": "铁路"
   },
   {
-    "name": "RAILWAY",
     "code": "_3x3_Railway_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "RAILWAY",
     "zh": "铁路"
   },
   {
-    "name": "RAILWAY",
     "code": "_3x3_Railway_3vs3_DEST",
     "mode": "DEST",
+    "name": "RAILWAY",
     "zh": "铁路"
   },
   {
-    "name": "RIFT",
     "code": "_3x3_Rift_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "RIFT",
     "zh": "裂缝"
   },
   {
-    "name": "RIFT",
     "code": "_3x3_Rift_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "RIFT",
     "zh": "裂缝"
   },
   {
-    "name": "RIFT",
     "code": "_3x3_Rift_3vs3_DEST",
     "mode": "DEST",
+    "name": "RIFT",
     "zh": "裂缝"
   },
   {
-    "name": "ROCKS",
     "code": "_3x3_Rocks_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "ROCKS",
     "zh": "岩石"
   },
   {
-    "name": "ROCKS",
     "code": "_3x3_Rocks_10vs10_DEST",
     "mode": "DEST",
+    "name": "ROCKS",
     "zh": "岩石"
   },
   {
-    "name": "ROCKS",
     "code": "_3x3_Rocks_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "ROCKS",
     "zh": "岩石"
   },
   {
-    "name": "ROCKS ASSAULT",
     "code": "_3x3_Rocks_3vs3_CONQ_ASSAULT",
     "mode": "CONQ",
+    "name": "ROCKS ASSAULT",
     "zh": "岩石 - 突击图"
   },
   {
-    "name": "ROCKS",
     "code": "_3x3_Rocks_3vs3_DEST",
     "mode": "DEST",
+    "name": "ROCKS",
     "zh": "岩石"
   },
   {
-    "name": "SOROA DUEL",
     "code": "_3x3_Soroa_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "SOROA DUEL",
     "zh": "索罗阿决斗"
   },
   {
-    "name": "SOROA",
     "code": "_3x3_Soroa_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "SOROA",
     "zh": "索罗阿"
   },
   {
-    "name": "SOROA",
     "code": "_3x3_Soroa_3vs3_DEST",
     "mode": "DEST",
+    "name": "SOROA",
     "zh": "索罗阿"
   },
   {
-    "name": "STONEWARE",
     "code": "_3x3_Stoneware_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "STONEWARE",
     "zh": "石器"
   },
   {
-    "name": "STONEWARE DUEL",
     "code": "_3x3_Stoneware_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "STONEWARE DUEL",
     "zh": "石器对决"
   },
   {
-    "name": "STONEWARE",
     "code": "_3x3_Stoneware_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "STONEWARE",
     "zh": "石器"
   },
   {
-    "name": "STONEWARE",
     "code": "_3x3_Stoneware_3vs3_DEST",
     "mode": "DEST",
+    "name": "STONEWARE",
     "zh": "石器"
   },
   {
-    "name": "SURROUNDED",
     "code": "_3x3_Surrounded_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "SURROUNDED",
     "zh": "包围"
   },
   {
-    "name": "SURROUNDED DUEL",
     "code": "_3x3_Surrounded_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "SURROUNDED DUEL",
     "zh": "包围对决"
   },
   {
-    "name": "SURROUNDED",
     "code": "_3x3_Surrounded_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "SURROUNDED",
     "zh": "包围"
   },
   {
-    "name": "SURROUNDED",
     "code": "_3x3_Surrounded_3vs3_DEST",
     "mode": "DEST",
+    "name": "SURROUNDED",
     "zh": "包围"
   },
   {
-    "name": "TRIPLE STRIKE",
     "code": "_3x3_TripleStrike_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "TRIPLE STRIKE",
     "zh": "三连击"
   },
   {
-    "name": "TRIPLE STRIKE",
     "code": "_3x3_TripleStrike_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "TRIPLE STRIKE",
     "zh": "三连击"
   },
   {
-    "name": "TRIPLE STRIKE",
     "code": "_3x3_TripleStrike_3vs3_DEST",
     "mode": "DEST",
+    "name": "TRIPLE STRIKE",
     "zh": "三连击"
   },
   {
-    "name": "TWIN CITIES",
     "code": "_3x3_TwinCities_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "TWIN CITIES",
     "zh": "双城"
   },
   {
-    "name": "TWIN CITIES",
     "code": "_3x3_TwinCities_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "TWIN CITIES",
     "zh": "双城"
   },
   {
-    "name": "TWIN CITIES",
     "code": "_3x3_TwinCities_3vs3_DEST",
     "mode": "DEST",
+    "name": "TWIN CITIES",
     "zh": "双城"
   },
   {
-    "name": "URBAN FRONTLINES",
     "code": "_3x3_UrbanFrontlines_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "URBAN FRONTLINES",
     "zh": "都市前线"
   },
   {
-    "name": "URBAN FRONTLINES DUEL",
     "code": "_3x3_UrbanFrontlines_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "URBAN FRONTLINES DUEL",
     "zh": "都市前线对决"
   },
   {
-    "name": "URBAN FRONTLINES",
     "code": "_3x3_UrbanFrontlines_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "URBAN FRONTLINES",
     "zh": "都市前线"
   },
   {
-    "name": "URBAN FRONTLINES",
     "code": "_3x3_UrbanFrontlines_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "URBAN FRONTLINES",
     "zh": "都市前线"
   },
   {
-    "name": "URBAN FRONTLINES",
     "code": "_3x3_UrbanFrontlines_3vs3_DEST",
     "mode": "DEST",
+    "name": "URBAN FRONTLINES",
     "zh": "都市前线"
   },
   {
-    "name": "VALLEY",
     "code": "_3x3_Valley_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "VALLEY",
     "zh": "峡谷"
   },
   {
-    "name": "VALLEY DUEL",
     "code": "_3x3_Valley_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "VALLEY DUEL",
     "zh": "峡谷对决"
   },
   {
-    "name": "VALLEY",
     "code": "_3x3_Valley_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "VALLEY",
     "zh": "峡谷"
   },
   {
-    "name": "VALLEY",
     "code": "_3x3_Valley_3vs3_DEST",
     "mode": "DEST",
+    "name": "VALLEY",
     "zh": "峡谷"
   },
   {
-    "name": "VOLCANO",
     "code": "_3x3_Volcano_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "VOLCANO",
     "zh": "火山"
   },
   {
-    "name": "VOLCANO",
     "code": "_3x3_Volcano_10vs10_DEST",
     "mode": "DEST",
+    "name": "VOLCANO",
     "zh": "火山"
   },
   {
-    "name": "VOLCANO",
     "code": "_3x3_Volcano_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "VOLCANO",
     "zh": "火山"
   },
   {
-    "name": "VOLCANO",
     "code": "_3x3_Volcano_3vs3_DEST",
     "mode": "DEST",
+    "name": "VOLCANO",
     "zh": "火山"
   },
   {
-    "name": "CHEMICAL DUEL",
     "code": "_4x2_Chemical_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "CHEMICAL DUEL",
     "zh": "化工厂对决"
   },
   {
-    "name": "CHEMICAL TRAINING",
     "code": "_4x2_Chemical_2vs2_CONQ_TRAINING",
     "mode": "CONQ",
+    "name": "CHEMICAL TRAINING",
     "zh": "化工厂- 训练图"
   },
   {
-    "name": "CHEMICAL",
     "code": "_4x2_Chemical_4vs4_CONQ",
     "mode": "CONQ",
+    "name": "CHEMICAL",
     "zh": "化工厂"
   },
   {
-    "name": "CHEMICAL",
     "code": "_4x2_Chemical_4vs4_DEST",
     "mode": "DEST",
+    "name": "CHEMICAL",
     "zh": "化工厂"
   },
   {
-    "name": "DARK STREAM",
     "code": "_4x2_DarkStream_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "DARK STREAM",
     "zh": "暗流"
   },
   {
-    "name": "DARK STREAM",
     "code": "_4x2_DarkStream_4vs4_CONQ",
     "mode": "CONQ",
+    "name": "DARK STREAM",
     "zh": "暗流"
   },
   {
-    "name": "ISURA",
     "code": "_4x2_Isura_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "ISURA",
     "zh": "伊苏拉"
   },
   {
-    "name": "ISURA DUEL",
     "code": "_4x2_Isura_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "ISURA DUEL",
     "zh": "伊苏拉对决"
   },
   {
-    "name": "ISURA",
     "code": "_4x2_Isura_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "ISURA",
     "zh": "伊苏拉"
   },
   {
-    "name": "ISURA",
     "code": "_4x2_Isura_3vs3_DEST",
     "mode": "DEST",
+    "name": "ISURA",
     "zh": "伊苏拉"
   },
   {
-    "name": "REPRESA",
     "code": "_4x2_Represa_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "REPRESA",
     "zh": "大坝"
   },
   {
-    "name": "REPRESA DUEL",
     "code": "_4x2_Represa_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "REPRESA DUEL",
     "zh": "大坝决斗"
   },
   {
-    "name": "REPRESA",
     "code": "_4x2_Represa_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "REPRESA",
     "zh": "大坝"
   },
   {
-    "name": "REPRESA",
     "code": "_4x2_Represa_4vs4_CONQ",
     "mode": "CONQ",
+    "name": "REPRESA",
     "zh": "大坝"
   },
   {
-    "name": "REPRESA",
     "code": "_4x2_Represa_4vs4_DEST",
     "mode": "DEST",
+    "name": "REPRESA",
     "zh": "大坝"
   },
   {
-    "name": "TALER",
     "code": "_4x2_Taler_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "TALER",
     "zh": "塔勒"
   },
   {
-    "name": "TALER DUEL",
     "code": "_4x2_Taler_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "TALER DUEL",
     "zh": "塔勒对决"
   },
   {
-    "name": "TALER",
     "code": "_4x2_Taler_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "TALER",
     "zh": "塔勒"
   },
   {
-    "name": "TALER",
     "code": "_4x2_Taler_3vs3_DEST",
     "mode": "DEST",
+    "name": "TALER",
     "zh": "塔勒"
   },
   {
-    "name": "TALER",
     "code": "_4x2_Taler_4vs4_CONQ",
     "mode": "CONQ",
+    "name": "TALER",
     "zh": "塔勒"
   },
   {
-    "name": "CLIFF",
     "code": "_4x3_Cliff_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "CLIFF",
     "zh": "悬崖"
   },
   {
-    "name": "CLIFF DUEL",
     "code": "_4x3_Cliff_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "CLIFF DUEL",
     "zh": "悬崖对决"
   },
   {
-    "name": "CLIFF",
     "code": "_4x3_Cliff_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "CLIFF",
     "zh": "悬崖"
   },
   {
-    "name": "CLIFF",
     "code": "_4x3_Cliff_3vs3_DEST",
     "mode": "DEST",
+    "name": "CLIFF",
     "zh": "悬崖"
   },
   {
-    "name": "ROSARIO",
     "code": "_4x3_Rosario_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "ROSARIO",
     "zh": "罗萨里奥"
   },
   {
-    "name": "ROSARIO",
     "code": "_4x3_Rosario_10vs10_DEST",
     "mode": "DEST",
+    "name": "ROSARIO",
     "zh": "罗萨里奥"
   },
   {
-    "name": "ROSARIO DUEL",
     "code": "_4x3_Rosario_1vs1_CONQ_DUEL",
     "mode": "CONQ",
+    "name": "ROSARIO DUEL",
     "zh": "罗萨里奥决斗"
   },
   {
-    "name": "ROSARIO",
     "code": "_4x3_Rosario_3vs3_CONQ",
     "mode": "CONQ",
+    "name": "ROSARIO",
     "zh": "罗萨里奥"
   },
   {
-    "name": "ROSARIO",
     "code": "_4x3_Rosario_4vs4_CONQ",
     "mode": "CONQ",
+    "name": "ROSARIO",
     "zh": "罗萨里奥"
   },
   {
-    "name": "GEISA",
     "code": "_4x3_geisa_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "GEISA",
     "zh": "盖萨"
   },
   {
-    "name": "GEISA",
     "code": "_4x3_geisa_10vs10_DEST",
     "mode": "DEST",
+    "name": "GEISA",
     "zh": "盖萨"
   },
   {
-    "name": "GEISA TRAINING",
     "code": "_4x3_geisa_1vs1_CONQ_TRAINING",
     "mode": "CONQ",
+    "name": "GEISA TRAINING",
     "zh": "盖萨 - 训练图"
   },
   {
-    "name": "LOOP",
     "code": "_5x2_Loop_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "LOOP",
     "zh": "环流"
   },
   {
-    "name": "LOOP",
     "code": "_5x2_Loop_10vs10_DEST",
     "mode": "DEST",
+    "name": "LOOP",
     "zh": "环流"
   },
   {
-    "name": "LOOP",
     "code": "_5x2_Loop_2vs2_CONQ",
     "mode": "CONQ",
+    "name": "LOOP",
     "zh": "环流"
   },
   {
-    "name": "CROWN",
     "code": "_5x2_crown_10vs10_CONQ",
     "mode": "CONQ",
+    "name": "CROWN",
     "zh": "皇冠"
   },
   {
-    "name": "CROWN",
     "code": "_5x2_crown_10vs10_DEST",
     "mode": "DEST",
+    "name": "CROWN",
     "zh": "皇冠"
   }
 ]

@@ -15,8 +15,22 @@ pub struct PublishArgs {
     pub out_dir: PathBuf,
     pub base_url: String,
     pub include_images: bool,
+    pub include_tactical: bool,
     pub dry_run: bool,
 }
+
+const TACTICAL_EXPORT_FILES: &[&str] = &[
+    "artillery.json",
+    "aircraft_bombs.json",
+    "fire_specs.json",
+    "napalm_weapons.json",
+    "damage_resistance.json",
+    "terrains_and_constants.json",
+    "diff_summary.json",
+    "manifest.json",
+];
+
+const SHARED_EXPORT_FILES: &[&str] = &["units.json", "divisions.json", "manifest.json"];
 
 fn collect_files(root: &Path, sub: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
     let Ok(rd) = fs::read_dir(sub) else { return };
@@ -132,10 +146,61 @@ pub fn run_publish(args: PublishArgs) -> Result<(), String> {
         &serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
     )?;
     write_bytes_atomic(&args.out_dir.join("SHA256SUMS.txt"), sums.as_bytes())?;
+    write_bytes_atomic(&args.out_dir.join(".nojekyll"), b"")?;
+
+    let mut tactical_copied = 0usize;
+    if args.include_tactical {
+        let shared_src = args.source_root.join("data").join("shared_export");
+        let tac_src = shared_src.join("tactical");
+        if tac_src.is_dir() {
+            let tac_dst = args.out_dir.join("tactical");
+            fs::create_dir_all(&tac_dst).map_err(|e| e.to_string())?;
+            for fname in TACTICAL_EXPORT_FILES {
+                let s = tac_src.join(fname);
+                if s.is_file() {
+                    if *fname == "manifest.json"
+                        && let Ok(raw) = fs::read_to_string(&s)
+                        && let Ok(mut v) = serde_json::from_str::<Value>(&raw)
+                    {
+                        if let Some(obj) = v.as_object_mut()
+                            && let Some(sz) = obj.get("source_zip").and_then(Value::as_str)
+                        {
+                            let clean = Path::new(sz)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("base.zip")
+                                .to_string();
+                            obj.insert("source_zip".to_string(), json!(clean));
+                        }
+                        write_bytes_atomic(
+                            &tac_dst.join(fname),
+                            &serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?,
+                        )?;
+                    } else {
+                        fs::copy(&s, tac_dst.join(fname)).map_err(|e| e.to_string())?;
+                    }
+                    tactical_copied += 1;
+                }
+            }
+        }
+        if shared_src.is_dir() {
+            let se_dst = args.out_dir.join("shared_export");
+            fs::create_dir_all(&se_dst).map_err(|e| e.to_string())?;
+            for fname in SHARED_EXPORT_FILES {
+                let s = shared_src.join(fname);
+                if s.is_file() {
+                    fs::copy(&s, se_dst.join(fname)).map_err(|e| e.to_string())?;
+                    tactical_copied += 1;
+                }
+            }
+        }
+    }
+
     println!(
-        "[publish] 发布包已生成：{}（{} 个文件，data_version={data_version}）",
+        "[publish] 发布包已生成：{}（控制台 {} 个文件，战术/共享 {} 个文件，data_version={data_version}）",
         args.out_dir.display(),
-        file_entries.len()
+        file_entries.len(),
+        tactical_copied
     );
     Ok(())
 }
@@ -163,6 +228,7 @@ mod tests {
             out_dir: out.clone(),
             base_url: "https://example.com/warno-data".to_string(),
             include_images: false,
+            include_tactical: false,
             dry_run: false,
         })
         .unwrap();
@@ -179,6 +245,71 @@ mod tests {
             .collect();
         assert_eq!(paths, vec!["meta/unit_names.json"]);
         assert!(!out.join("meta/data_manifest.json").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn publish_include_tactical_keeps_root_manifest_clean() {
+        let base = std::env::temp_dir().join(format!("warno_pub_tac_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let out = base.join("out");
+        fs::create_dir_all(src.join("meta")).unwrap();
+        fs::create_dir_all(src.join("data/shared_export/tactical")).unwrap();
+        fs::write(
+            src.join("meta/data_manifest.json"),
+            r#"{"revision":217301,"data_version":"r217301-tac"}"#,
+        )
+        .unwrap();
+        fs::write(src.join("meta/unit_names.json"), r#"{"1":"T-80BV"}"#).unwrap();
+        fs::write(src.join("data/shared_export/units.json"), r#"[]"#).unwrap();
+        fs::write(
+            src.join("data/shared_export/tactical/artillery.json"),
+            r#"[]"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("data/shared_export/tactical/artillery_r217301.json"),
+            r#"[]"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("data/shared_export/tactical/manifest.json"),
+            r#"{"revision":217301,"source_zip":"C:\\Users\\alice\\secret\\base.zip"}"#,
+        )
+        .unwrap();
+
+        run_publish(PublishArgs {
+            source_root: src.clone(),
+            out_dir: out.clone(),
+            base_url: "https://example.com/warno-data".to_string(),
+            include_images: false,
+            include_tactical: true,
+            dry_run: false,
+        })
+        .unwrap();
+
+        assert!(out.join(".nojekyll").is_file());
+        assert!(out.join("tactical/artillery.json").is_file());
+        assert!(out.join("tactical/manifest.json").is_file());
+        let tac_man: Value =
+            serde_json::from_str(&fs::read_to_string(out.join("tactical/manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(tac_man["source_zip"], "base.zip");
+        assert!(!out.join("tactical/artillery_r217301.json").exists());
+        assert!(out.join("shared_export/units.json").is_file());
+
+        // 根目录 manifest.json 必须只含控制台白名单路径，绝不能混入 tactical/
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(out.join("manifest.json")).unwrap()).unwrap();
+        let paths: Vec<&str> = manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert_eq!(paths, vec!["meta/unit_names.json"]);
 
         let _ = fs::remove_dir_all(&base);
     }
