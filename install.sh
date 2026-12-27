@@ -271,6 +271,19 @@ check_arch() {
   esac
 }
 
+detect_tty_source() {
+  if [[ -t 0 ]]; then
+    printf 'stdin'
+    return 0
+  fi
+  if [[ -r /dev/tty && -w /dev/tty ]] && (exec </dev/tty && [[ -t 0 ]]) 2>/dev/null; then
+    printf 'tty'
+    return 0
+  fi
+  printf 'none'
+  return 1
+}
+
 gen_confirm_code() {
   local charset="ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
   local code="" i=0 idx=0 len=${#charset}
@@ -286,28 +299,38 @@ confirm_or_abort() {
   if [[ $DRY_RUN -eq 1 ]]; then
     return 0
   fi
-  if [[ ! -t 0 ]]; then
+  local tty_src="" code="" ans=""
+  tty_src="$(detect_tty_source || true)"
+  if [[ "$tty_src" == "none" ]]; then
     die "当前不是交互终端，写操作已拦截。请由机主本人登录交互终端执行，或改用只读 inspect / --dry-run（$prompt）"
   fi
-  local code="" ans=""
   code="$(gen_confirm_code)"
   printf '\n%s%s%s\n' "$C_YELLOW$C_BOLD" "$prompt" "$C_RESET"
   printf '【人工确认门禁】为防止 AI / 自动化脚本越权代劳，请手动输入随机 4 位确认码 %s%s%s 继续（其它任意输入取消）: ' "$C_RED$C_BOLD" "$code" "$C_RESET"
-  read -r ans || true
+  if [[ "$tty_src" == "tty" ]]; then
+    read -r ans </dev/tty || true
+  else
+    read -r ans || true
+  fi
   if [[ "${ans^^}" != "$code" ]]; then
     die "确认码不匹配（已取消），未对系统做任何修改"
   fi
 }
 
 ask_yes_no() {
-  local prompt="${1:-是否继续？}" default="${2:-n}" ans=""
+  local prompt="${1:-是否继续？}" default="${2:-n}" ans="" tty_src=""
   if [[ $DRY_RUN -eq 1 ]]; then
     return 1
   fi
-  if [[ ! -t 0 ]]; then
+  tty_src="$(detect_tty_source || true)"
+  if [[ "$tty_src" == "none" ]]; then
     return 1
   fi
-  read -r -p "$prompt [y/N]: " ans || true
+  if [[ "$tty_src" == "tty" ]]; then
+    read -r -p "$prompt [y/N]: " ans </dev/tty || true
+  else
+    read -r -p "$prompt [y/N]: " ans || true
+  fi
   ans="${ans,,}"
   [[ "$ans" == "y" || "$ans" == "yes" ]]
 }
@@ -499,17 +522,29 @@ sync_installer_self() {
     return 0
   fi
   install -d -m 0755 /usr/local/sbin || die "创建 /usr/local/sbin 失败"
-  local src="${BASH_SOURCE[0]}" src_real dst_real
+  local src="${BASH_SOURCE[0]:-}" src_real dst_real tmp_self=""
   if [[ ! -f "$src" ]]; then
-    warn "当前 install.sh 不是普通文件（${src}），跳过自身同步"
-    return 0
+    if [[ -z "$LOCAL_BIN" ]] && command -v curl >/dev/null 2>&1; then
+      tmp_self="$(mktemp "${TMPDIR:-/tmp}/.warno-install-self.XXXXXX")"
+      if curl -fsSL --connect-timeout 10 --max-time 30 "https://raw.githubusercontent.com/${REPO}/main/install.sh" -o "$tmp_self" 2>/dev/null \
+        && [[ -s "$tmp_self" ]] && bash -n "$tmp_self" 2>/dev/null; then
+        src="$tmp_self"
+      else
+        rm -f -- "$tmp_self" 2>/dev/null || true
+        warn "当前 install.sh 通过管道执行且无法拉取副本，跳过自身同步"
+        return 0
+      fi
+    else
+      warn "当前 install.sh 不是普通文件（${src:-stdin}），跳过自身同步"
+      return 0
+    fi
   fi
   src_real="$(readlink -f -- "$src" 2>/dev/null || printf '%s' "$src")"
   dst_real="$(readlink -f -- "$INSTALLER_SELF" 2>/dev/null || printf '%s' "$INSTALLER_SELF")"
   if [[ "$src_real" == "$dst_real" ]]; then
     ok "安装脚本已位于 ${INSTALLER_SELF}，跳过自复制"
   else
-    install -m 0755 "$src_real" "$INSTALLER_SELF" || die "同步安装脚本到 ${INSTALLER_SELF} 失败"
+    install -m 0755 "$src_real" "$INSTALLER_SELF" || { [[ -n "$tmp_self" ]] && rm -f -- "$tmp_self" 2>/dev/null || true; die "同步安装脚本到 ${INSTALLER_SELF} 失败"; }
     ok "已同步安装脚本到 ${INSTALLER_SELF}（供定时自动升级调用）"
   fi
   if [[ -d "$WEB_DIR" ]]; then
@@ -520,6 +555,9 @@ sync_installer_self() {
       install -m 0755 "$src_real" "${WEB_DIR}/install.sh" || warn "同步到 ${WEB_DIR}/install.sh 失败"
       [[ -f "${WEB_DIR}/install.sh" ]] && ok "已同步安装脚本到 ${WEB_DIR}/install.sh"
     fi
+  fi
+  if [[ -n "$tmp_self" ]]; then
+    rm -f -- "$tmp_self" 2>/dev/null || true
   fi
 }
 
@@ -1024,7 +1062,7 @@ cmd_auto_upgrade() {
         return 0
       fi
       auto_upgrade_status
-      if [[ ! -t 0 ]]; then
+      if [[ "$(detect_tty_source || true)" == "none" ]]; then
         info "非交互终端仅显示状态；可用: sudo bash $0 auto-upgrade enable|disable"
         return 0
       fi
