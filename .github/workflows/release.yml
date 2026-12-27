@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v2.0.0)'
+        description: 'Release tag name (e.g. v2.2.0)'
         required: true
         type: string
 
@@ -16,6 +16,9 @@ permissions:
   id-token: write
   attestations: write
   actions: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build-frontend:
@@ -50,6 +53,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Compute release version
+        run: echo "RELEASE_VER=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
+
       - name: Download web/static
         uses: actions/download-artifact@v4
         with:
@@ -74,6 +80,8 @@ jobs:
 
       - name: Build static warno
         working-directory: rust
+        env:
+          WARNO_RELEASE_VERSION: ${{ env.RELEASE_VER }}
         run: cargo zigbuild --release --target x86_64-unknown-linux-musl -p warno-cli
 
       - name: Stage Linux artifact
@@ -96,6 +104,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Compute release version
+        shell: pwsh
+        run: |
+          $ver = $env:RELEASE_TAG -replace '^v', ''
+          "RELEASE_VER=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
@@ -105,6 +119,8 @@ jobs:
 
       - name: Build warno-tools.exe
         working-directory: rust
+        env:
+          WARNO_RELEASE_VERSION: ${{ env.RELEASE_VER }}
         run: cargo build --release -p warno-tools
 
       - name: Stage Windows artifact & verify PE metadata
@@ -126,6 +142,9 @@ jobs:
     needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository (scripts, deploy docs, tools)
+        uses: actions/checkout@v4
+
       - name: Download Linux binary
         uses: actions/download-artifact@v4
         with:
@@ -138,10 +157,67 @@ jobs:
           name: warno-tools-windows-x86_64
           path: release-assets
 
+      - name: Build Linux all-in-one bundle (tar.gz)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          BUNDLE_DIR="bundle/warno-server-console"
+          rm -rf bundle
+          mkdir -p "${BUNDLE_DIR}"
+          cp release-assets/warno-linux-x86_64-musl "${BUNDLE_DIR}/warno"
+          chmod +x "${BUNDLE_DIR}/warno"
+          cp install.sh README.md LICENSE "${BUNDLE_DIR}/"
+          cp -R deploy "${BUNDLE_DIR}/"
+          cat > "${BUNDLE_DIR}/快速开始.txt" <<'EOF'
+WARNO Server Console 2.0 公开分发版 - Linux 离线整合包
+=====================================================
+1. 解压并进入目录：
+   tar -xzf warno-server-console-*.tar.gz
+   cd warno-server-console
+2. 已内置同目录 warno 二进制，无需联网下载二进制：
+   chmod +x warno install.sh
+   sudo bash install.sh fresh --bin ./warno
+   已有老服无损接入：
+   sudo bash install.sh attach --bin ./warno
+   仅安装远程从节点（agent + watchdog）：
+   sudo bash install.sh node --bin ./warno
+3. 所有升级 / 回滚 / 定时自动更新 / 体检：
+   sudo bash install.sh upgrade --bin ./warno
+   sudo bash install.sh rollback
+   sudo bash install.sh auto-upgrade enable
+   sudo bash install.sh doctor
+4. 详细文档见 deploy/部署教程.md、deploy/AI一键部署提示词.md 与 deploy/examples/。
+注意：教程中的 IP、域名、邮箱、密码等均为占位符，请替换为你自己的真实信息。
+EOF
+          tar -czf "release-assets/warno-server-console-${TAG}-linux-x86_64.tar.gz" -C bundle warno-server-console
+          ls -lh "release-assets/warno-server-console-${TAG}-linux-x86_64.tar.gz"
+
+      - name: Build Windows portable bundle (zip)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          BUNDLE_DIR="bundle/warno-tools"
+          rm -rf "${BUNDLE_DIR}"
+          mkdir -p "${BUNDLE_DIR}/tools"
+          cp release-assets/warno-tools-windows-x86_64.exe "${BUNDLE_DIR}/warno-tools.exe"
+          cp "tools/一键更新游戏数据.bat" "${BUNDLE_DIR}/tools/一键更新游戏数据.bat"
+          cp tools/update_warno_data.ps1 "${BUNDLE_DIR}/tools/update_warno_data.ps1"
+          cp tools/generate_data_changelog.py "${BUNDLE_DIR}/tools/generate_data_changelog.py"
+          cp README.md LICENSE "${BUNDLE_DIR}/"
+          (cd bundle && zip -r "../release-assets/warno-tools-${TAG}-windows-x86_64.zip" warno-tools)
+          ls -lh "release-assets/warno-tools-${TAG}-windows-x86_64.zip"
+
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets
         run: |
-          sha256sum warno-linux-x86_64-musl warno-tools-windows-x86_64.exe > SHA256SUMS.txt
+          set -euo pipefail
+          sha256sum \
+            warno-linux-x86_64-musl \
+            warno-tools-windows-x86_64.exe \
+            "warno-server-console-${RELEASE_TAG}-linux-x86_64.tar.gz" \
+            "warno-tools-${RELEASE_TAG}-windows-x86_64.zip" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Attest build provenance (SLSA)
@@ -150,6 +226,8 @@ jobs:
           subject-path: |
             release-assets/warno-linux-x86_64-musl
             release-assets/warno-tools-windows-x86_64.exe
+            release-assets/warno-server-console-${{ env.RELEASE_TAG }}-linux-x86_64.tar.gz
+            release-assets/warno-tools-${{ env.RELEASE_TAG }}-windows-x86_64.zip
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -159,4 +237,6 @@ jobs:
           files: |
             release-assets/warno-linux-x86_64-musl
             release-assets/warno-tools-windows-x86_64.exe
+            release-assets/warno-server-console-${{ env.RELEASE_TAG }}-linux-x86_64.tar.gz
+            release-assets/warno-tools-${{ env.RELEASE_TAG }}-windows-x86_64.zip
             release-assets/SHA256SUMS.txt

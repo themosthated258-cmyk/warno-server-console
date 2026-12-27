@@ -1,5 +1,5 @@
-import { computed, reactive, ref } from "vue";
-import { api, setUnauthorizedHandler } from "../api";
+import { computed, reactive, ref, watch } from "vue";
+import { api, setBuildIdHandler, setUnauthorizedHandler } from "../api";
 import { allRooms, applyEvent, fromSnapshot, onlineTotal, type State } from "../model";
 import {
   applyRoomPasswordUpdate,
@@ -9,7 +9,13 @@ import {
   DISMISSED_DATA_VERSION_KEY,
   shouldShowDataUpdateBanner,
 } from "../utils/dataUpdateNotice";
+import {
+  decideUiBuildAction,
+  isUserBusyEditing,
+  shouldShowAppUpdateBanner,
+} from "../utils/uiFreshness";
 import type {
+  AppUpdateNotice,
   DataSyncJobStatus,
   DataUpdateNotice,
   DivisionSummary,
@@ -95,12 +101,40 @@ function readInitialTheme(): ThemeMode {
   return "light";
 }
 
-function readDismissedVersion(): string {
+const DISMISSED_APP_VERSION_KEY = "warno_dismissed_app_ver";
+const LAST_UI_RELOAD_AT_KEY = "warno_last_ui_reload_at";
+
+function readStoredDismissed(key: string): string {
   try {
     if (typeof localStorage === "undefined") return "";
-    return localStorage.getItem(DISMISSED_DATA_VERSION_KEY) || "";
+    return localStorage.getItem(key) || "";
   } catch {
     return "";
+  }
+}
+
+function readDismissedVersion(): string {
+  return readStoredDismissed(DISMISSED_DATA_VERSION_KEY);
+}
+
+function readLastUiReloadAt(): number {
+  try {
+    if (typeof sessionStorage === "undefined") return 0;
+    const raw = sessionStorage.getItem(LAST_UI_RELOAD_AT_KEY);
+    const n = raw ? Number(raw) : 0;
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeLastUiReloadAt(ms: number) {
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      sessionStorage.setItem(LAST_UI_RELOAD_AT_KEY, String(ms));
+    }
+  } catch {
+    // ignore
   }
 }
 
@@ -134,6 +168,12 @@ const dataUpdateNotice = ref<DataUpdateNotice | null>(null);
 const dataSyncBannerJob = ref<DataSyncJobStatus | null>(null);
 const dataUpdatePollSecs = ref<number>(86400);
 const dismissedDataVersion = ref<string>(readDismissedVersion());
+const initialUiBuildId = ref<string>("");
+const latestUiBuildId = ref<string>("");
+const uiUpdatePending = ref<boolean>(false);
+const appUpdateNotice = ref<AppUpdateNotice | null>(null);
+const appUpdatePollSecs = ref<number>(86400);
+const dismissedAppVersion = ref<string>(readStoredDismissed(DISMISSED_APP_VERSION_KEY));
 
 const connMode = ref<"sse" | "reconnecting" | "poll" | "offline">("offline");
 const serverVersion = ref("0.2.0");
@@ -277,6 +317,70 @@ function openDataSyncTab() {
   activeTab.value = "admin";
 }
 
+function reloadToLatestUi() {
+  writeLastUiReloadAt(Date.now());
+  if (typeof window !== "undefined") {
+    window.location.reload();
+  }
+}
+
+function handleServerBuildId(buildId?: string | null) {
+  const id = String(buildId || "").trim();
+  if (!id) return;
+  if (!initialUiBuildId.value) {
+    initialUiBuildId.value = id;
+    latestUiBuildId.value = id;
+    return;
+  }
+  if (id === latestUiBuildId.value) return;
+  latestUiBuildId.value = id;
+  const nowMs = Date.now();
+  const action = decideUiBuildAction({
+    initialBuildId: initialUiBuildId.value,
+    incomingBuildId: id,
+    busy: isUserBusyEditing(
+      !!confirmDialog.value,
+      typeof document !== "undefined" ? document : null
+    ),
+    nowMs,
+    lastReloadAtMs: readLastUiReloadAt(),
+  });
+  if (action === "reload_now") {
+    reloadToLatestUi();
+  } else if (action === "defer_banner") {
+    uiUpdatePending.value = true;
+  }
+}
+
+async function refreshAppUpdateNotice(refresh = false) {
+  if (!isSuperAdmin.value) return;
+  if (authEnabled.value && !user.value) return;
+  try {
+    const res = await api.getAppUpdateNotice({ refresh });
+    if (!res?.ok) return;
+    if (res.notice) appUpdateNotice.value = res.notice;
+    if (typeof res.poll_interval_secs === "number" && res.poll_interval_secs > 0) {
+      appUpdatePollSecs.value = res.poll_interval_secs;
+    }
+    if (res.ui_build_id) handleServerBuildId(res.ui_build_id);
+  } catch {
+    // 顶部提醒属于非阻塞增强能力，网络异常静默忽略
+  }
+}
+
+function dismissAppUpdate(version?: string) {
+  const v = String(version ?? appUpdateNotice.value?.latest_version ?? "").trim();
+  if (!v) return;
+  dismissedAppVersion.value = v;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(DISMISSED_APP_VERSION_KEY, v);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 function can(perm: PermKey | "superadmin", room?: string): boolean {
   if (!authEnabled.value) {
     return perm === "view";
@@ -302,6 +406,13 @@ const hasVisibleDataUpdate = computed(() =>
     isSuperAdmin.value,
     dataUpdateNotice.value,
     dismissedDataVersion.value
+  )
+);
+const hasVisibleAppUpdate = computed(() =>
+  shouldShowAppUpdateBanner(
+    isSuperAdmin.value,
+    appUpdateNotice.value,
+    dismissedAppVersion.value
   )
 );
 const rooms = computed<Room[]>(() => allRooms(state.value));
@@ -370,6 +481,7 @@ function stopRealtime() {
 async function fetchSnapshot() {
   const res = await api.hello();
   serverVersion.value = res.version || "0.2.0";
+  if (res.ui_build_id) handleServerBuildId(res.ui_build_id);
   maps.value = res.maps || {};
   roomPasswords.value = normalizeRoomPasswords(res.room_passwords);
   imageBaseUrl.value = (res as any).image_base_url || "";
@@ -434,6 +546,7 @@ function resetSessionState() {
   rconLogsByRoom.value = {};
   dataUpdateNotice.value = null;
   dataSyncBannerJob.value = null;
+  appUpdateNotice.value = null;
   state.value = {
     seq: 0,
     sites: {},
@@ -503,6 +616,7 @@ function startPollingFallback() {
     try {
       const res = await api.poll(state.value.seq);
       lastHeartbeatAt.value = Date.now();
+      if (res.ui_build_id) handleServerBuildId(res.ui_build_id);
       if (res.snapshot) {
         state.value = { ...fromSnapshot(res.snapshot), log: state.value.log };
         if (res.room_passwords !== undefined) {
@@ -596,6 +710,71 @@ function connectSSE() {
   };
 }
 
+let lifecycleListenersBound = false;
+let lastReturnRefreshAt = 0;
+let pendingUiReloadTimer: ReturnType<typeof setTimeout> | null = null;
+
+function schedulePendingUiReloadCheck() {
+  if (!uiUpdatePending.value) return;
+  if (pendingUiReloadTimer) {
+    clearTimeout(pendingUiReloadTimer);
+  }
+  pendingUiReloadTimer = setTimeout(() => {
+    pendingUiReloadTimer = null;
+    if (!uiUpdatePending.value) return;
+    const doc = typeof document !== "undefined" ? document : null;
+    if (!isUserBusyEditing(!!confirmDialog.value, doc)) {
+      reloadToLatestUi();
+    }
+  }, 350);
+}
+
+function refreshRealtimeOnReturn() {
+  const doc = typeof document !== "undefined" ? document : null;
+  if (uiUpdatePending.value && !isUserBusyEditing(!!confirmDialog.value, doc)) {
+    reloadToLatestUi();
+    return;
+  }
+  if (authEnabled.value && !user.value) return;
+  const nowMs = Date.now();
+  if (nowMs - lastReturnRefreshAt < 2000) return;
+  lastReturnRefreshAt = nowMs;
+  void fetchSnapshot().catch(() => {});
+  if (typeof EventSource === "undefined" || !es || es.readyState !== EventSource.OPEN) {
+    connectSSE();
+  }
+}
+
+function handleVisibilityChange() {
+  if (typeof document !== "undefined" && document.visibilityState === "visible") {
+    refreshRealtimeOnReturn();
+  }
+}
+
+function handleOnline() {
+  refreshRealtimeOnReturn();
+}
+
+function handleFocusOut() {
+  if (uiUpdatePending.value) {
+    schedulePendingUiReloadCheck();
+  }
+}
+
+function bindLifecycleListeners() {
+  if (lifecycleListenersBound || typeof window === "undefined") return;
+  lifecycleListenersBound = true;
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+  window.addEventListener("online", handleOnline);
+  document.addEventListener("focusout", handleFocusOut);
+}
+
+watch(confirmDialog, (val) => {
+  if (!val && uiUpdatePending.value) {
+    schedulePendingUiReloadCheck();
+  }
+});
+
 let metaLoaded = false;
 async function loadMetaCaches(force = false) {
   if (metaLoaded && !force) return;
@@ -622,11 +801,14 @@ async function startSession() {
   loadMetaCaches();
   if (isSuperAdmin.value) {
     void refreshDataUpdateNotice(false);
+    void refreshAppUpdateNotice(false);
   }
 }
 
 async function bootstrap() {
   authLoading.value = true;
+  bindLifecycleListeners();
+  setBuildIdHandler(handleServerBuildId);
   setUnauthorizedHandler(() => {
     if (authEnabled.value && user.value) {
       resetSessionState();
@@ -696,6 +878,14 @@ export function useAppState() {
     refreshDataUpdateNotice,
     dismissDataUpdate,
     openDataSyncTab,
+    uiUpdatePending,
+    latestUiBuildId,
+    reloadToLatestUi,
+    appUpdateNotice,
+    appUpdatePollSecs,
+    hasVisibleAppUpdate,
+    refreshAppUpdateNotice,
+    dismissAppUpdate,
     connMode,
     serverVersion,
     lastHeartbeatAt,

@@ -48,6 +48,11 @@ const {
   dataSyncBannerJob,
   dataUpdatePollSecs,
   refreshDataUpdateNotice,
+  serverVersion,
+  isSuperAdmin,
+  appUpdateNotice,
+  appUpdatePollSecs,
+  refreshAppUpdateNotice,
 } = useAppState();
 
 // 游戏数据增量热更（只读检查补丁差异 + 后台并发 SHA-256 增量拉取与实时进度续接）
@@ -60,6 +65,55 @@ const syncPullError = ref<string>("");
 const syncJob = ref<DataSyncJobStatus | null>(null);
 const syncNoticeExpanded = ref(false);
 let syncPollTimer: number | null = null;
+const appUpdating = ref(false);
+const appReleaseExpanded = ref(false);
+
+const appUpdateIntervalLabel = computed(() => {
+  const secs = appUpdatePollSecs.value;
+  if (secs > 0 && secs % 3600 === 0) {
+    return `每 ${secs / 3600} 小时自动检查一次`;
+  }
+  return formatPollIntervalLabel(secs);
+});
+
+async function checkAppUpdateNow() {
+  appUpdating.value = true;
+  try {
+    await refreshAppUpdateNotice(true);
+    const n = appUpdateNotice.value;
+    if (n?.error) {
+      toast(`检查程序更新失败：${n.error}`, "error");
+    } else if (n?.has_update) {
+      toast(`发现控制台新版本 ${n.latest_version}`, "info");
+    } else {
+      toast("当前已是最新版", "success");
+    }
+  } finally {
+    appUpdating.value = false;
+  }
+}
+
+async function copyAppUpgradeCommand() {
+  const cmd = appUpdateNotice.value?.upgrade_command || "";
+  if (!cmd) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(cmd);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = cmd;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    toast("升级命令已复制，可在服务器终端粘贴执行", "success");
+  } catch {
+    toast("复制失败，请手动选择命令文本复制", "error");
+  }
+}
 
 const syncProgressPct = computed(() => {
   const j = syncJob.value;
@@ -1220,6 +1274,88 @@ onUnmounted(() => {
               {{ f }}
             </span>
           </div>
+        </div>
+      </div>
+
+      <div
+        v-if="isSuperAdmin"
+        class="surface-card rounded-2xl p-5 space-y-4"
+      >
+        <div>
+          <h2 class="text-sm font-semibold text-[var(--ink)]">控制台程序版本与自动巡检</h2>
+          <p class="text-xs text-[var(--ink-2)] mt-0.5">
+            控制台程序会自动检查 GitHub Releases 是否有新版本；升级仅重启控制台进程（约 0.3 秒），绝不重启任何 WARNO 游戏容器，强校验 SHA-256 并在启动失败时自动回滚。
+          </p>
+        </div>
+
+        <div class="rounded-xl bg-[var(--accent-soft)] border border-[var(--border)] p-4 space-y-2.5 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 text-[var(--ink)]">
+              <CloudDownload class="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+              <span class="font-semibold">当前版本</span>
+              <span class="mono text-[11px] px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border)]">
+                {{ serverVersion }}
+              </span>
+              <span class="text-[var(--ink-2)]">· {{ appUpdateIntervalLabel }}</span>
+              <span class="text-[var(--ink-3)]">· 上次检查：{{ fmtCheckedAt(appUpdateNotice?.checked_at) }}</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <span v-if="appUpdateNotice?.error" class="text-[var(--warn)] font-medium">
+                巡检异常：{{ appUpdateNotice.error }}
+              </span>
+              <span
+                v-else-if="appUpdateNotice?.has_update"
+                class="font-medium text-[var(--accent-text)]"
+              >
+                发现新版 {{ appUpdateNotice.latest_version }}
+              </span>
+              <span v-else-if="appUpdateNotice" class="text-[var(--ok)] font-medium">
+                当前已是最新版
+              </span>
+              <span v-else class="text-[var(--ink-3)]">等待首次巡检</span>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              :disabled="appUpdating"
+              class="btn-tactile surface-control inline-flex items-center gap-1.5 rounded-xl hover:bg-[var(--bg-hover)] px-3.5 py-2 text-xs font-medium text-[var(--ink)] cursor-pointer disabled:opacity-50"
+              @click="checkAppUpdateNow"
+            >
+              <RefreshCw class="w-3.5 h-3.5" :class="appUpdating ? 'animate-spin' : ''" />
+              <span>{{ appUpdating ? "检查中..." : "立即检查程序更新" }}</span>
+            </button>
+            <button
+              type="button"
+              :disabled="!appUpdateNotice?.upgrade_command"
+              class="btn-tactile surface-control inline-flex items-center gap-1.5 rounded-xl hover:bg-[var(--bg-hover)] px-3.5 py-2 text-xs font-medium text-[var(--ink)] cursor-pointer disabled:opacity-50"
+              @click="copyAppUpgradeCommand"
+            >
+              <Terminal class="w-3.5 h-3.5" />
+              <span>复制一行升级命令</span>
+            </button>
+            <button
+              v-if="appUpdateNotice?.release_notes"
+              type="button"
+              class="btn btn-subtle btn-sm"
+              @click="appReleaseExpanded = !appReleaseExpanded"
+            >
+              {{ appReleaseExpanded ? "收起更新日志" : "展开 GitHub Release 更新日志" }}
+            </button>
+          </div>
+
+          <div
+            v-if="appUpdateNotice?.upgrade_command"
+            class="rounded-lg bg-[var(--bg-surface)] border border-[var(--border)] px-3 py-2 font-mono text-[11px] text-[var(--ink-2)] break-all"
+          >
+            {{ appUpdateNotice.upgrade_command }}
+          </div>
+
+          <pre
+            v-if="appReleaseExpanded && appUpdateNotice?.release_notes"
+            class="whitespace-pre-wrap break-words font-sans text-[11px] leading-relaxed text-[var(--ink-2)] max-h-64 overflow-y-auto rounded-lg bg-[var(--bg-surface)] border border-[var(--border)] px-3 py-2.5"
+          >{{ appUpdateNotice.release_notes }}</pre>
         </div>
       </div>
     </div>

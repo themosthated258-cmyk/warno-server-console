@@ -13,10 +13,15 @@ mod tgv;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+const TOOLS_VERSION: &str = match option_env!("WARNO_RELEASE_VERSION") {
+    Some(v) => v,
+    None => "2.2.0",
+};
+
 #[derive(Parser)]
 #[command(
     name = "warno-tools",
-    version = "0.3.5",
+    version = TOOLS_VERSION,
     about = "WARNO 本机解包、战术数值导出与云端发版工具"
 )]
 struct Cli {

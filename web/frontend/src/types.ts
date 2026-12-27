@@ -680,3 +680,24 @@ export interface DataSyncPullAsyncResponse {
   job?: DataSyncJobStatus;
   error?: string;
 }
+
+export interface AppUpdateNotice {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_url: string;
+  release_name: string;
+  release_notes: string;
+  published_at: string;
+  checked_at: string;
+  upgrade_command: string;
+  error?: string | null;
+}
+
+export interface AppUpdateNoticeResponse {
+  ok: boolean;
+  current_version: string;
+  ui_build_id: string;
+  poll_interval_secs: number;
+  notice: AppUpdateNotice | null;
+}

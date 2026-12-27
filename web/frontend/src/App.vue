@@ -50,6 +50,11 @@ const {
   hasVisibleDataUpdate,
   dismissDataUpdate,
   openDataSyncTab,
+  uiUpdatePending,
+  reloadToLatestUi,
+  appUpdateNotice,
+  hasVisibleAppUpdate,
+  dismissAppUpdate,
   state,
   rooms,
   currentRoom,
@@ -205,6 +210,28 @@ async function quickPullDataUpdate() {
     );
   } catch (e: any) {
     toast(e?.message || "启动增量热更失败", "error");
+  }
+}
+
+async function copyAppUpdateCommand() {
+  const cmd = appUpdateNotice.value?.upgrade_command || "";
+  if (!cmd) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(cmd);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = cmd;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    toast("升级命令已复制，可在服务器终端粘贴执行", "success");
+  } catch {
+    toast("复制失败，请在系统管理页手动复制", "error");
   }
 }
 
@@ -508,6 +535,72 @@ onUnmounted(() => {
           >
             <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
             <span>{{ item.text }}</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 前端新版挂起提示横幅：正在编辑/弹窗时保护现场，可随时一键刷新 -->
+      <div
+        v-if="uiUpdatePending"
+        class="border-b border-[var(--border)] bg-[var(--warn-soft)] px-5 py-3"
+      >
+        <div class="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div class="flex items-center gap-2 min-w-0 text-[var(--ink)]">
+            <RefreshCw class="w-4 h-4 text-[var(--accent)] shrink-0" />
+            <span class="font-medium">
+              控制台前端已升级至新版，当前为保护你的编辑暂未刷新
+            </span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm bg-[var(--cta-bg)] text-[var(--cta-fg)] shrink-0"
+            @click="reloadToLatestUi()"
+          >
+            立即刷新到新版
+          </button>
+        </div>
+      </div>
+
+      <!-- 控制台程序新版提醒横幅（仅超级管理员可见） -->
+      <div
+        v-if="isSuperAdmin && hasVisibleAppUpdate && appUpdateNotice"
+        class="border-b border-[var(--border)] bg-[var(--accent-soft)] px-5 py-3"
+      >
+        <div class="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div class="flex items-center gap-2.5 min-w-0 flex-1">
+            <CloudDownload class="w-4 h-4 text-[var(--accent)] shrink-0" />
+            <span class="font-semibold text-[var(--ink)] shrink-0">发现控制台新版本</span>
+            <span
+              class="mono text-[11px] px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] text-[var(--ink)] shrink-0"
+            >
+              {{ appUpdateNotice.latest_version }}
+            </span>
+            <span class="text-[var(--ink-2)] truncate">
+              当前版本 {{ appUpdateNotice.current_version }}
+            </span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              class="btn btn-sm bg-[var(--cta-bg)] text-[var(--cta-fg)]"
+              @click="copyAppUpdateCommand"
+            >
+              复制升级命令
+            </button>
+            <button
+              type="button"
+              class="btn btn-subtle btn-sm"
+              @click="openDataSyncTab()"
+            >
+              查看详情
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              @click="dismissAppUpdate(appUpdateNotice.latest_version); toast('已忽略此版本提醒，下次有更新版本时会自动提示', 'info')"
+            >
+              此版本暂不提醒
+            </button>
           </div>
         </div>
       </div>

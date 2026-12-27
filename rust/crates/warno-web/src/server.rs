@@ -30,6 +30,7 @@ use warno_core::crypto::{
 use warno_core::deck::{DeckCard, DeckEngine, category_label, coalition_label};
 
 use crate::agent_client::AgentError;
+use crate::app_update::{APP_UPDATE_POLL_INTERVAL_SECS, AppUpdateManager};
 use crate::avatars::SteamAvatarService;
 use crate::data_sync::DataSyncManager;
 use crate::db::{
@@ -43,7 +44,10 @@ use crate::traffic::TrafficMeter;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_static.rs"));
 
-pub const WEB_VERSION: &str = "0.3.5";
+pub const WEB_VERSION: &str = match option_env!("WARNO_RELEASE_VERSION") {
+    Some(v) => v,
+    None => "2.2.0",
+};
 pub const DEFAULT_DATA_FEED_URL: &str =
     "https://themosthated258-cmyk.github.io/warno-data/manifest.json";
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -95,6 +99,8 @@ pub struct WebCtx {
     pub data_root: PathBuf,
     pub static_dir: Option<PathBuf>,
     pub images_dir: PathBuf,
+    pub ui_build_id: String,
+    pub app_update: AppUpdateManager,
 }
 
 struct SseGuard {
@@ -242,7 +248,7 @@ fn json_resp(
     extra: &[(&str, &str)],
 ) -> Response<Body> {
     let raw = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
-    let (resp, sent) = resp_bytes(
+    let (mut resp, sent) = resp_bytes(
         status,
         "application/json; charset=utf-8",
         &raw,
@@ -250,6 +256,12 @@ fn json_resp(
         "no-store",
         extra,
     );
+    if let Ok(v) = HeaderValue::from_str(&ctx.ui_build_id) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-warno-build"), v);
+    }
+    resp.headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     ctx.traffic
         .record("api", sent, user.map(|u| u.username.as_str()), true);
     resp
@@ -475,7 +487,11 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
                     &headers,
                     None,
                     200,
-                    json!({ "ok": true, "version": WEB_VERSION }),
+                    json!({
+                        "ok": true,
+                        "version": WEB_VERSION,
+                        "ui_build_id": ctx.ui_build_id,
+                    }),
                     &[],
                 );
             }
@@ -600,34 +616,54 @@ fn serve_embedded_static(ctx: &WebCtx, rel: &str, headers: &HeaderMap) -> Respon
     let Some(bytes) = embedded_static_file(&clean) else {
         return plain_404();
     };
-    let mime = mime_for_path(&clean);
-    let is_immutable = clean.starts_with("assets/")
-        || matches!(
-            Path::new(&clean)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str(),
-            "webp" | "png" | "svg" | "ico" | "jpg" | "jpeg"
-        );
+    let (resp, sent) = build_embedded_static_response(&clean, bytes, headers);
+    if resp.status() != StatusCode::NOT_MODIFIED {
+        ctx.traffic.record("static", sent, None, true);
+    }
+    resp
+}
+
+fn build_embedded_static_response(
+    clean: &str,
+    bytes: &[u8],
+    headers: &HeaderMap,
+) -> (Response<Body>, u64) {
+    let lower = clean.to_ascii_lowercase();
+    let is_html = lower.ends_with(".html");
+    let mime = mime_for_path(clean);
+    let is_immutable = !is_html
+        && (clean.starts_with("assets/")
+            || matches!(
+                Path::new(clean)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "webp" | "png" | "svg" | "ico" | "jpg" | "jpeg"
+            ));
     let etag = embedded_etag(bytes);
-    let cache = if is_immutable {
+    let cache = if is_html {
+        "no-store, no-cache, must-revalidate"
+    } else if is_immutable {
         "public, max-age=31536000, immutable"
     } else {
         "no-cache"
     };
-    if if_none_match_hit(headers, &etag) {
-        return not_modified(&etag, cache, false);
+    if !is_html && if_none_match_hit(headers, &etag) {
+        return (not_modified(&etag, cache, false), 0);
     }
     let mut extra = vec![("ETag", etag.as_str())];
     if mime.starts_with("image/") {
         extra.push(("Access-Control-Allow-Origin", "*"));
         extra.push(("Timing-Allow-Origin", "*"));
     }
+    if is_html {
+        extra.push(("Pragma", "no-cache"));
+        extra.push(("Expires", "0"));
+    }
     let (resp, sent) = resp_bytes(200, mime, bytes, headers, cache, &extra);
-    ctx.traffic.record("static", sent, None, true);
-    resp
+    (resp, sent)
 }
 
 fn serve_disk_file(
@@ -668,13 +704,17 @@ fn serve_disk_file(
         .unwrap_or("")
         .to_ascii_lowercase();
     let is_img = force_img || matches!(ext.as_str(), "webp" | "png" | "svg" | "jpg" | "jpeg");
-    let is_immutable = is_img || ext == "ico" || trimmed.starts_with("assets/");
-    let cache = if is_immutable {
+    let lower_trimmed = trimmed.to_ascii_lowercase();
+    let is_html = lower_trimmed.ends_with(".html") || ext == "html";
+    let is_immutable = !is_html && (is_img || ext == "ico" || trimmed.starts_with("assets/"));
+    let cache = if is_html {
+        "no-store, no-cache, must-revalidate"
+    } else if is_immutable {
         "public, max-age=31536000, immutable"
     } else {
         "no-cache"
     };
-    if if_none_match_hit(headers, &etag) {
+    if !is_html && if_none_match_hit(headers, &etag) {
         return not_modified(&etag, cache, is_img);
     }
     let Ok(bytes) = fs::read(&canon_file) else {
@@ -685,6 +725,10 @@ fn serve_disk_file(
     if is_img {
         extra.push(("Access-Control-Allow-Origin", "*"));
         extra.push(("Timing-Allow-Origin", "*"));
+    }
+    if is_html {
+        extra.push(("Pragma", "no-cache"));
+        extra.push(("Expires", "0"));
     }
     let (resp, sent) = resp_bytes(200, mime, &bytes, headers, cache, &extra);
     ctx.traffic.record(
@@ -949,6 +993,7 @@ async fn handle_api_get(
                     "room_passwords": room_pws,
                     "image_base_url": ctx.image_base_url,
                     "user": user,
+                    "ui_build_id": ctx.ui_build_id,
                 }),
                 &[],
             );
@@ -974,7 +1019,12 @@ async fn handle_api_get(
                     headers,
                     user.as_ref(),
                     200,
-                    json!({ "ok": true, "events": evs, "last_seq": locked_seq }),
+                    json!({
+                        "ok": true,
+                        "events": evs,
+                        "last_seq": locked_seq,
+                        "ui_build_id": ctx.ui_build_id,
+                    }),
                     &[],
                 );
             }
@@ -983,7 +1033,12 @@ async fn handle_api_get(
                 .get("seq")
                 .and_then(Value::as_u64)
                 .unwrap_or(locked_seq);
-            let mut body = json!({ "ok": true, "snapshot": snap, "last_seq": seq });
+            let mut body = json!({
+                "ok": true,
+                "snapshot": snap,
+                "last_seq": seq,
+                "ui_build_id": ctx.ui_build_id,
+            });
             if user.is_some() {
                 body["room_passwords"] = Value::Object(ctx.store.room_passwords_for(allowed));
             }
@@ -1503,6 +1558,27 @@ async fn handle_api_get(
                     user.as_ref(),
                     200,
                     ctx.sync.update_notice_snapshot(),
+                    &[],
+                );
+            }
+            "/api/admin/app-update/notice" => {
+                let notice = if query.get("refresh").map(String::as_str) == Some("1") {
+                    Some(ctx.app_update.refresh_notice().await)
+                } else {
+                    ctx.app_update.notice_snapshot()
+                };
+                return json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    200,
+                    json!({
+                        "ok": true,
+                        "current_version": WEB_VERSION,
+                        "ui_build_id": ctx.ui_build_id,
+                        "poll_interval_secs": APP_UPDATE_POLL_INTERVAL_SECS,
+                        "notice": notice,
+                    }),
                     &[],
                 );
             }
@@ -3512,8 +3588,11 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
         .filter(|s| !s.is_empty());
     let avatars = SteamAvatarService::new(stats.clone(), avatar_cache_dir, steam_api_key, cfg.demo);
 
+    let ui_build_id = compute_ui_build_id(cfg.static_dir.as_deref());
+    let app_update = AppUpdateManager::new(WEB_VERSION, None);
     if !cfg.demo {
         sync.spawn_update_poller();
+        app_update.spawn_poller();
         spawn_site_pollers(
             store.clone(),
             cfg.interval,
@@ -3544,6 +3623,8 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
         data_root: cfg.data_root,
         static_dir: cfg.static_dir,
         images_dir,
+        ui_build_id,
+        app_update,
     };
 
     let tls = match load_optional_tls(
@@ -3705,9 +3786,30 @@ fn embedded_etag(bytes: &[u8]) -> String {
     format!("\"{}-emb\"", &hex[..16])
 }
 
+fn compute_ui_build_id(static_dir: Option<&Path>) -> String {
+    let bytes = static_dir
+        .and_then(|dir| fs::read(dir.join("index.html")).ok())
+        .or_else(|| embedded_static_file("index.html").map(|b| b.to_vec()));
+    match bytes {
+        Some(bytes) => {
+            let hex = DataSyncManager::sha256_hex(&bytes);
+            if hex.len() >= 12 {
+                hex[..12].to_string()
+            } else {
+                WEB_VERSION.to_string()
+            }
+        }
+        None => WEB_VERSION.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod etag_tests {
-    use super::{embedded_etag, json_to_f64, json_to_i64, json_to_string};
+    use super::{
+        build_embedded_static_response, embedded_etag, embedded_static_file, json_to_f64,
+        json_to_i64, json_to_string,
+    };
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
     use serde_json::json;
 
     #[test]
@@ -3731,6 +3833,75 @@ mod etag_tests {
         assert_eq!(json_to_i64(Some(&json!(1))), Some(1));
         assert_eq!(json_to_i64(Some(&json!("0"))), Some(0));
         assert_eq!(json_to_f64(Some(&json!("24.5"))), Some(24.5));
+    }
+
+    #[test]
+    fn index_html_is_never_cached_and_assets_stay_immutable() {
+        let html = embedded_static_file("index.html").expect("embedded index.html");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        let (resp, _) = build_embedded_static_response("index.html", html, &headers);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-store, no-cache, must-revalidate"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::PRAGMA)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-cache"
+        );
+        assert_eq!(
+            resp.headers().get("expires").unwrap().to_str().unwrap(),
+            "0"
+        );
+        let etag = resp
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut conditional = HeaderMap::new();
+        conditional.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+        let (resp2, _) = build_embedded_static_response("index.html", html, &conditional);
+        assert_eq!(resp2.status(), StatusCode::OK);
+
+        let asset_bytes = b"console.log('asset');";
+        let (asset, _) =
+            build_embedded_static_response("assets/app-abc123.js", asset_bytes, &HeaderMap::new());
+        assert_eq!(asset.status(), StatusCode::OK);
+        assert_eq!(
+            asset
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        let asset_etag = asset
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut asset_cond = HeaderMap::new();
+        asset_cond.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&asset_etag).unwrap(),
+        );
+        let (asset_304, _) =
+            build_embedded_static_response("assets/app-abc123.js", asset_bytes, &asset_cond);
+        assert_eq!(asset_304.status(), StatusCode::NOT_MODIFIED);
     }
 
     #[tokio::test]

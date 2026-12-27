@@ -1,4 +1,5 @@
 import type {
+  AppUpdateNoticeResponse,
   AuditLogItem,
   AuthMeResponse,
   BanDetail,
@@ -50,6 +51,11 @@ export function setUnauthorizedHandler(fn: (() => void) | null) {
   onUnauthorized = fn;
 }
 
+let onBuildId: ((buildId: string) => void) | null = null;
+export function setBuildIdHandler(fn: (buildId: string) => void) {
+  onBuildId = fn;
+}
+
 async function req<T>(url: string, init: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     ...(init.headers as Record<string, string> | undefined),
@@ -63,6 +69,10 @@ async function req<T>(url: string, init: RequestInit = {}): Promise<T> {
     ...init,
     headers,
   });
+  const buildId = resp.headers.get("X-Warno-Build");
+  if (buildId && onBuildId) {
+    onBuildId(buildId);
+  }
   let data: any = null;
   try {
     data = await resp.json();
@@ -106,6 +116,7 @@ export const api = {
       maps: Record<string, string>;
       room_passwords?: Record<string, string>;
       user: UserInfo | null;
+      ui_build_id?: string;
     }>("/api/hello"),
 
   poll: (since: number) =>
@@ -115,6 +126,7 @@ export const api = {
       snapshot?: Snapshot;
       last_seq: number;
       room_passwords?: Record<string, string>;
+      ui_build_id?: string;
     }>(
       `/api/poll?since=${encodeURIComponent(String(since))}`
     ),
@@ -543,4 +555,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ action: "pull_async", ...(feedUrl ? { feed_url: feedUrl } : {}) }),
     }),
+
+  getAppUpdateNotice: (opts?: { refresh?: boolean }) => {
+    const q = opts?.refresh ? "?refresh=1" : "";
+    return req<AppUpdateNoticeResponse>(`/api/admin/app-update/notice${q}`);
+  },
 };

@@ -1,188 +1,134 @@
 # 案例 A：无域名公网 IP HTTPS（Let's Encrypt shortlived EC-384）
 
-适用：服务器有 **独立公网 IPv4**，没有域名（或不想维护域名解析），希望直接用 `https://<YOUR_PUBLIC_IP>/` 访问 Web 控制台。
+适合**只有公网 IPv4、没有域名**的服务器。证书由 Let's Encrypt 的 `shortlived` 配置签发：
+ECDSA P-384、有效期约 **3 天**，需要每 **12 小时**检查续期一次（剩余有效期 < 72 小时即续）。
+配套 Nginx 模板见 [nginx-warno-https-ip.conf.example](nginx-warno-https-ip.conf.example)。
 
-原理：Let's Encrypt 已支持基于 HTTP-01 的 **公网 IP 证书**，使用 `shortlived` 证书配置（有效期约 160 小时，即约 6-7 天），签发算法为 **EC-384**。因为有效期很短，本案例配套了每 12 小时检查一次的 `warno-cert-check.timer`，当证书剩余不足 72 小时时强制调用 `acme.sh --cron --force` 续期，并 `nginx -t && systemctl reload nginx`。
+> 把下面所有 `<YOUR_PUBLIC_IP>`、`<YOUR_EMAIL>` 替换成你的值。示例 IP
+> `203.0.113.10` 仅作文档占位。
 
-> 本案例中的 `<YOUR_PUBLIC_IP>`、`<YOUR_EMAIL>` 请全部替换为真实值。脚本 `warno-cert-check.sh` 里使用 `YOUR_PUBLIC_IP`（不带尖括号）作为占位符，也请替换，或设置环境变量 `WARNO_CERT_DOMAIN`。
+---
 
-## 0. 前置条件
+## 1. 前置条件
 
-- 已部署至少 `agent` + `web` 三件套；如果尚未部署，先在仓库根目录执行 `sudo bash install.sh fresh` 或 `sudo bash install.sh attach`（按提示确认）。
-- 云厂商 **VPC 安全组 / 主机防火墙** 放行入站 `80/tcp`、`443/tcp`；否则 ACME 验证和 HTTPS 都无法从公网访问。
-  - UFW 示例（仅在你确认需要时手动执行，三件套安装器不会替你改加固配置）：
-    ```bash
-    sudo ufw allow 80/tcp
-    sudo ufw allow 443/tcp
-    sudo ufw status
-    ```
-- 本机 `nginx` 已安装且运行正常：
-  ```bash
-  sudo apt-get update
-  sudo apt-get install -y nginx openssl curl
-  ```
-
-## 1. 准备 80 端口 ACME webroot 与临时 HTTP 站点
+- 已放行安全组/防火墙的 **TCP 80 与 443**（80 仅用于 ACME HTTP-01 验证，其余 301 到 HTTPS）。
+- 已部署纯 Rust 2.0 控制台，`warno-web` 监听 `127.0.0.1:8765`。
+  若尚未部署，可用统一脚本（已有房间配置不会被覆盖，中途会要求确认）：
 
 ```bash
-sudo install -d -m 755 /var/www/html/.well-known/acme-challenge
+sudo TRUST_PROXY=nginx SECURE_COOKIE=1 bash install.sh attach
 ```
 
-先写入一个只用于 ACME 验证与 301 跳转的临时 80 站点（证书签发后再替换为完整模板）：
+- 安装 Nginx 与 acme.sh（示例用 root 安装到 `/root/.acme.sh`）：
 
 ```bash
-sudo tee /etc/nginx/conf.d/warno-acme.conf >/dev/null <<'EOF'
-server {
-    listen 80;
-    listen [::]:80;
-    server_name <YOUR_PUBLIC_IP>;
-
-    location ^~ /.well-known/acme-challenge/ {
-        root /var/www/html;
-        default_type "text/plain";
-        try_files $uri =404;
-    }
-    location / {
-        return 301 https://$host$request_uri;
-    }
-}
-EOF
-
-sudo nginx -t && sudo systemctl reload nginx
+sudo apt-get update
+sudo apt-get install -y nginx curl socat openssl
+curl -fsSL https://get.acme.sh | sudo sh -s email="<YOUR_EMAIL>"
+sudo /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
 ```
 
-> 请把上面 heredoc 中的 `<YOUR_PUBLIC_IP>` 替换为你的公网 IPv4（heredoc 用单引号 `'EOF'` 不会展开变量，需要你先手动替换后再执行，或先用编辑器写入文件）。
+> `<YOUR_EMAIL>` 必须换成你的真实邮箱占位替换；教程/仓库中不得保留任何真实邮箱。
 
-> **避坑提示（Debian `nginx-light` 默认站点冲突）**：Debian 的 `nginx-light` 默认会同时加载 `/etc/nginx/conf.d/*.conf` 与 `/etc/nginx/sites-enabled/*`。动手前先检查 `ls -la /etc/nginx/sites-enabled/`，如存在占着 `default_server` 的旧站点（如 `default`），请先备份移除或确认不冲突，防止 ACME HTTP-01 验证撞到默认页报 `reader size limit exceeded`。
+## 2. 先用 80 端口签发 IP 证书（shortlived EC-384，3 天）
 
-## 2. 安装 acme.sh
-
-使用 root 安装（安装到 `/root/.acme.sh`）：
+创建 ACME webroot，并确保 80 端口暂时不被“整站跳转 HTTPS”或其他服务占用：
 
 ```bash
-curl -fsSL https://get.acme.sh | sudo sh -s email=<YOUR_EMAIL>
-sudo /root/.acme.sh/acme.sh --version
-```
+sudo mkdir -p /var/www/html/.well-known/acme-challenge
 
-如果已有旧版本，先升级到支持 `--cert-profile shortlived` 的版本（`--certificate-profile` 是等价别名）：
-
-```bash
-sudo /root/.acme.sh/acme.sh --upgrade
-```
-
-## 3. 签发 Let's Encrypt shortlived EC-384 公网 IP 证书
-
-```bash
 sudo /root/.acme.sh/acme.sh --issue \
-  --server letsencrypt \
+  -d <YOUR_PUBLIC_IP> \
+  --webroot /var/www/html \
   --cert-profile shortlived \
   --days 3 \
   --keylength ec-384 \
-  -d <YOUR_PUBLIC_IP> \
-  --webroot /var/www/html
+  --server letsencrypt
 ```
 
-说明：
-
-- `--server letsencrypt` 指定 Let's Encrypt；
-- `--cert-profile shortlived` + `--days 3`：IP 证书必须用 shortlived 配置，有效期约 160h，acme.sh 会在剩余约 3 天时安排续期（`--certificate-profile` 是等价别名，写法二选一即可）；
-- `--keylength ec-384`：EC-384；
-- 成功后会生成 `/root/.acme.sh/<YOUR_PUBLIC_IP>_ecc/` 目录。
-
-## 4. 部署证书文件并切换到完整 443 HTTPS 配置
-
-把证书安装到 `/etc/nginx/ssl/`（该目录已约定被本案例 Nginx 模板引用）：
+确认签发成功（检查证书有效期约 3 天、公钥为 EC P-384）：
 
 ```bash
-sudo install -d -m 750 /etc/nginx/ssl
+sudo /root/.acme.sh/acme.sh --list
+sudo openssl x509 -in /root/.acme.sh/<YOUR_PUBLIC_IP>_ecc/fullchain.cer -noout -dates -text | grep -E "Not Before|Not After|Public Key Algorithm|ASN1 OID"
+```
+
+## 3. 安装证书到 Nginx 目录
+
+```bash
+sudo mkdir -p /etc/nginx/ssl
 sudo /root/.acme.sh/acme.sh --install-cert -d <YOUR_PUBLIC_IP> --ecc \
   --fullchain-file /etc/nginx/ssl/warno-ip.fullchain.pem \
-  --key-file /etc/nginx/ssl/warno-ip.key \
-  --reloadcmd "systemctl reload nginx"
+  --key-file       /etc/nginx/ssl/warno-ip.key \
+  --reloadcmd      "systemctl reload nginx"
 sudo chmod 600 /etc/nginx/ssl/warno-ip.key
-sudo chmod 644 /etc/nginx/ssl/warno-ip.fullchain.pem
 ```
 
-确认 Web 已按 HTTPS 场景安装（`TRUST_PROXY=nginx`、`SECURE_COOKIE=1` 为 `install_web.sh` 默认值；如果你之前用了别的值，重新执行一次即可，已有 `config.json` 与 `data/` 不会被覆盖）：
+`install-cert` 会写入续期配置，之后 acme.sh 每次续期成功都会自动执行 `reloadcmd`。
+
+## 4. 配置 Nginx 并校验
 
 ```bash
-sudo bash web/install_web.sh --yes
-```
-
-替换临时配置为完整模板，并替换占位符：
-
-```bash
-sudo rm -f /etc/nginx/conf.d/warno-acme.conf
 sudo cp deploy/examples/01-no-domain-ip-https/nginx-warno-https-ip.conf.example /etc/nginx/conf.d/warno.conf
-# 替换 <YOUR_PUBLIC_IP>（请确认替换成你的公网 IPv4）
-sudo sed -i 's/<YOUR_PUBLIC_IP>/你的公网IPv4/g' /etc/nginx/conf.d/warno.conf
+# 用编辑器打开 /etc/nginx/conf.d/warno.conf，把全部 <YOUR_PUBLIC_IP> 替换成你的公网 IPv4，
+# 核对证书路径 /etc/nginx/ssl/warno-ip.fullchain.pem 与 key 后加载：
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
-模板要点：
+> `203.0.113.10` 只是文档示例地址，不要把它写进真实配置。
 
-- 80 端口只保留 `/.well-known/acme-challenge/`，其余请求全部 `301` 到 HTTPS；
-- 443 端口启用 TLS 1.2/1.3 与 HTTP/2；
-- HSTS `max-age=604800`；
-- `/images/`、`/assets/` 走磁盘 `alias` 零拷贝直出，不经过 Python 后端；
-- `/api/events` SSE 关闭代理缓冲；
-- 登录与改密接口按来源 IP 限流 `5r/m`（`burst=5 nodelay`，超限返回 429）；
-- 隐藏文件（如 `.git`、`.env`）直接 `444` 断开。
+> 模板说明：仅 `/images/` 由 Nginx 磁盘零拷贝直出（`/opt/warno-web` 需 `0751`）；
+> `/`、`/index.html`、`/assets/` 与 `/api/` 全部反代给 `warno-web`（Rust 2.0 前端已内嵌
+> 二进制，磁盘上没有 `web/static`）。`/` 与 `/index.html` 已 `proxy_cache off`，由
+> `warno-web` 输出 `Cache-Control: no-store, no-cache, must-revalidate`，避免升级后看到旧页面。
 
-## 5. 安装 12h 自动续期 timer
+## 5. 每 12 小时自动续期（3 天短证书必须）
+
+本案例目录附带续期检查脚本/定时器示例（若为 systemd timer，请把示例中的
+`<YOUR_PUBLIC_IP>` 或邮箱占位替换后复制到 `/etc/systemd/system/`）。也可以直接用 cron：
 
 ```bash
-sudo cp deploy/examples/01-no-domain-ip-https/warno-cert-check.sh /usr/local/sbin/warno-cert-check.sh
-sudo chmod 755 /usr/local/sbin/warno-cert-check.sh
-# 替换脚本中的 YOUR_PUBLIC_IP 占位符（或稍后用 systemd Environment 设置 WARNO_CERT_DOMAIN）
-sudo sed -i 's/YOUR_PUBLIC_IP/你的公网IPv4/g' /usr/local/sbin/warno-cert-check.sh
-
-sudo cp deploy/examples/01-no-domain-ip-https/warno-cert-check.service /etc/systemd/system/warno-cert-check.service
-sudo cp deploy/examples/01-no-domain-ip-https/warno-cert-check.timer /etc/systemd/system/warno-cert-check.timer
-sudo systemctl daemon-reload
-sudo systemctl enable --now warno-cert-check.timer
-
-# 查看下一次触发时间
-systemctl list-timers --all | grep warno-cert-check
-# 立即手动跑一次验收（证书还充足时应输出“跳过续期”并返回 0）
-sudo systemctl start warno-cert-check.service
-sudo journalctl -u warno-cert-check.service -n 30 --no-pager
+sudo crontab -l 2>/dev/null | { cat; echo "0 */12 * * * /root/.acme.sh/acme.sh --cron --home /root/.acme.sh >/dev/null 2>&1"; } | sudo crontab -
 ```
 
-脚本逻辑：读取 `/etc/nginx/ssl/warno-ip.fullchain.pem`（若不存在则回退到 acme.sh 目录的 `fullchain.cer`），用 `openssl x509 -noout -enddate` 计算剩余小时数；剩余 `< 72h` 时执行 `acme.sh --cron --force`，随后执行 `nginx -t && systemctl reload nginx`。Timer 每 12 小时（00:15 / 12:15，带最多 300 秒随机延迟）触发一次。
+- 12 小时一轮，acme.sh 会自动判断剩余有效期；`shortlived` 剩余 < 72 小时即触发续期。
+- 续期成功后自动 `systemctl reload nginx`。
+- 建议在控制台 `warno doctor` 与外部监控中同时观察证书到期时间。
 
-## 6. 公网严格 CA 验收命令（不要加 `-k`）
-
-以下命令应能通过系统 CA 校验并返回 HTTP/2 与 200：
+## 6. 验收（严格 TLS 校验）
 
 ```bash
-# 1) 健康检查（严格校验证书与主机名/IP SAN）
+# 1) HTTP 自动跳转 HTTPS（80 上 ACME 路径除外）
+curl -sSI http://<YOUR_PUBLIC_IP>/ | head -n 5
+
+# 2) 严格校验证书链与主机名（不要加 -k）
+curl -fsS --tlsv1.2 https://<YOUR_PUBLIC_IP>/ | head -n 5
 curl -fsS https://<YOUR_PUBLIC_IP>/api/health
 
-# 2) 查看 HTTP 状态码、HTTP 版本与 TLS 校验结果（0 表示校验通过）
-curl -sS -o /dev/null -w 'http_code=%{http_code} http_version=%{http_version} ssl_verify=%{ssl_verify_result}\n' \
-  https://<YOUR_PUBLIC_IP>/api/health
+# 3) 查看实际下发的证书与到期时间
+openssl s_client -connect <YOUR_PUBLIC_IP>:443 -servername <YOUR_PUBLIC_IP> </dev/null 2>/dev/null \
+  | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
 
-# 3) 查看响应头中的 HTTP/2 与 HSTS
-curl -fsSI --http2 https://<YOUR_PUBLIC_IP>/ | sed -n '1,20p'
+# 4) 图片零拷贝直出与权限
+curl -sSI https://<YOUR_PUBLIC_IP>/images/ | head -n 5
+sudo stat -c '%a %U:%G %n' /opt/warno-web /opt/warno-web/web/images /opt/warno-web/data /opt/warno-web/config.json
 
-# 4) 用系统 CA 严格验证证书链
-echo | openssl s_client -connect <YOUR_PUBLIC_IP>:443 -servername <YOUR_PUBLIC_IP> \
-  -verify_return_error -CAfile /etc/ssl/certs/ca-certificates.crt 2>/dev/null \
-  | openssl x509 -noout -issuer -subject -dates -ext subjectAltName
-
-# 5) HTTP 应 301 跳转到 HTTPS
-curl -sSI http://<YOUR_PUBLIC_IP>/ | sed -n '1,5p'
-
-# 6) SSE 不应被 Nginx 缓冲（查看响应头，且应保持长连接）
-curl -sSI --max-time 3 https://<YOUR_PUBLIC_IP>/api/events | sed -n '1,15p'
+# 5) 服务体检
+sudo /usr/local/bin/warno doctor
 ```
 
-预期：`ssl_verify=0`、`http_version=2`、证书 Issuer 为 Let's Encrypt、`subjectAltName` 包含 `IP Address:<YOUR_PUBLIC_IP>`、`notAfter` 在未来约 6-7 天内，`warno-cert-check.timer` 处于 active 状态。
+预期：首页/API 返回 200，`/images/` 返回 404 或目录禁止（不应能列目录），
+`/opt/warno-web` 为 `751`，`data` 为 `700`，`config.json` 为 `600`。
 
-## 7. 故障排查
+## 7. 常见问题
 
-- `acme.sh --issue` 报 80 端口验证失败：确认云安全组/UFW 放行 80、Nginx 正在监听 80、`http://<YOUR_PUBLIC_IP>/.well-known/acme-challenge/test` 能命中 404（而不是被 301 或跳转到别处）。
-- `nginx -t` 报证书文件不存在：确认已执行 `--install-cert` 且路径与模板一致。
-- 浏览器能打开但登录后立刻掉登录：确认是通过 `https://` 访问，且服务单元带 `--secure-cookie`（`SECURE_COOKIE=1`）；用 HTTP 访问时 Secure Cookie 不会被发送。
-- 续期失败：先手动执行 `sudo /usr/local/sbin/warno-cert-check.sh` 看输出；shortlived 证书重新签发有频率限制，若返回“尚未到续期窗口”，等待下一个 12h 周期即可，不要反复手动强制签发。
+- **证书签发失败**：确认 80 端口公网可达、`/var/www/html/.well-known/acme-challenge/`
+  可被外部访问；如果已有 Nginx 站点占用了 80，请先让 `/.well-known/` 指向该 webroot。
+- **浏览器提示不安全**：IP 证书必须用严格校验测试（不要 `curl -k`）；确认系统时间正确、
+  已放行 443，且证书包含当前公网 IP 的 SAN。
+- **续期没生效**：检查 `acme.sh --list` 的 Next Renew Time、cron 是否在跑、`reloadcmd` 是否
+  成功；`shortlived` 证书生命周期短，务必保证 12 小时检查一次。
+- **升级后看到旧页面**：确认 Nginx 使用的是本案例最新模板（无 `root .../web/static`，
+  `/` 与 `/index.html` 是 `proxy_pass` 且 `proxy_cache off`）。
+- **登录无限 401/429**：检查 Nginx 是否用 `X-Forwarded-For` 还原真实 IP，以及 `warno-web`
+  是否以 `TRUST_PROXY=nginx` 运行。

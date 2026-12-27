@@ -1,142 +1,123 @@
-# 案例 B：域名 + Certbot HTTPS
+# 案例 B：域名 + Certbot HTTPS（最标准方案）
 
-适用：已有域名，且域名的 A/AAAA 记录指向服务器公网 IP；服务器可开放入站 `80/tcp` 与 `443/tcp`。
+适合有域名、希望使用浏览器绿锁的服务器。Certbot 90 天证书自动续期，Nginx 模板见
+[nginx-warno-domain.conf.example](nginx-warno-domain.conf.example)。
 
-特点：使用 Certbot（Let's Encrypt）标准 90 天证书，自动续期；443 启用 HTTP/2 + TLS 1.2/1.3，`/images/` 与 `/assets/` 走 Nginx 磁盘零拷贝，Web 服务使用 `TRUST_PROXY=nginx` + `SECURE_COOKIE=1`（即 `--secure-cookie`）。
+> 把下面所有 `<YOUR_DOMAIN>`、`<YOUR_EMAIL>` 替换成你的值；示例 `warno.example.com`、
+> `203.0.113.10` 仅作占位。
 
-> 请把 `<YOUR_DOMAIN>`、`<YOUR_EMAIL>` 替换为真实值；不要把证书私钥或账号密码写入仓库。
+---
 
-## 0. 前置条件
+## 1. 前置条件
 
-1. 域名 DNS 已解析到本机公网 IP（先在本地验证）：
-
-   ```bash
-   dig +short <YOUR_DOMAIN> A
-   # 应输出你的服务器公网 IPv4
-   ```
-
-2. 云安全组与主机防火墙放行 `80/tcp`、`443/tcp`：
-
-   ```bash
-   sudo ufw allow 80/tcp
-   sudo ufw allow 443/tcp
-   sudo ufw status
-   ```
-
-3. 已部署三件套（至少 agent + web）。若尚未部署，先在仓库根目录执行 `sudo bash install.sh fresh` 或 `sudo bash install.sh attach`，按提示确认。
-
-4. 安装 Nginx 与 Certbot：
-
-   ```bash
-   sudo apt-get update
-   sudo apt-get install -y nginx certbot openssl curl
-   ```
-
-## 1. 准备 ACME webroot 与临时 80 站点
+- 域名 A/AAAA 记录已解析到本机（示例：`warno.example.com -> 203.0.113.10`）。
+- 安全组/防火墙放行 TCP **80、443**。
+- 已部署纯 Rust 2.0 控制台，`warno-web` 监听 `127.0.0.1:8765`。若尚未部署：
 
 ```bash
-sudo install -d -m 755 /var/www/html/.well-known/acme-challenge
+sudo TRUST_PROXY=nginx SECURE_COOKIE=1 bash install.sh attach
 ```
 
-写入临时 80 站点用于签发证书（签发完成后会替换为完整模板）：
+> `install.sh attach` 会先运行只读 `warno probe --full` 并反复确认，不会覆盖已有房间配置与
+> `config.json`。
+
+- 安装 Nginx 与 Certbot：
 
 ```bash
-sudo tee /etc/nginx/conf.d/warno-acme.conf >/dev/null <<'EOF'
-server {
-    listen 80;
-    listen [::]:80;
-    server_name <YOUR_DOMAIN>;
-
-    location ^~ /.well-known/acme-challenge/ {
-        root /var/www/html;
-        default_type "text/plain";
-        try_files $uri =404;
-    }
-    location / {
-        return 301 https://$host$request_uri;
-    }
-}
-EOF
-
-sudo nginx -t && sudo systemctl reload nginx
+sudo apt-get update
+sudo apt-get install -y nginx certbot
+sudo mkdir -p /var/www/html/.well-known/acme-challenge
 ```
 
-## 2. 用 Certbot 签发 90 天证书
+## 2. 申请证书（webroot 模式，不中断现有站点）
 
 ```bash
-sudo certbot certonly \
-  --webroot -w /var/www/html \
+sudo certbot certonly --webroot \
+  -w /var/www/html \
   -d <YOUR_DOMAIN> \
   --email <YOUR_EMAIL> \
-  --agree-tos --no-eff-email \
-  --deploy-hook "systemctl reload nginx"
+  --agree-tos --no-eff-email
 ```
 
-说明：
+证书位置：
 
-- 证书保存在 `/etc/letsencrypt/live/<YOUR_DOMAIN>/`（`fullchain.pem` / `privkey.pem`）；
-- `--deploy-hook "systemctl reload nginx"` 会在续期成功后自动 reload Nginx（Debian 的 Certbot 包通常已带 `certbot.timer`，每日检查两次）；
-- 验证自动续期配置：
+- `/etc/letsencrypt/live/<YOUR_DOMAIN>/fullchain.pem`
+- `/etc/letsencrypt/live/<YOUR_DOMAIN>/privkey.pem`
 
-  ```bash
-  systemctl list-timers --all | grep certbot
-  sudo certbot renew --dry-run
-  ```
+> 若 80 尚未被 Nginx 占用，也可以让 certbot 临时起 standalone；但 webroot 更适合已有站点且
+> 不会打断 80 上的 ACME 路径。申请前请确保 `/.well-known/acme-challenge/` 可公网访问。
 
-## 3. 启用完整 Nginx HTTPS 模板
+## 3. 配置 Nginx
 
 ```bash
-sudo rm -f /etc/nginx/conf.d/warno-acme.conf
 sudo cp deploy/examples/02-domain-certbot-https/nginx-warno-domain.conf.example /etc/nginx/conf.d/warno.conf
-sudo sed -i 's/<YOUR_DOMAIN>/你的域名/g' /etc/nginx/conf.d/warno.conf
+# 用编辑器打开 /etc/nginx/conf.d/warno.conf，把全部 <YOUR_DOMAIN> 替换为真实域名
+# （例如你的域名，不要保留示例占位符），再检查证书路径后加载：
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
-模板特性：
+> 建议用编辑器手动替换并核对 `ssl_certificate` 与 `server_name`，避免批量替换误改路径。
+>
+> 模板说明：Rust 2.0 前端（Vue 3）**已内嵌进 `warno` 二进制**，磁盘上不存在
+> `/opt/warno-web/web/static`。因此模板只保留 `/images/` 的磁盘零拷贝直出（`alias
+> /opt/warno-web/web/images/;`，`/opt/warno-web` 权限 `0751`），并把 `/`、`/index.html` 与
+> `/api/` 全部 `proxy_pass` 到 `127.0.0.1:8765`；`/` 与 `/index.html` 已 `proxy_cache off`，
+> 由 `warno-web` 统一发 `Cache-Control: no-store, no-cache, must-revalidate` 与哈希资源
+> `immutable`，避免升级后 Nginx 缓出旧页面。
 
-- 80 仅保留 `/.well-known/acme-challenge/`，其余 `301` 到 HTTPS；
-- 443：TLS 1.2/1.3 + HTTP/2 + HSTS `max-age=604800`；
-- `/images/` 与 `/assets/` 使用 `alias` 磁盘零拷贝直出；
-- `/api/events` 关闭代理缓冲（SSE）；
-- 登录/改密按 IP 限流 `5r/m`；
-- 隐藏文件 `444` 断开。
+## 4. 自动续期
 
-## 4. 确认 Web 的 `--secure-cookie` 生效
-
-`web/install_web.sh` 默认 `TRUST_PROXY=nginx`、`SECURE_COOKIE=1`。如果你之前改过默认值，重新执行一次即可（已有 `config.json` 与 `data/` 不会被覆盖）：
+Certbot 的 systemd timer 通常已自带：
 
 ```bash
-sudo TRUST_PROXY=nginx SECURE_COOKIE=1 bash web/install_web.sh --yes
-# 确认 systemd 单元里带 --secure-cookie 与 --trust-proxy nginx
-systemctl cat warno-web | sed -n '1,40p'
-curl -fsS http://127.0.0.1:8765/api/health
+systemctl list-timers 'certbot*'
+sudo systemctl enable --now certbot.timer
 ```
 
-> `--secure-cookie` 生效后，浏览器必须通过 `https://<YOUR_DOMAIN>` 访问，HTTP 明文访问时浏览器不会发送 Secure Cookie；这是预期安全行为。
-
-## 5. 公网验收
+如未配置 reload 钩子，添加 deploy hook，续期后自动重载 Nginx：
 
 ```bash
-# 严格 CA 校验（不要加 -k）
+sudo tee /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh >/dev/null <<'EOF'
+#!/bin/sh
+systemctl reload nginx
+EOF
+sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+
+# 演练续期（不真正申请新证书）
+sudo certbot renew --dry-run
+```
+
+## 5. 验收
+
+```bash
+# HTTP -> HTTPS 跳转（ACME 路径除外）
+curl -sSI http://<YOUR_DOMAIN>/ | head -n 5
+
+# 严格 TLS 校验
+curl -fsS https://<YOUR_DOMAIN>/ | head -n 5
 curl -fsS https://<YOUR_DOMAIN>/api/health
-curl -sS -o /dev/null -w 'http_code=%{http_code} http_version=%{http_version} ssl_verify=%{ssl_verify_result}\n' \
-  https://<YOUR_DOMAIN>/api/health
-curl -fsSI --http2 https://<YOUR_DOMAIN>/ | sed -n '1,20p'
 
-# 证书信息
-echo | openssl s_client -connect <YOUR_DOMAIN>:443 -servername <YOUR_DOMAIN> \
-  -verify_return_error -CAfile /etc/ssl/certs/ca-certificates.crt 2>/dev/null \
-  | openssl x509 -noout -issuer -subject -dates -ext subjectAltName
+# 证书链、到期时间与 SAN
+openssl s_client -connect <YOUR_DOMAIN>:443 -servername <YOUR_DOMAIN> </dev/null 2>/dev/null \
+  | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
 
-# HTTP 应 301 到 HTTPS
-curl -sSI http://<YOUR_DOMAIN>/ | sed -n '1,5p'
+# 图片直出与权限
+curl -sSI https://<YOUR_DOMAIN>/images/ | head -n 5
+sudo stat -c '%a %U:%G %n' /opt/warno-web /opt/warno-web/web/images /opt/warno-web/data /opt/warno-web/config.json
+
+# 服务体检
+sudo /usr/local/bin/warno doctor
 ```
 
-预期：`ssl_verify=0`、`http_version=2`、证书 Issuer 为 Let's Encrypt、有效期约 90 天，Certbot timer 处于 active 状态。
+## 6. 常见问题
 
-## 6. 故障排查
-
-- 签发失败：确认域名解析已生效、80 端口公网可达、Nginx 正在监听 80，且 webroot 目录对 `www-data` 可读。
-- 续期后 Nginx 仍返回旧证书：检查 `/etc/letsencrypt/renewal-hooks/deploy/` 或重新执行带 `--deploy-hook` 的续期配置；也可以手动 `sudo systemctl reload nginx`。
-- 登录后掉线：确认使用 HTTPS 访问，且 `systemctl cat warno-web` 中有 `--secure-cookie`。
-- 登录接口返回 429：触发 `5r/m` 限流，稍等后再试；不要通过调大限流来掩盖异常登录尝试。
+- **certbot 验证失败**：确认域名已解析到本机、80 端口公网可达、安全组放行；检查
+  `/var/www/html/.well-known/acme-challenge/` 是否被 Nginx 的跳转规则抢先拦截（模板已用
+  `location ^~` 优先匹配 ACME）。
+- **首页 404**：检查是否误用了旧版模板中的 `root /opt/warno-web/web/static;`。Rust 2.0 前端
+  已内嵌，必须反代 `/` 到 `127.0.0.1:8765`。
+- **升级后看到旧界面/旧数据**：清理 Cloudflare/浏览器缓存并确认 Nginx 模板
+  `/`、`/index.html` 均为 `proxy_cache off`；控制台本身采用 `index.html` 禁缓存 + 切回强拉 +
+  新版界面智能自动刷新三重防旧缓存。
+- **登录后立即掉线**：设置 `TRUST_PROXY=nginx SECURE_COOKIE=1` 重新生成服务单元，确认
+  `X-Forwarded-Proto` 为 `https`。

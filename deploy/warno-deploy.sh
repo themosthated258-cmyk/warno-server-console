@@ -912,10 +912,10 @@ run_deploy() {
   say "================ 部署完成 ================"
   ok "房间配置目录：${BASE_DIR}/${NAME_PREFIX}N/settings"
   print_port_plan "$ssh_port"
-  say "下一步（直接使用本包内脚本，无需另装旧版看门狗/采集器）："
-  printf '  1) 采集器：sudo bash agent/install_agent.sh\n'
-  printf '  2) 只读体检：sudo python3 agent/probe_docker.py\n'
-  printf '  3) 看门狗：sudo bash watchdog/install_watchdog.sh\n'
+  say "下一步（请使用根目录 Rust 2.0 统一安装器 install.sh）："
+  printf '  1) 无损接入三件套（采集器/看门狗/网页控制台）：sudo bash install.sh attach\n'
+  printf '  2) 纯只读体检与 RCON 暴露排查：sudo /usr/local/bin/warno probe --full\n'
+  printf '  3) 一键全身检查：sudo bash install.sh doctor\n'
   printf '  提示：首次部署后请确认各房间 login.ini 已填入 Eugen 登录名与 dedicated_key。\n'
 }
 
@@ -1113,8 +1113,8 @@ run_check() {
   done
 
   say "================ 体检摘要：FAIL=${fails} WARN=${warns} ================"
-  if [ -f "${SCRIPT_DIR}/../agent/probe_docker.py" ]; then
-    info "如需检查 RCON 公网暴露面，请运行：sudo python3 agent/probe_docker.py"
+  if command -v warno >/dev/null 2>&1 || [ -x /usr/local/bin/warno ]; then
+    info "如需检查 RCON 公网暴露面，请运行：sudo /usr/local/bin/warno probe --full"
   fi
   if [ "$fails" -gt 0 ]; then
     return 1

@@ -1,34 +1,135 @@
 # WARNO Server Console 2.0（WARNO 服务器控制台）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/release-v2.2.0-blue.svg)](../../releases)
 
 面向多节点 / 多容器 **WARNO 专用服务器**的纯 Rust 单文件控制台、实时卡组保安与游戏数据一键解包套件。
 
-- **极致轻量（原生适配 1C1G）**：服务端编译为单个纯静态 Linux 二进制 `warno`（`x86_64-unknown-linux-musl` + `mimalloc` + 进程级禁用 2MB 透明大页 + 角色线程上限 + 心跳去噪增量推送），无 Python/Node 运行时依赖；托管 10 个真实游戏房间长稳运行时，`warno-agent` + `warno-web` + `warno-watchdog` 三件套真实物理内存（PSS）仅约 **50–65 MB**。
-- **现代前端内嵌与图床自动兜底**：Vue 3 + TypeScript + Tailwind CSS（Apple HIG 风格）直接编译并内嵌进 `warno` 单文件，零额外前端部署步骤；支持独立图床 CDN 与同源 Nginx 磁盘零拷贝直出，外链异常时前端自动无缝回退同源图床。
-- **数据解包与热更新流水线**：Windows 工具 `warno-tools.exe` 支持多核并发解包 Steam WARNO 游戏数据（地图、师团、单位属性、WebP 卡图与 9 大战术数值数据集），支持直推自建服务器或发布到公开静态数据仓库免重启热更。
+---
+
+## 30 秒极速上手（公开分发版 3 种用法）
+
+> 所有命令、教程与配置中的 IP、域名、邮箱、Token、密码均为占位符，请替换成你自己的值，
+> 切勿把真实凭据提交到公开仓库或聊天记录。
+
+### 方式 1：一行命令在线安装 / 接入 / 升级（Linux）
+
+已有 WARNO 房间、想无损接入三件套（先只读体检并人工确认，绝不覆盖任何房间配置）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/themosthated258-cmyk/warno-server-console/main/install.sh -o /tmp/warno-install.sh && sudo bash /tmp/warno-install.sh attach
+```
+
+远程从节点（仅装 `agent` + `watchdog`）或后续一键升级，直接把末尾换成 `node` / `upgrade` / `doctor`：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/themosthated258-cmyk/warno-server-console/main/install.sh -o /tmp/warno-install.sh && sudo bash /tmp/warno-install.sh upgrade
+```
+
+> 全新空机需要一并创建 WARNO 游戏房间容器（`fresh`）时，请直接用下方「方式 2」下载整合包解压后运行 `sudo bash install.sh fresh`（内含 `deploy/warno-deploy.sh` 与离线二进制）。
+
+- 全新空机用 `fresh`：一条龙完成开服、安装 `warno` 二进制、部署 `agent` / `watchdog` / `web`
+  三件套、初始化超管、可选开启凌晨 4 点自动安全升级，并跑 `doctor` 终检。
+- 已有老服用 `attach`：先强制执行只读 `warno probe --full` 体检，人工确认绝不覆盖任何房间配置，
+  再只补装三件套。
+- 远程从节点用 `node`：只装 `agent` + `watchdog`，并打印主控机 `config.json` 占位对接模板。
+- 所有写操作前都会强制交互确认；只想预览可加 `--dry-run`。
+
+### 方式 2：下载 Release 群发 / 离线整合包
+
+到 [Releases](../../releases) 下载：
+
+- **Linux 群发/网盘整合包**：`warno-server-console-<TAG>-linux-x86_64.tar.gz`
+  内含 `warno` 二进制、`install.sh`、`README.md`、`LICENSE`、`deploy/` 全套脚本/教程/AI 提示词/
+  4 套案例与 `快速开始.txt`。解压后一行离线安装（脚本会自动探测同目录的 `./warno`）：
+
+  ```bash
+  tar -xzf warno-server-console-<TAG>-linux-x86_64.tar.gz
+  cd warno-server-console
+  sudo bash install.sh fresh
+  ```
+
+- **Windows 工具整合包**：`warno-tools-<TAG>-windows-x86_64.zip`
+  内含 `warno-tools.exe`、`tools/一键更新游戏数据.bat`、`tools/update_warno_data.ps1`、
+  `tools/generate_data_changelog.py`、`README.md` 与 `LICENSE`，用于在 Windows 上多核解包
+  Steam WARNO 游戏数据、转码 WebP 卡图并生成更新源。
+- 也可只下载两个独立单文件：`warno-linux-x86_64-musl` 与 `warno-tools-windows-x86_64.exe`。
+- 全部 4 个产物均附带 `SHA256SUMS.txt` 与 **SLSA Build Provenance** 溯源证明，可用
+  `sha256sum -c SHA256SUMS.txt` 与 `gh attestation verify <文件> -R <OWNER>/<REPO>` 验真。
+
+### 方式 3：交给 AI 助手一步步安全部署
+
+直接打开 [`deploy/AI一键部署提示词.md`](deploy/AI一键部署提示词.md)，把其中的“托管提示词模板”
+整段复制给任意 AI 助手。它被强制要求：**先只读全盘调查 → 汇报风险并逐项征询你的决定 →
+给出“改什么 / 绝不碰什么 / 怎么回滚”清单 → 每步确认后再执行**，严禁擅自改防火墙、SSHD、
+Fail2Ban 或覆盖任何已有房间配置。
 
 ---
+
+## 零打扰满血自动更新
+
+- **一键安全升级**：`sudo bash install.sh upgrade` 自动比对 GitHub Release 最新版本；版本已一致
+  时零写入零重启直接退出。有新版本则下载 `warno-linux-x86_64-musl` 与 `SHA256SUMS.txt` 强校验
+  SHA-256，验证新二进制 `--version` 可执行，备份旧二进制为 `/usr/local/bin/warno.bak-<时间戳>`，
+  用同分区临时文件 + `mv -f` **原子替换**（绝不直接覆盖运行中的文件）。
+- **只重启控制台，不碰游戏房**：仅检测并重启处于 `active` 的 `warno-agent` / `warno-watchdog` /
+  `warno-web`，随后最多等 10 秒逐个验证恢复 `active`，若 `warno-web` 在跑还验证
+  `/api/health` 返回 200。**绝不重启任何 Docker 游戏容器**。
+- **失败自动回滚**：任一服务 10 秒内未恢复或健康检查失败，立即还原 `.bak-<时间戳>`、重新拉起
+  原有服务、输出醒目红色告警并以退出码 1 结束；保留最近 5 份备份自动清理更早的。
+- **手动回滚**：`sudo bash install.sh rollback` 一键回滚至最近一次 `.bak-*` 并重启本机正在跑的
+  控制台服务。
+- **可选凌晨 4 点自动升级**：`sudo bash install.sh auto-upgrade enable` 开启
+  `warno-auto-upgrade.timer`（每天 `04:00`，带 0~30 分钟随机抖动，错过会补跑），由
+  `/usr/local/sbin/warno-install.sh upgrade --auto` 执行同样的强校验 + 原子替换 + 失败回滚流程；
+  关闭用 `disable`，查看用 `status`。
+- **超管新版提醒**：即使不开启自动升级，`warno-web` 也会每 24 小时巡检数据/程序更新并在发现
+  新版本时仅向超级管理员显示顶部提醒横幅，可一键安全升级或查看更新摘要。
+
+## 三重防旧缓存机制（管理员永不看旧界面/旧数据）
+
+1. **入口页禁缓存**：`warno-web` 对 `/` 与 `/index.html` 统一下发
+   `Cache-Control: no-store, no-cache, must-revalidate`；哈希资源使用 `immutable`。Nginx 示例
+   模板对 `/` 与 `/index.html` 额外 `proxy_cache off`，并彻底移除旧的 `root .../web/static`。
+2. **切回强拉**：页面切回/重新聚焦时主动强制校验并拉取最新入口与数据，避免标签页长期驻留旧版本。
+3. **新版界面智能自动刷新**：检测到新版本前端资源后自动提示并刷新到新界面，无需管理员手动清缓存。
+
+---
+
+## 核心特性
+
+- **极致轻量（原生适配 1C1G）**：服务端编译为单个纯静态 Linux 二进制 `warno`
+  （`x86_64-unknown-linux-musl` + `mimalloc` + 进程级禁用 2MB 透明大页 + 角色线程上限 +
+  心跳去噪增量推送），无 Python/Node 运行时依赖；托管 10 个真实游戏房间长稳运行时，
+  `warno-agent` + `warno-web` + `warno-watchdog` 三件套真实物理内存（PSS）仅约 **50–65 MB**。
+- **现代前端内嵌与图床自动兜底**：Vue 3 + TypeScript + Tailwind CSS（Apple HIG 风格）直接编译并
+  内嵌进 `warno` 单文件，零额外前端部署步骤；支持独立图床 CDN 与同源 Nginx 磁盘零拷贝直出，
+  外链异常时前端自动无缝回退同源图床。
+- **数据解包与热更新流水线**：Windows 工具 `warno-tools.exe` 支持多核并发解包 Steam WARNO
+  游戏数据（地图、师团、单位属性、WebP 卡图与 9 大战术数值数据集），支持直推自建服务器或发布到
+  公开静态数据仓库免重启热更。
+- **冷启动一键热更**：首次登录超管后台，在【系统管理 → 数据与程序更新】点一次
+  **【一键 SHA-256 增量热更】**，即可免重启拉齐全部 3,484 项官方中文译名、师徽与兵牌图。
 
 ## 组件一览
 
 | 产物 / 目录 | 平台 | 用途 |
 |---|---|---|
-| `warno`（`rust/crates/warno-cli`） | Linux (`x86_64-musl`) | 纯静态单文件，支持 `agent` / `web` / `watchdog` / `probe` / `doctor` / `setup` 子命令 |
+| `warno`（`rust/crates/warno-cli`） | Linux (`x86_64-musl`) | 纯静态单文件，支持 `agent` / `web` / `watchdog` / `probe` / `doctor` / `install-service` / `init-admin` / `setup` / `run` 子命令（升级与回滚由 `install.sh` 完成） |
 | `warno-tools.exe`（`rust/crates/warno-tools`） | Windows (`x86_64`) | 本地 WARNO 游戏数据解包、WebP 转码、战术数值导出、清单打包与热更推送工具 |
-| `web/frontend/` | Web SPA | Vue 3 + TypeScript 前端源码（构建至 `web/static/` 并内嵌于 `warno`） |
-| `tools/` | Windows / Python | 游戏大版本更新一键同步脚本与自动更新日志生成器 |
-| `deploy/` | Linux | systemd 单元模板、Nginx / Cloudflare Tunnel 实战部署示例与教程 |
+| `install.sh` | Linux | 纯 Rust 2.0 统一安装/升级/回滚/定时自动升级/体检入口（`fresh` / `attach` / `node` / `upgrade` / `rollback` / `auto-upgrade` / `doctor`） |
+| `web/frontend/` | Web SPA | Vue 3 + TypeScript 前端源码（构建后内嵌于 `warno` 二进制） |
+| `tools/` | Windows | 游戏大版本更新一键同步脚本与自动更新日志生成器 |
+| `deploy/` | Linux | 部署教程、AI 一键部署提示词、4 套 Web 入口实战案例与可选主机加固附录 |
 
----
+## 部署文档
 
-## 核心功能
-
-- **实时看板与名单自愈**：`warno-agent` 结合容器日志流与周期性 RCON 校验，实时同步在线玩家、阵营与房间状态，防止人数与阵营错乱。
-- **全功能房控与可视化卡组保安**：跨房搜索玩家、一键换图/轮换池、实时 RCON 参数与 `variables.ini` 永久配置双轨隔离、全自动黑名单卡组检测拦截、网页端可视化改卡。
-- **跨节点封禁协同与配置备份管理**：支持单房独立封禁、多节点跨服真并集同步（带 `dry_run` 预演对比、防单房解封“复活”排除项、无变更房间自动跳过与并发多房 RCON 实时踢封）；所有配置文件（`banned_clients.ini` / `variables.ini` / `maps.txt` / `admins.ini`）写入前自动归档至 `settings/backup/`（带时间、操作人、操作说明元数据索引），支持网页端可视化增删对比、一键回滚与清理。
-- **安全与权限体系**：SQLite WAL 持久化 + `scrypt` 密码哈希 + 细粒度 RBAC 权限与操作审计；`warno-web` 默认仅监听 `127.0.0.1:8765`，支持反向代理与 Cloudflare Tunnel 零端口暴露部署。
-- **云端数据热更新与自动巡检**：支持从静态数据 Feed 后台 16 并发 SHA-256 增量校验并流式直写盘热重载地图/单位/师团数据（实时进度条，无需重启游戏容器或 Web 服务）；后端每 24 小时自动巡检云端新版本并读取更新日志，发现更新时仅向超级管理员弹出顶部提醒横幅（支持一键热更、查看摘要或忽略本版本）。
+- 完整部署教程、热更指南与处女机避坑大全：[`deploy/部署教程.md`](deploy/部署教程.md)
+- 4 套实战 Web 入口案例（无域名 IP HTTPS / 域名 Certbot / Cloudflare Tunnel / SSH 隧道）：
+  [`deploy/examples/README.md`](deploy/examples/README.md)
+- 可直接复制给 AI 的分步征询部署提示词：[`deploy/AI一键部署提示词.md`](deploy/AI一键部署提示词.md)
+- 可选主机加固（Fail2Ban / SSHD / 日志封顶 / BBR / UFW）：
+  [`deploy/examples/APPENDIX-host-hardening-optional.md`](deploy/examples/APPENDIX-host-hardening-optional.md)
 
 ---
 
@@ -64,17 +165,12 @@ cargo build --release -p warno-tools
 
 ---
 
-## 部署文档
-
-- 完整部署教程与排障指南：[`deploy/部署教程.md`](deploy/部署教程.md)
-- 4 套实战 Web 入口案例（无域名 IP HTTPS / 域名 Certbot / Cloudflare Tunnel / SSH 隧道）：[`deploy/examples/README.md`](deploy/examples/README.md)
-
----
-
 ## 构建溯源与安全校验
 
-- GitHub Release 产物均由 GitHub Actions 公开流水线从本仓库源码直接编译，并附带 `SHA256SUMS.txt` 与 **SLSA Build Provenance** 溯源证明（可用 `gh attestation verify` 验真）。
-- `warno-tools-windows-x86_64.exe` 目前为未签名的独立开源构建，若遇杀毒软件启发式拦截，可按上方说明自行从源码 `cargo build --release -p warno-tools` 编译使用。
+- GitHub Release 产物均由 GitHub Actions 公开流水线从本仓库源码直接编译，并附带
+  `SHA256SUMS.txt` 与 **SLSA Build Provenance** 溯源证明（可用 `gh attestation verify` 验真）。
+- `warno-tools-windows-x86_64.exe` 目前为未签名的独立开源构建，若遇杀毒软件启发式拦截，
+  可按上方说明自行从源码 `cargo build --release -p warno-tools` 编译使用。
 
 ---
 

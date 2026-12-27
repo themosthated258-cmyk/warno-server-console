@@ -1,10 +1,13 @@
-# WARNO 控制器 2.0 — 案例 B：域名 + Certbot HTTPS
+# WARNO Server Console 2.0 — 案例 B：域名 + Certbot HTTPS
 # 放到 /etc/nginx/conf.d/warno.conf 前，请先把所有 <YOUR_DOMAIN> 替换为你的域名。
 # 依赖：
 #   - Certbot 证书：/etc/letsencrypt/live/<YOUR_DOMAIN>/fullchain.pem 与 privkey.pem
 #   - ACME webroot：/var/www/html/.well-known/acme-challenge/
-#   - web/install_web.sh：TRUST_PROXY=nginx、SECURE_COOKIE=1（默认）
-#   - 静态文件目录：/opt/warno-web/web/static、/opt/warno-web/web/images
+#   - 已用 install.sh（纯 Rust 2.0）部署：warno-web 监听 127.0.0.1:8765
+#     建议以 TRUST_PROXY=nginx SECURE_COOKIE=1 生成服务单元
+#   - 仅 /images/ 走磁盘零拷贝（/opt/warno-web 权限 0751）；
+#     Rust 2.0 前端已内嵌二进制，磁盘上没有 web/static，
+#     / 与 /index.html 必须反向代理给 warno-web，不能 root 到 static！
 
 limit_req_zone $binary_remote_addr zone=warno_login:10m rate=5r/m;
 
@@ -28,7 +31,7 @@ server {
     }
 }
 
-# 443：TLS 1.2/1.3 + HTTP/2 + 磁盘零拷贝静态资源 + SSE 关闭缓冲
+# 443：TLS 1.2/1.3 + HTTP/2 + /images/ 磁盘零拷贝 + 内嵌前端反代 + SSE 关闭缓冲
 server {
     listen 443 ssl http2;
     listen [::]:443 ssl http2;
@@ -51,27 +54,18 @@ server {
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
 
     client_max_body_size 64m;
-    root /opt/warno-web/web/static;
     index index.html;
 
     location ~ /\.(?!well-known) {
         return 444;
     }
 
-    # 磁盘零拷贝：图片
+    # 磁盘零拷贝：仅图片（/opt/warno-web 0751，www-data 可穿越但不可列目录）
     location /images/ {
         alias /opt/warno-web/web/images/;
         access_log off;
         add_header Cache-Control "public, max-age=31536000, immutable" always;
         add_header Access-Control-Allow-Origin "*" always;
-        try_files $uri =404;
-    }
-
-    # 磁盘零拷贝：前端构建资源
-    location /assets/ {
-        alias /opt/warno-web/web/static/assets/;
-        access_log off;
-        add_header Cache-Control "public, max-age=31536000, immutable" always;
         try_files $uri =404;
     }
 
@@ -117,12 +111,28 @@ server {
         proxy_send_timeout 120s;
     }
 
+    # 内嵌前端入口：关闭 Nginx 代理缓存，让 warno-web 输出
+    # Cache-Control: no-store, no-cache, must-revalidate，彻底避免升级后旧页面缓存
     location = /index.html {
-        add_header Cache-Control "no-cache" always;
-        try_files $uri =404;
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_cache off;
     }
 
+    # SPA 与哈希资源全部反代给 warno-web（前端已内嵌二进制，无 web/static 目录）
     location / {
-        try_files $uri $uri/ /index.html;
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_cache off;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
     }
 }
