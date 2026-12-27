@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   decideUiBuildAction,
+  formatDisplayVersion,
   isUserBusyEditing,
+  SEEN_WHATS_NEW_KEY,
   shouldShowAppUpdateBanner,
+  shouldShowWhatsNewModal,
+  whatsNewSignature,
 } from "./uiFreshness";
-import type { AppUpdateNotice } from "../types";
+import type { AppUpdateNotice, WhatsNewResponse } from "../types";
 
 function fakeDoc(opts: {
   tagName?: string;
@@ -119,5 +123,74 @@ describe("shouldShowAppUpdateBanner", () => {
     expect(shouldShowAppUpdateBanner(true, notice({ has_update: false }), "")).toBe(false);
     expect(shouldShowAppUpdateBanner(true, notice({ latest_version: "" }), "")).toBe(false);
     expect(shouldShowAppUpdateBanner(true, notice(), "v2.3.0")).toBe(false);
+  });
+});
+
+function whatsNew(overrides: Partial<WhatsNewResponse> = {}): WhatsNewResponse {
+  return {
+    ok: true,
+    app_version: "0.8.0-beta.1",
+    app_display_version: "0.8 Beta",
+    ui_build_id: "build-1",
+    release_name: "v0.8.0-beta.1",
+    release_notes: "notes",
+    release_url: "https://example.invalid/releases/v0.8.0-beta.1",
+    published_at: "2026-01-01T00:00:00Z",
+    data_version: "r217301",
+    data_headline: "new data",
+    data_changelog_markdown: "- change",
+    data_changelog_generated_at: null,
+    ...overrides,
+  };
+}
+
+describe("formatDisplayVersion", () => {
+  it("formats beta versions with and without a zero/missing patch", () => {
+    expect(formatDisplayVersion("0.8.0-beta.1")).toBe("0.8 Beta");
+    expect(formatDisplayVersion("v0.8-beta.1")).toBe("0.8 Beta");
+    expect(formatDisplayVersion("  V0.8.1-BETA.2  ")).toBe("0.8.1 Beta");
+  });
+
+  it("strips leading v and trims other versions", () => {
+    expect(formatDisplayVersion(" v1.2.3 ")).toBe("1.2.3");
+    expect(formatDisplayVersion("0.8.0")).toBe("0.8.0");
+    expect(formatDisplayVersion("")).toBe("");
+    expect(formatDisplayVersion(null)).toBe("");
+  });
+});
+
+describe("whatsNewSignature", () => {
+  it("joins app and data versions and returns empty for null", () => {
+    expect(whatsNewSignature(null)).toBe("");
+    expect(whatsNewSignature(whatsNew())).toBe("0.8.0-beta.1|r217301");
+    expect(whatsNewSignature(whatsNew({ app_version: "", data_version: "" }))).toBe("|");
+  });
+});
+
+describe("shouldShowWhatsNewModal", () => {
+  it("shows when info has unseen versions or content", () => {
+    expect(SEEN_WHATS_NEW_KEY).toBe("warno_seen_whats_new");
+    expect(shouldShowWhatsNewModal(whatsNew(), "")).toBe(true);
+    expect(shouldShowWhatsNewModal(whatsNew(), "0.8.0-beta.1|r217300")).toBe(true);
+    expect(shouldShowWhatsNewModal(whatsNew(), "0.7.0|r217301")).toBe(true);
+  });
+
+  it("hides for null, empty content, or already seen signature", () => {
+    expect(shouldShowWhatsNewModal(null, "")).toBe(false);
+    expect(shouldShowWhatsNewModal(whatsNew(), "0.8.0-beta.1|r217301")).toBe(false);
+    expect(
+      shouldShowWhatsNewModal(
+        whatsNew({
+          app_version: "",
+          app_display_version: "",
+          data_version: "",
+          release_name: "",
+          release_notes: "",
+          data_headline: "",
+          data_changelog_markdown: "",
+        }),
+        ""
+      )
+    ).toBe(false);
   });
 });

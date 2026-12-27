@@ -701,6 +701,8 @@ export interface AppUpdateNoticeResponse {
   poll_interval_secs: number;
   notice: AppUpdateNotice | null;
   self_upgrade_capable?: boolean;
+  app_display_version?: string;
+  self_force_upgrade_capable?: boolean;
 }
 
 export interface AppUpgradeNode {
@@ -711,6 +713,8 @@ export interface AppUpgradeNode {
   online: boolean;
   current_version: string;
   upgrade_capable: boolean;
+  display_version?: string;
+  force_upgrade_capable?: boolean;
   error?: string | null;
 }
 
@@ -720,6 +724,12 @@ export interface AppUpgradeNodesResponse {
   latest_version: string;
   has_update: boolean;
   nodes: AppUpgradeNode[];
+  app_display_version?: string;
+  latest_display_version?: string;
+  release_name?: string;
+  release_notes?: string;
+  release_url?: string;
+  published_at?: string;
 }
 
 export interface AppUpgradeNodeResult {
@@ -736,4 +746,29 @@ export interface AppUpgradeApplyResponse {
   self_triggered: boolean;
   results: AppUpgradeNodeResult[];
   error?: string | null;
+}
+
+export interface AppUpgradeLogResponse {
+  ok: boolean;
+  node?: string;
+  exists?: boolean;
+  updated_at?: string | null;
+  lines?: string[];
+  text?: string;
+  error?: string;
+}
+
+export interface WhatsNewResponse {
+  ok: boolean;
+  app_version: string;
+  app_display_version: string;
+  ui_build_id: string;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  published_at: string;
+  data_version: string;
+  data_headline: string;
+  data_changelog_markdown: string;
+  data_changelog_generated_at: string | null;
 }

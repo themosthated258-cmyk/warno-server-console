@@ -21,6 +21,7 @@ import { api } from "../api";
 import { useAppState } from "../composables/useAppState";
 import { formatBytes } from "../model";
 import { formatPollIntervalLabel } from "../utils/dataUpdateNotice";
+import { formatDisplayVersion } from "../utils/uiFreshness";
 import BackupManagerModal from "../components/BackupManagerModal.vue";
 import type {
   AuditLogItem,
@@ -886,7 +887,7 @@ onUnmounted(() => {
           <div>
             <h2 class="text-sm font-semibold text-[var(--ink)]">配置快照与一键回滚</h2>
             <p class="text-xs text-[var(--ink-2)] mt-0.5">
-              每次修改「卡组保安 / 地图轮换池 / 账号权限 / 永久配置 (variables.ini) / 封禁名单」前都会自动留存快照（每类保留最近 30 份）；「永久配置」回滚仅写回 variables.ini，「封禁名单」回滚仅写回 banned_clients.ini，均不自动重启房间（其余快照也绝不触碰 variables.ini）。
+              每次修改「卡组保安 / 地图轮换池 / 账号权限 / 永久配置 (variables.ini) / 封禁名单」前都会自动留存快照（每类保留最近 30 份，自动留存 7 天，过期自动清理）；「永久配置」回滚仅写回 variables.ini，「封禁名单」回滚仅写回 banned_clients.ini，均不自动重启房间（其余快照也绝不触碰 variables.ini）。
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-1.5">
@@ -1295,6 +1296,12 @@ onUnmounted(() => {
               <CloudDownload class="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
               <span class="font-semibold">当前版本</span>
               <span class="mono text-[11px] px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border)]">
+                {{ formatDisplayVersion(serverVersion || appUpdateNotice?.current_version) || serverVersion }}
+              </span>
+              <span
+                v-if="serverVersion"
+                class="mono text-[10px] text-[var(--ink-3)]"
+              >
                 {{ serverVersion }}
               </span>
               <span class="text-[var(--ink-2)]">· {{ appUpdateIntervalLabel }}</span>
@@ -1308,7 +1315,7 @@ onUnmounted(() => {
                 v-else-if="appUpdateNotice?.has_update"
                 class="font-medium text-[var(--accent-text)]"
               >
-                发现新版 {{ appUpdateNotice.latest_version }}
+                发现新版 {{ formatDisplayVersion(appUpdateNotice.latest_version) || appUpdateNotice.latest_version }}
               </span>
               <span v-else-if="appUpdateNotice" class="text-[var(--ok)] font-medium">
                 当前已是最新版
@@ -1324,7 +1331,7 @@ onUnmounted(() => {
               @click="openAppUpgradeModal()"
             >
               <CloudDownload class="w-3.5 h-3.5" />
-              <span>一键升级 / 节点版本管理</span>
+              <span>一键全量更新中心</span>
             </button>
             <button
               type="button"

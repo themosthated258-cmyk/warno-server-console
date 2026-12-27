@@ -12,7 +12,10 @@ import {
 import {
   decideUiBuildAction,
   isUserBusyEditing,
+  SEEN_WHATS_NEW_KEY,
   shouldShowAppUpdateBanner,
+  shouldShowWhatsNewModal,
+  whatsNewSignature,
 } from "../utils/uiFreshness";
 import type {
   AppUpdateNotice,
@@ -27,6 +30,7 @@ import type {
   RoomRconItem,
   UnitBrief,
   UserInfo,
+  WhatsNewResponse,
 } from "../types";
 
 export interface ToastItem {
@@ -175,6 +179,9 @@ const appUpdateNotice = ref<AppUpdateNotice | null>(null);
 const appUpdatePollSecs = ref<number>(86400);
 const dismissedAppVersion = ref<string>(readStoredDismissed(DISMISSED_APP_VERSION_KEY));
 const appUpgradeModalOpen = ref<boolean>(false);
+const whatsNewInfo = ref<WhatsNewResponse | null>(null);
+const whatsNewModalOpen = ref<boolean>(false);
+const seenWhatsNewSig = ref<string>(readStoredDismissed(SEEN_WHATS_NEW_KEY));
 
 const connMode = ref<"sse" | "reconnecting" | "poll" | "offline">("offline");
 const serverVersion = ref("0.2.0");
@@ -390,6 +397,49 @@ function closeAppUpgradeModal() {
   appUpgradeModalOpen.value = false;
 }
 
+async function refreshWhatsNew(autoOpen = false) {
+  if (authEnabled.value && !user.value) return;
+  try {
+    const res = await api.getWhatsNew();
+    if (!res) return;
+    whatsNewInfo.value = res;
+    if (!autoOpen) return;
+    if (
+      shouldShowWhatsNewModal(res, seenWhatsNewSig.value) &&
+      !appUpgradeModalOpen.value &&
+      !whatsNewModalOpen.value &&
+      !isUserBusyEditing(
+        !!confirmDialog.value,
+        typeof document !== "undefined" ? document : null
+      )
+    ) {
+      whatsNewModalOpen.value = true;
+    }
+  } catch {
+    // 更新公告属于非阻塞增强能力，网络异常静默忽略
+  }
+}
+
+function openWhatsNewModal() {
+  whatsNewModalOpen.value = true;
+  if (!whatsNewInfo.value) {
+    void refreshWhatsNew(false);
+  }
+}
+
+function dismissWhatsNewModal() {
+  const sig = whatsNewSignature(whatsNewInfo.value);
+  seenWhatsNewSig.value = sig;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(SEEN_WHATS_NEW_KEY, sig);
+    }
+  } catch {
+    // ignore
+  }
+  whatsNewModalOpen.value = false;
+}
+
 function can(perm: PermKey | "superadmin", room?: string): boolean {
   if (!authEnabled.value) {
     return perm === "view";
@@ -557,6 +607,8 @@ function resetSessionState() {
   dataSyncBannerJob.value = null;
   appUpdateNotice.value = null;
   appUpgradeModalOpen.value = false;
+  whatsNewInfo.value = null;
+  whatsNewModalOpen.value = false;
   state.value = {
     seq: 0,
     sites: {},
@@ -813,6 +865,7 @@ async function startSession() {
     void refreshDataUpdateNotice(false);
     void refreshAppUpdateNotice(false);
   }
+  void refreshWhatsNew(true);
 }
 
 async function bootstrap() {
@@ -899,6 +952,11 @@ export function useAppState() {
     appUpgradeModalOpen,
     openAppUpgradeModal,
     closeAppUpgradeModal,
+    whatsNewInfo,
+    whatsNewModalOpen,
+    refreshWhatsNew,
+    openWhatsNewModal,
+    dismissWhatsNewModal,
     connMode,
     serverVersion,
     lastHeartbeatAt,

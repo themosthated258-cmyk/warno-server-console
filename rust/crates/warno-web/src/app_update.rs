@@ -1,6 +1,6 @@
 //! 控制台程序新版自动巡检（GitHub Releases）与升级命令提示。
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
@@ -10,6 +10,9 @@ use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cmp::Ordering;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -34,6 +37,13 @@ pub fn is_loopback_agent_url(raw: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
+fn resolve_systemctl_bin() -> &'static str {
+    ["/usr/bin/systemctl", "/bin/systemctl"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+        .unwrap_or("systemctl")
+}
+
 pub fn local_upgrade_capable() -> bool {
     if std::env::var("WARNO_UPGRADE_TRIGGER_CMD")
         .map(|s| !s.trim().is_empty())
@@ -41,13 +51,100 @@ pub fn local_upgrade_capable() -> bool {
     {
         return true;
     }
-    [
-        "/etc/systemd/system/warno-upgrade.service",
-        "/usr/local/sbin/warno-install.sh",
-        "/etc/sudoers.d/warno-web-upgrade",
-    ]
-    .iter()
-    .all(|p| std::path::Path::new(p).is_file())
+    if !std::path::Path::new("/etc/systemd/system/warno-upgrade.service").is_file()
+        || !std::path::Path::new("/usr/local/sbin/warno-install.sh").is_file()
+    {
+        return false;
+    }
+    let systemctl = resolve_systemctl_bin();
+    std::process::Command::new("sudo")
+        .args([
+            "-n",
+            "-l",
+            systemctl,
+            "start",
+            "--no-block",
+            "warno-upgrade.service",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn local_force_upgrade_capable() -> bool {
+    if std::env::var("WARNO_UPGRADE_TRIGGER_CMD")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if !std::path::Path::new("/etc/systemd/system/warno-upgrade-force.service").is_file()
+        || !std::path::Path::new("/usr/local/sbin/warno-install.sh").is_file()
+    {
+        return false;
+    }
+    let systemctl = resolve_systemctl_bin();
+    std::process::Command::new("sudo")
+        .args([
+            "-n",
+            "-l",
+            systemctl,
+            "start",
+            "--no-block",
+            "warno-upgrade-force.service",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+const UPGRADE_LOG_TAIL_BYTES: u64 = 128 * 1024;
+
+pub fn read_local_upgrade_log(max_lines: usize) -> Value {
+    let max_lines = max_lines.clamp(20, 200);
+    let path = std::env::var("WARNO_UPGRADE_LOG_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/var/log/warno-upgrade.log".to_string());
+    let p = std::path::Path::new(&path);
+    if !p.is_file() {
+        return serde_json::json!({
+            "ok": true,
+            "exists": false,
+            "updated_at": Value::Null,
+            "lines": [],
+            "text": "尚无升级日志记录"
+        });
+    }
+    let updated_at = std::fs::metadata(p)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
+    let mut bytes = Vec::new();
+    if let Ok(mut f) = File::open(p) {
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let start = len.saturating_sub(UPGRADE_LOG_TAIL_BYTES);
+        if f.seek(SeekFrom::Start(start)).is_ok() {
+            let _ = f.read_to_end(&mut bytes);
+        }
+    }
+    let content = String::from_utf8_lossy(&bytes);
+    let all_lines: Vec<String> = content.lines().map(ToString::to_string).collect();
+    let skip = all_lines.len().saturating_sub(max_lines);
+    let lines: Vec<String> = all_lines.into_iter().skip(skip).collect();
+    let text = lines.join("\n");
+    serde_json::json!({
+        "ok": true,
+        "exists": true,
+        "updated_at": updated_at,
+        "lines": lines,
+        "text": text,
+    })
 }
 
 const APP_UPDATE_REQUEST_TIMEOUT_SECS: u64 = 15;
@@ -81,13 +178,67 @@ fn truncate_utf8(mut text: String, max_bytes: usize) -> String {
     text
 }
 
-fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreIdent {
+    Numeric(u64),
+    Alpha(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Alpha(a), Self::Alpha(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::Alpha(_)) => Ordering::Less,
+            (Self::Alpha(_), Self::Numeric(_)) => Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<Vec<PreIdent>>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver(raw: &str) -> Option<SemVer> {
     let trimmed = raw.trim();
     let without_prefix = trimmed
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    let core = without_prefix.split(['-', '+']).next().unwrap_or("").trim();
+    let without_build = without_prefix.split('+').next().unwrap_or("");
+    let (core, pre_raw) = match without_build.split_once('-') {
+        Some((core, pre)) => (core.trim(), Some(pre.trim())),
+        None => (without_build.trim(), None),
+    };
     if core.is_empty() {
         return None;
     }
@@ -104,7 +255,32 @@ fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    let pre = match pre_raw {
+        None => None,
+        Some(raw_pre) => {
+            if raw_pre.is_empty() {
+                return None;
+            }
+            let mut idents = Vec::new();
+            for part in raw_pre.split('.') {
+                if part.is_empty() || !part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                    return None;
+                }
+                if part.chars().all(|c| c.is_ascii_digit()) {
+                    idents.push(PreIdent::Numeric(part.parse::<u64>().ok()?));
+                } else {
+                    idents.push(PreIdent::Alpha(part.to_ascii_lowercase()));
+                }
+            }
+            Some(idents)
+        }
+    };
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
 }
 
 pub fn is_newer_semver(current: &str, latest: &str) -> bool {
@@ -112,6 +288,29 @@ pub fn is_newer_semver(current: &str, latest: &str) -> bool {
         return false;
     };
     lat > cur
+}
+
+pub fn format_display_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let clean = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+        .trim();
+    if let Some((core, pre)) = clean.split_once('-')
+        && pre.to_ascii_lowercase().starts_with("beta")
+        && let Some(ver) = parse_semver(core)
+    {
+        let core_parts = core.split('.').count();
+        if (2..=3).contains(&core_parts) {
+            return if ver.patch == 0 {
+                format!("{}.{} Beta", ver.major, ver.minor)
+            } else {
+                format!("{}.{}.{} Beta", ver.major, ver.minor, ver.patch)
+            };
+        }
+    }
+    clean.to_string()
 }
 
 pub fn parse_github_release_json(
@@ -340,8 +539,13 @@ impl AppUpdateManager {
         }
     }
 
-    pub async fn trigger_local_upgrade(&self) -> Result<(), String> {
-        if !local_upgrade_capable() {
+    pub async fn trigger_local_upgrade(&self, force: bool) -> Result<(), String> {
+        if force && !local_force_upgrade_capable() {
+            return Err(
+                "本机尚未激活强制重装能力，请先安装并启用 warno-upgrade-force.service（sudo bash /usr/local/sbin/warno-install.sh upgrade）".to_string(),
+            );
+        }
+        if !force && !local_upgrade_capable() {
             return Err(
                 "本机尚未激活一键升级能力，请先在服务器终端执行一次升级脚本以安装升级服务（sudo bash /usr/local/sbin/warno-install.sh upgrade）".to_string(),
             );
@@ -369,18 +573,14 @@ impl AppUpdateManager {
             }
             return Ok(());
         }
-        let systemctl = ["/usr/bin/systemctl", "/bin/systemctl"]
-            .into_iter()
-            .find(|p| std::path::Path::new(p).is_file())
-            .unwrap_or("systemctl");
+        let systemctl = resolve_systemctl_bin();
+        let unit = if force {
+            "warno-upgrade-force.service"
+        } else {
+            "warno-upgrade.service"
+        };
         let output = tokio::process::Command::new("sudo")
-            .args([
-                "-n",
-                systemctl,
-                "start",
-                "--no-block",
-                "warno-upgrade.service",
-            ])
+            .args(["-n", systemctl, "start", "--no-block", unit])
             .output()
             .await
             .map_err(|e| format!("执行 sudo 拉起升级服务失败: {e}"))?;
@@ -393,7 +593,12 @@ impl AppUpdateManager {
                 stdout.trim().to_string()
             };
             return Err(format!(
-                "无法拉起本机升级服务（退出码 {:?}）：{}。请确认 sudoers 规则 /etc/sudoers.d/warno-web-upgrade 已生效，或在服务器终端手动执行 sudo bash /usr/local/sbin/warno-install.sh upgrade",
+                "无法拉起本机{}（退出码 {:?}）：{}。请确认 sudoers 规则 /etc/sudoers.d/warno-web-upgrade 已生效，或在服务器终端手动执行 sudo bash /usr/local/sbin/warno-install.sh upgrade",
+                if force {
+                    "强制重装服务"
+                } else {
+                    "升级服务"
+                },
                 output.status.code(),
                 if detail.is_empty() {
                     "无输出"
@@ -455,7 +660,8 @@ impl AppUpdateManager {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_UPGRADE_COMMAND, is_loopback_agent_url, is_newer_semver, parse_github_release_json,
+        DEFAULT_UPGRADE_COMMAND, format_display_version, is_loopback_agent_url, is_newer_semver,
+        parse_github_release_json, read_local_upgrade_log,
     };
     use serde_json::json;
 
@@ -479,6 +685,78 @@ mod tests {
         assert!(!is_newer_semver("v1.2.3", "1.2"));
         assert!(!is_newer_semver("not-a-version", "2.0.0"));
         assert!(!is_newer_semver("1.2.3", "bad"));
+    }
+
+    #[test]
+    fn semver_compare_supports_prerelease_beta_ordering() {
+        assert!(is_newer_semver("0.8.0-beta.1", "0.8.0-beta.2"));
+        assert!(is_newer_semver("0.8.0-beta.2", "0.8.0-beta.10"));
+        assert!(is_newer_semver("0.8.0-beta.10", "0.8.0"));
+        assert!(is_newer_semver("0.8.0", "0.8.1-beta.1"));
+        assert!(is_newer_semver("0.8.0-beta.2", "v0.8.0-beta.10"));
+        assert!(!is_newer_semver("v0.8-beta.1", "0.8.0-beta.1"));
+        assert!(!is_newer_semver("0.8.0-beta.1", "v0.8-beta.1"));
+        assert!(!is_newer_semver("0.8.0", "0.8.0-beta.2"));
+    }
+
+    #[test]
+    fn display_version_formats_beta_releases() {
+        assert_eq!(format_display_version("v0.8.0-beta.1"), "0.8 Beta");
+        assert_eq!(format_display_version("0.8.0-beta.2"), "0.8 Beta");
+        assert_eq!(format_display_version("v0.8-beta.1"), "0.8 Beta");
+        assert_eq!(format_display_version(" V0.8.0-BETA.3 "), "0.8 Beta");
+        assert_eq!(format_display_version("1.2.0-beta.1"), "1.2 Beta");
+        assert_eq!(format_display_version("v1.2.3-beta.1"), "1.2.3 Beta");
+        assert_eq!(format_display_version("v1.0.0"), "1.0.0");
+        assert_eq!(format_display_version(" 1.0.0 "), "1.0.0");
+    }
+
+    #[test]
+    fn read_local_upgrade_log_handles_missing_and_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-upgrade.log");
+        let existing = dir.path().join("warno-upgrade.log");
+
+        // SAFETY: 该环境变量仅由本测试读写，并在测试结束前恢复。
+        unsafe {
+            std::env::set_var("WARNO_UPGRADE_LOG_FILE", &missing);
+        }
+        let v_missing = read_local_upgrade_log(80);
+        assert_eq!(v_missing["ok"], true);
+        assert_eq!(v_missing["exists"], false);
+        assert_eq!(v_missing["lines"], json!([]));
+        assert_eq!(v_missing["text"], "尚无升级日志记录");
+
+        let mut content = String::new();
+        for i in 1..=120 {
+            content.push_str(&format!("line-{i}\n"));
+        }
+        std::fs::write(&existing, content).unwrap();
+        // SAFETY: 同上，仅本测试使用该环境变量。
+        unsafe {
+            std::env::set_var("WARNO_UPGRADE_LOG_FILE", &existing);
+        }
+        let v_existing = read_local_upgrade_log(20);
+        assert_eq!(v_existing["ok"], true);
+        assert_eq!(v_existing["exists"], true);
+        assert!(v_existing["updated_at"].as_str().is_some());
+        let lines = v_existing["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 20);
+        assert_eq!(lines[0], "line-101");
+        assert_eq!(lines[19], "line-120");
+        assert_eq!(
+            v_existing["text"],
+            lines
+                .iter()
+                .map(|x| x.as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+
+        // SAFETY: 恢复环境变量，避免影响同进程其他测试。
+        unsafe {
+            std::env::remove_var("WARNO_UPGRADE_LOG_FILE");
+        }
     }
 
     #[test]

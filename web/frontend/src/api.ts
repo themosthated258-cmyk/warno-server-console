@@ -1,5 +1,6 @@
 import type {
   AppUpgradeApplyResponse,
+  AppUpgradeLogResponse,
   AppUpgradeNodesResponse,
   AppUpdateNoticeResponse,
   AuditLogItem,
@@ -34,6 +35,7 @@ import type {
   TrafficSnapshot,
   UnitBrief,
   UserInfo,
+  WhatsNewResponse,
 } from "./types";
 
 export class ApiError extends Error {
@@ -565,9 +567,18 @@ export const api = {
 
   getAppUpgradeNodes: () => req<AppUpgradeNodesResponse>("/api/admin/app-update/nodes"),
 
-  applyAppUpgrade: (targets: string[]) =>
+  applyAppUpgrade: (targets: string[], opts?: { force?: boolean }) =>
     req<AppUpgradeApplyResponse>("/api/admin/app-update/apply", {
       method: "POST",
-      body: JSON.stringify({ targets }),
+      body: JSON.stringify({ targets, force: Boolean(opts?.force) }),
     }),
+
+  getAppUpgradeLogs: (node = "__self__", lines = 80) =>
+    req<AppUpgradeLogResponse>(
+      `/api/admin/app-update/logs?node=${encodeURIComponent(node)}&lines=${encodeURIComponent(
+        String(lines)
+      )}`
+    ),
+
+  getWhatsNew: () => req<WhatsNewResponse>("/api/whats-new"),
 };

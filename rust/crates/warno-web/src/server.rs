@@ -31,7 +31,8 @@ use warno_core::deck::{DeckCard, DeckEngine, category_label, coalition_label};
 
 use crate::agent_client::AgentError;
 use crate::app_update::{
-    APP_UPDATE_POLL_INTERVAL_SECS, AppUpdateManager, is_loopback_agent_url, local_upgrade_capable,
+    APP_UPDATE_POLL_INTERVAL_SECS, AppUpdateManager, format_display_version, is_loopback_agent_url,
+    local_force_upgrade_capable, local_upgrade_capable, read_local_upgrade_log,
 };
 use crate::avatars::SteamAvatarService;
 use crate::data_sync::DataSyncManager;
@@ -48,7 +49,7 @@ include!(concat!(env!("OUT_DIR"), "/embedded_static.rs"));
 
 pub const WEB_VERSION: &str = match option_env!("WARNO_RELEASE_VERSION") {
     Some(v) => v,
-    None => "2.3.0",
+    None => "0.8.0-beta.1",
 };
 pub const DEFAULT_DATA_FEED_URL: &str =
     "https://themosthated258-cmyk.github.io/warno-data/manifest.json";
@@ -1353,6 +1354,51 @@ async fn handle_api_get(
             };
             return json_resp(ctx, headers, user.as_ref(), 200, body, &[]);
         }
+        "/api/whats-new" => {
+            let (user, _) = match auth_check(ctx, headers, "view", None, true) {
+                Ok(v) => v,
+                Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+            };
+            let notice = ctx.app_update.notice_snapshot();
+            let release_name = notice
+                .as_ref()
+                .map(|n| n.release_name.clone())
+                .unwrap_or_default();
+            let release_notes = notice
+                .as_ref()
+                .map(|n| n.release_notes.clone())
+                .unwrap_or_default();
+            let release_url = notice
+                .as_ref()
+                .map(|n| n.release_url.clone())
+                .unwrap_or_default();
+            let published_at = notice
+                .as_ref()
+                .map(|n| n.published_at.clone())
+                .unwrap_or_default();
+            let changelog = ctx.sync.latest_changelog_snapshot();
+            return json_resp(
+                ctx,
+                headers,
+                user.as_ref(),
+                200,
+                json!({
+                    "ok": true,
+                    "app_version": WEB_VERSION,
+                    "app_display_version": format_display_version(WEB_VERSION),
+                    "ui_build_id": ctx.ui_build_id,
+                    "release_name": release_name,
+                    "release_notes": release_notes,
+                    "release_url": release_url,
+                    "published_at": published_at,
+                    "data_version": changelog.get("data_version").cloned().unwrap_or(Value::Null),
+                    "data_headline": changelog.get("headline").cloned().unwrap_or(Value::Null),
+                    "data_changelog_markdown": changelog.get("markdown").cloned().unwrap_or(Value::Null),
+                    "data_changelog_generated_at": changelog.get("generated_at").cloned().unwrap_or(Value::Null),
+                }),
+                &[],
+            );
+        }
         _ => {}
     }
 
@@ -1577,10 +1623,12 @@ async fn handle_api_get(
                     json!({
                         "ok": true,
                         "current_version": WEB_VERSION,
+                        "app_display_version": format_display_version(WEB_VERSION),
                         "ui_build_id": ctx.ui_build_id,
                         "poll_interval_secs": APP_UPDATE_POLL_INTERVAL_SECS,
                         "notice": notice,
                         "self_upgrade_capable": local_upgrade_capable(),
+                        "self_force_upgrade_capable": local_force_upgrade_capable(),
                     }),
                     &[],
                 );
@@ -1594,20 +1642,32 @@ async fn handle_api_get(
                     async move {
                         let loopback = is_loopback_agent_url(&base_url);
                         match client.health().await {
-                            Ok(h) => json!({
-                                "id": site_id,
-                                "name": site_id.clone(),
-                                "is_self": false,
-                                "shares_host_with_web": loopback,
-                                "online": true,
-                                "current_version": h.get("agent").and_then(Value::as_str).unwrap_or(""),
-                                "upgrade_capable": if loopback {
-                                    local_upgrade_capable()
-                                } else {
-                                    h.get("upgrade_capable").and_then(Value::as_bool).unwrap_or(false)
-                                },
-                                "error": Value::Null,
-                            }),
+                            Ok(h) => {
+                                let current_version = h
+                                    .get("agent")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                json!({
+                                    "id": site_id,
+                                    "name": site_id.clone(),
+                                    "is_self": false,
+                                    "shares_host_with_web": loopback,
+                                    "online": true,
+                                    "current_version": current_version,
+                                    "display_version": format_display_version(current_version),
+                                    "upgrade_capable": if loopback {
+                                        local_upgrade_capable()
+                                    } else {
+                                        h.get("upgrade_capable").and_then(Value::as_bool).unwrap_or(false)
+                                    },
+                                    "force_upgrade_capable": if loopback {
+                                        local_force_upgrade_capable()
+                                    } else {
+                                        h.get("force_upgrade_capable").and_then(Value::as_bool).unwrap_or(false)
+                                    },
+                                    "error": Value::Null,
+                                })
+                            }
                             Err(e) => json!({
                                 "id": site_id,
                                 "name": site_id.clone(),
@@ -1615,7 +1675,9 @@ async fn handle_api_get(
                                 "shares_host_with_web": loopback,
                                 "online": false,
                                 "current_version": "",
+                                "display_version": "",
                                 "upgrade_capable": if loopback { local_upgrade_capable() } else { false },
+                                "force_upgrade_capable": if loopback { local_force_upgrade_capable() } else { false },
                                 "error": e.to_string(),
                             }),
                         }
@@ -1624,12 +1686,14 @@ async fn handle_api_get(
                 .await;
                 let mut nodes = vec![json!({
                     "id": "__self__",
-                    "name": "本机主控面板（含同机采集器/看门狗）",
+                    "name": "本机主控面板",
                     "is_self": true,
                     "shares_host_with_web": true,
                     "online": true,
                     "current_version": WEB_VERSION,
+                    "display_version": format_display_version(WEB_VERSION),
                     "upgrade_capable": local_upgrade_capable(),
+                    "force_upgrade_capable": local_force_upgrade_capable(),
                     "error": Value::Null,
                 })];
                 nodes.extend(site_entries);
@@ -1640,6 +1704,24 @@ async fn handle_api_get(
                     .filter(|v| !v.is_empty())
                     .unwrap_or_else(|| WEB_VERSION.to_string());
                 let has_update = notice.as_ref().is_some_and(|n| n.has_update);
+                let app_display_version = format_display_version(WEB_VERSION);
+                let latest_display_version = format_display_version(&latest_version);
+                let release_name = notice
+                    .as_ref()
+                    .map(|n| n.release_name.clone())
+                    .unwrap_or_default();
+                let release_notes = notice
+                    .as_ref()
+                    .map(|n| n.release_notes.clone())
+                    .unwrap_or_default();
+                let release_url = notice
+                    .as_ref()
+                    .map(|n| n.release_url.clone())
+                    .unwrap_or_default();
+                let published_at = notice
+                    .as_ref()
+                    .map(|n| n.published_at.clone())
+                    .unwrap_or_default();
                 return json_resp(
                     ctx,
                     headers,
@@ -1648,12 +1730,74 @@ async fn handle_api_get(
                     json!({
                         "ok": true,
                         "current_version": WEB_VERSION,
+                        "app_display_version": app_display_version,
                         "latest_version": latest_version,
+                        "latest_display_version": latest_display_version,
+                        "release_name": release_name,
+                        "release_notes": release_notes,
+                        "release_url": release_url,
+                        "published_at": published_at,
                         "has_update": has_update,
                         "nodes": nodes,
                     }),
                     &[],
                 );
+            }
+            "/api/admin/app-update/logs" => {
+                let node = query
+                    .get("node")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("__self__")
+                    .to_string();
+                let lines = query
+                    .get("lines")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(80)
+                    .clamp(20, 200);
+                if node == "__self__" {
+                    let mut v = read_local_upgrade_log(lines);
+                    v["node"] = json!(node);
+                    return json_resp(ctx, headers, user.as_ref(), 200, v, &[]);
+                }
+                let site = ctx
+                    .store
+                    .sites_list
+                    .iter()
+                    .find(|s| s.site_id == node)
+                    .cloned();
+                let Some(site) = site else {
+                    return json_resp(
+                        ctx,
+                        headers,
+                        user.as_ref(),
+                        400,
+                        json!({ "ok": false, "node": node, "error": "未知节点" }),
+                        &[],
+                    );
+                };
+                if is_loopback_agent_url(&site.client.base_url) {
+                    let mut v = read_local_upgrade_log(lines);
+                    v["node"] = json!(node);
+                    return json_resp(ctx, headers, user.as_ref(), 200, v, &[]);
+                }
+                return match site.client.get_upgrade_log(lines).await {
+                    Ok(mut v) => {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("node".to_string(), json!(node));
+                        }
+                        json_resp(ctx, headers, user.as_ref(), 200, v, &[])
+                    }
+                    Err(e) => json_resp(
+                        ctx,
+                        headers,
+                        user.as_ref(),
+                        400,
+                        json!({ "ok": false, "node": node, "error": e.to_string() }),
+                        &[],
+                    ),
+                };
             }
             _ => {}
         }
@@ -2442,11 +2586,13 @@ async fn handle_api_post(
                         &[],
                     );
                 }
+                let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
                 struct NodeInfo {
                     site_id: String,
                     shares_host: bool,
                     online: bool,
                     upgrade_capable: bool,
+                    force_upgrade_capable: bool,
                 }
                 let sites = ctx.store.sites_list.clone();
                 let healths = futures_util::future::join_all(sites.iter().map(|site| {
@@ -2459,13 +2605,20 @@ async fn handle_api_post(
                     .zip(healths)
                     .map(|(site, health)| {
                         let loopback = is_loopback_agent_url(&site.client.base_url);
-                        let (online, upgrade_capable) = match health {
+                        let (online, upgrade_capable, force_upgrade_capable) = match health {
                             Some(h) => (
                                 true,
                                 if loopback {
                                     local_upgrade_capable()
                                 } else {
                                     h.get("upgrade_capable")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false)
+                                },
+                                if loopback {
+                                    local_force_upgrade_capable()
+                                } else {
+                                    h.get("force_upgrade_capable")
                                         .and_then(Value::as_bool)
                                         .unwrap_or(false)
                                 },
@@ -2477,6 +2630,11 @@ async fn handle_api_post(
                                 } else {
                                     false
                                 },
+                                if loopback {
+                                    local_force_upgrade_capable()
+                                } else {
+                                    false
+                                },
                             ),
                         };
                         NodeInfo {
@@ -2484,6 +2642,7 @@ async fn handle_api_post(
                             shares_host: loopback,
                             online,
                             upgrade_capable,
+                            force_upgrade_capable,
                         }
                     })
                     .collect();
@@ -2501,11 +2660,21 @@ async fn handle_api_post(
                 let mut selected: Vec<usize> = Vec::new();
                 let mut results: Vec<Value> = Vec::new();
                 if explicit.is_empty() {
-                    if local_upgrade_capable() {
+                    let self_capable = if force {
+                        local_force_upgrade_capable()
+                    } else {
+                        local_upgrade_capable()
+                    };
+                    if self_capable {
                         need_self = true;
                     }
                     for (idx, info) in infos.iter().enumerate() {
-                        if info.online && info.upgrade_capable {
+                        let capable = if force {
+                            info.force_upgrade_capable
+                        } else {
+                            info.upgrade_capable
+                        };
+                        if info.online && capable {
                             if info.shares_host {
                                 need_self = true;
                             } else {
@@ -2533,14 +2702,22 @@ async fn handle_api_post(
                                     "triggered": false,
                                     "message": "节点离线，无法触发升级",
                                 }));
-                            } else if !info.upgrade_capable {
+                            } else if !(if force {
+                                info.force_upgrade_capable
+                            } else {
+                                info.upgrade_capable
+                            }) {
                                 results.push(json!({
                                     "id": info.site_id,
                                     "name": info.site_id,
                                     "is_self": false,
                                     "ok": false,
                                     "triggered": false,
-                                    "message": "节点未激活一键升级服务",
+                                    "message": if force {
+                                        "节点未激活强制重装服务"
+                                    } else {
+                                        "节点未激活一键升级服务"
+                                    },
                                 }));
                             } else {
                                 selected.push(idx);
@@ -2562,7 +2739,7 @@ async fn handle_api_post(
                         let site = sites[idx].clone();
                         async move {
                             let id = site.site_id.clone();
-                            match site.client.trigger_upgrade().await {
+                            match site.client.trigger_upgrade(force).await {
                                 Ok(v) => {
                                     let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(true);
                                     let triggered =
@@ -2600,7 +2777,7 @@ async fn handle_api_post(
                 results.extend(remote_results);
                 let mut self_triggered = false;
                 if need_self {
-                    match ctx.app_update.trigger_local_upgrade().await {
+                    match ctx.app_update.trigger_local_upgrade(force).await {
                         Ok(()) => {
                             self_triggered = true;
                             results.push(json!({
@@ -2609,7 +2786,11 @@ async fn handle_api_post(
                                 "is_self": true,
                                 "ok": true,
                                 "triggered": true,
-                                "message": "已触发本机安全升级任务",
+                                "message": if force {
+                                    "已触发本机强制重装任务"
+                                } else {
+                                    "已触发本机安全升级任务"
+                                },
                             }));
                         }
                         Err(e) => {
@@ -2644,6 +2825,7 @@ async fn handle_api_post(
                     "app_update",
                     &json!({
                         "targets": explicit,
+                        "force": force,
                         "self_triggered": self_triggered,
                         "any_triggered": any_triggered,
                         "results": results,
@@ -2659,6 +2841,7 @@ async fn handle_api_post(
                     status,
                     json!({
                         "ok": any_triggered,
+                        "force": force,
                         "self_triggered": self_triggered,
                         "results": results,
                         "error": if error_msg.is_empty() { Value::Null } else { Value::String(error_msg) },

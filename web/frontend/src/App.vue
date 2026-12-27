@@ -22,14 +22,15 @@ import {
 } from "lucide-vue-next";
 import ChangePasswordModal from "./components/ChangePasswordModal.vue";
 import AppUpgradeModal from "./components/AppUpgradeModal.vue";
+import WhatsNewModal from "./components/WhatsNewModal.vue";
 import ConfirmModal from "./components/ConfirmModal.vue";
 import DeckDrawerModal from "./components/DeckDrawerModal.vue";
 import LoginView from "./components/LoginView.vue";
 import ToastStack from "./components/ToastStack.vue";
-import { api } from "./api";
 import { useAppState } from "./composables/useAppState";
 import type { Player } from "./types";
 import { formatUpdateNoticeHeadline } from "./utils/dataUpdateNotice";
+import { formatDisplayVersion } from "./utils/uiFreshness";
 import { formatBytes } from "./model";
 import { matchesFuzzyQuery } from "./utils/playerSearch";
 import AdminView from "./views/AdminView.vue";
@@ -57,6 +58,9 @@ const {
   hasVisibleAppUpdate,
   dismissAppUpdate,
   openAppUpgradeModal,
+  serverVersion,
+  whatsNewInfo,
+  openWhatsNewModal,
   state,
   rooms,
   currentRoom,
@@ -75,7 +79,6 @@ const {
   logout,
   toast,
   confirmDialog,
-  askConfirm,
 } = useAppState();
 
 const deckModal = ref<{ room: string; player: Player } | null>(null);
@@ -92,6 +95,50 @@ const isLobbyView = computed(
 
 const showRoomSwitcher = computed(
   () => Boolean(currentRoom.value) && (isLobbyView.value || Boolean(deckModal.value))
+);
+
+const headerDisplayVersion = computed(
+  () =>
+    formatDisplayVersion(
+      whatsNewInfo.value?.app_version || serverVersion.value || "0.8.0-beta.1"
+    ) || "0.8 Beta"
+);
+
+const dataJobRunning = computed(() => dataSyncBannerJob.value?.state === "running");
+
+const showUnifiedUpdateBanner = computed(
+  () =>
+    isSuperAdmin.value &&
+    (dataJobRunning.value || hasVisibleAppUpdate.value || hasVisibleDataUpdate.value)
+);
+
+const showBannerDismiss = computed(
+  () => hasVisibleAppUpdate.value || hasVisibleDataUpdate.value
+);
+
+const showBothUpdates = computed(
+  () =>
+    !dataJobRunning.value &&
+    hasVisibleAppUpdate.value &&
+    Boolean(appUpdateNotice.value) &&
+    hasVisibleDataUpdate.value &&
+    Boolean(dataUpdateNotice.value)
+);
+
+const showAppOnlyUpdate = computed(
+  () =>
+    !dataJobRunning.value &&
+    hasVisibleAppUpdate.value &&
+    Boolean(appUpdateNotice.value) &&
+    !showBothUpdates.value
+);
+
+const showDataOnlyUpdate = computed(
+  () =>
+    !dataJobRunning.value &&
+    hasVisibleDataUpdate.value &&
+    Boolean(dataUpdateNotice.value) &&
+    !showBothUpdates.value
 );
 
 const degradedSites = computed(() => {
@@ -190,50 +237,18 @@ async function manualRefresh() {
   }
 }
 
-async function quickPullDataUpdate() {
-  const ver = dataUpdateNotice.value?.remote_version || "";
-  const ok = await askConfirm({
-    title: "一键热更游戏数据",
-    message: ver
-      ? `确认立即增量热更至新版 ${ver} 吗？将在后台仅下载有变化的元数据与图片，校验后原子切换并热推到所有在线节点，绝不重启游戏容器。`
-      : "确认立即在后台增量热更游戏数据吗？",
-    confirmText: "一键热更",
-  });
-  if (!ok) return;
-  try {
-    const res = await api.pullDataSync();
-    if (res.job) dataSyncBannerJob.value = res.job;
-    openDataSyncTab();
-    toast(
-      res.already_running
-        ? "后台已有热更任务正在进行，已为你同步实时进度"
-        : "已启动后台增量热更任务，请留意实时进度",
-      "info"
-    );
-  } catch (e: any) {
-    toast(e?.message || "启动增量热更失败", "error");
+function dismissVisibleUpdates() {
+  let dismissed = false;
+  if (hasVisibleAppUpdate.value && appUpdateNotice.value?.latest_version) {
+    dismissAppUpdate(appUpdateNotice.value.latest_version);
+    dismissed = true;
   }
-}
-
-async function copyAppUpdateCommand() {
-  const cmd = appUpdateNotice.value?.upgrade_command || "";
-  if (!cmd) return;
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(cmd);
-    } else {
-      const ta = document.createElement("textarea");
-      ta.value = cmd;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
-    }
-    toast("升级命令已复制，可在服务器终端粘贴执行", "success");
-  } catch {
-    toast("复制失败，请在系统管理页手动复制", "error");
+  if (hasVisibleDataUpdate.value && dataUpdateNotice.value?.remote_version) {
+    dismissDataUpdate(dataUpdateNotice.value.remote_version);
+    dismissed = true;
+  }
+  if (dismissed) {
+    toast("已忽略此版本提醒，下次有更新版本时会自动提示", "info");
   }
 }
 
@@ -444,6 +459,16 @@ onUnmounted(() => {
 
             <button
               type="button"
+              class="btn btn-subtle btn-sm mono text-[11px]"
+              :title="`查看 ${headerDisplayVersion} 更新公告（原始版本 ${serverVersion || '-'}）`"
+              aria-label="查看控制台更新公告"
+              @click="openWhatsNewModal()"
+            >
+              {{ headerDisplayVersion }}
+            </button>
+
+            <button
+              type="button"
               class="btn btn-subtle btn-icon"
               :title="theme === 'light' ? '切换为曜石纯黑深色模式' : '切换为通透浅色模式'"
               aria-label="切换浅色或深色主题"
@@ -563,86 +588,121 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 控制台程序新版提醒横幅（仅超级管理员可见） -->
+      <!-- 统一更新提醒横幅：程序更新 + 数据更新 + 运行中数据任务（仅超级管理员可见） -->
       <div
-        v-if="isSuperAdmin && hasVisibleAppUpdate && appUpdateNotice"
+        v-if="showUnifiedUpdateBanner"
         class="border-b border-[var(--border)] bg-[var(--accent-soft)] px-5 py-3"
       >
         <div class="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div class="flex items-center gap-2.5 min-w-0 flex-1">
-            <CloudDownload class="w-4 h-4 text-[var(--accent)] shrink-0" />
-            <span class="font-semibold text-[var(--ink)] shrink-0">发现控制台新版本</span>
-            <span
-              class="mono text-[11px] px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] text-[var(--ink)] shrink-0"
-            >
-              {{ appUpdateNotice.latest_version }}
-            </span>
-            <span class="text-[var(--ink-2)] truncate">
-              当前版本 {{ appUpdateNotice.current_version }}
-            </span>
-          </div>
-          <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              class="btn btn-sm bg-[var(--cta-bg)] text-[var(--cta-fg)]"
-              @click="openAppUpgradeModal()"
-            >
-              一键升级控制台
-            </button>
-            <button
-              type="button"
-              class="btn btn-subtle btn-sm"
-              @click="openDataSyncTab()"
-            >
-              查看详情
-            </button>
-            <button
-              type="button"
-              class="btn btn-subtle btn-sm"
-              @click="copyAppUpdateCommand"
-            >
-              复制命令
-            </button>
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm"
-              @click="dismissAppUpdate(appUpdateNotice.latest_version); toast('已忽略此版本提醒，下次有更新版本时会自动提示', 'info')"
-            >
-              此版本暂不提醒
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- 游戏数据热更新自动提醒横幅（仅超级管理员可见，Apple HIG 风格） -->
-      <div
-        v-if="isSuperAdmin && (dataSyncBannerJob?.state === 'running' || hasVisibleDataUpdate)"
-        class="border-b border-[var(--border)] bg-[var(--accent-soft)] px-5 py-3"
-      >
-        <div class="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-3 text-xs">
-          <template v-if="dataSyncBannerJob?.state === 'running'">
-            <div class="flex items-center gap-2 min-w-0 text-[var(--ink)]">
+          <template v-if="dataJobRunning && dataSyncBannerJob">
+            <div class="flex items-center gap-2 min-w-0 flex-1 text-[var(--ink)]">
               <Loader2 class="w-4 h-4 animate-spin text-[var(--accent)] shrink-0" />
               <span class="font-medium truncate">
                 {{ dataSyncBannerJob.message || "正在后台热更新游戏数据..." }}
               </span>
+              <span
+                v-if="dataSyncBannerJob.to_download > 0"
+                class="mono text-[11px] text-[var(--ink-2)] shrink-0"
+              >
+                {{ dataSyncBannerJob.downloaded }} / {{ dataSyncBannerJob.to_download }}
+              </span>
+              <span
+                v-if="dataSyncBannerJob.bytes_downloaded > 0"
+                class="mono text-[11px] text-[var(--ink-2)] shrink-0"
+              >
+                · {{ formatBytes(dataSyncBannerJob.bytes_downloaded) }}
+              </span>
             </div>
-            <button
-              type="button"
-              class="btn btn-subtle btn-sm shrink-0"
-              @click="openDataSyncTab()"
-            >
-              查看进度
-            </button>
+            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                v-if="hasVisibleAppUpdate && appUpdateNotice"
+                type="button"
+                class="btn btn-sm bg-[var(--cta-bg)] text-[var(--cta-fg)]"
+                @click="openAppUpgradeModal()"
+              >
+                一键更新中心
+              </button>
+              <button
+                type="button"
+                class="btn btn-subtle btn-sm"
+                @click="openDataSyncTab()"
+              >
+                查看详情
+              </button>
+              <button
+                v-if="showBannerDismiss"
+                type="button"
+                class="btn btn-ghost btn-sm"
+                @click="dismissVisibleUpdates"
+              >
+                暂不提醒
+              </button>
+            </div>
           </template>
-          <template v-else-if="hasVisibleDataUpdate && dataUpdateNotice">
+
+          <template v-else-if="showBothUpdates && appUpdateNotice && dataUpdateNotice">
+            <div class="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+              <CloudDownload class="w-4 h-4 text-[var(--accent)] shrink-0" />
+              <span class="font-semibold text-[var(--ink)]">
+                发现新版程序（{{ formatDisplayVersion(appUpdateNotice.latest_version) }}）与新版游戏数据（{{ dataUpdateNotice.remote_version }}）
+              </span>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="btn btn-sm bg-[var(--cta-bg)] text-[var(--cta-fg)]"
+                @click="openAppUpgradeModal()"
+              >
+                一键更新中心
+              </button>
+              <button
+                v-if="showBannerDismiss"
+                type="button"
+                class="btn btn-ghost btn-sm"
+                @click="dismissVisibleUpdates"
+              >
+                暂不提醒
+              </button>
+            </div>
+          </template>
+
+          <template v-else-if="showAppOnlyUpdate && appUpdateNotice">
             <div class="flex items-center gap-2.5 min-w-0 flex-1">
               <CloudDownload class="w-4 h-4 text-[var(--accent)] shrink-0" />
-              <span class="font-semibold text-[var(--ink)] shrink-0">发现新版游戏数据</span>
+              <span class="font-semibold text-[var(--ink)] shrink-0">
+                发现新版程序（{{ formatDisplayVersion(appUpdateNotice.latest_version) }}）
+              </span>
               <span
-                class="mono text-[11px] px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] text-[var(--ink)] shrink-0"
+                v-if="appUpdateNotice.release_name"
+                class="text-[var(--ink-2)] truncate"
               >
-                {{ dataUpdateNotice.remote_version }}
+                {{ appUpdateNotice.release_name }}
+              </span>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="btn btn-sm bg-[var(--cta-bg)] text-[var(--cta-fg)]"
+                @click="openAppUpgradeModal()"
+              >
+                一键更新中心
+              </button>
+              <button
+                v-if="showBannerDismiss"
+                type="button"
+                class="btn btn-ghost btn-sm"
+                @click="dismissVisibleUpdates"
+              >
+                暂不提醒
+              </button>
+            </div>
+          </template>
+
+          <template v-else-if="showDataOnlyUpdate && dataUpdateNotice">
+            <div class="flex items-center gap-2.5 min-w-0 flex-1">
+              <CloudDownload class="w-4 h-4 text-[var(--accent)] shrink-0" />
+              <span class="font-semibold text-[var(--ink)] shrink-0">
+                发现新版游戏数据（{{ dataUpdateNotice.remote_version }}）
               </span>
               <span class="text-[var(--ink-2)] truncate">
                 {{ formatUpdateNoticeHeadline(dataUpdateNotice) }}
@@ -655,9 +715,9 @@ onUnmounted(() => {
               <button
                 type="button"
                 class="btn btn-sm bg-[var(--cta-bg)] text-[var(--cta-fg)]"
-                @click="quickPullDataUpdate"
+                @click="openAppUpgradeModal()"
               >
-                一键热更
+                一键更新中心
               </button>
               <button
                 type="button"
@@ -667,11 +727,12 @@ onUnmounted(() => {
                 查看详情
               </button>
               <button
+                v-if="showBannerDismiss"
                 type="button"
                 class="btn btn-ghost btn-sm"
-                @click="dismissDataUpdate(dataUpdateNotice.remote_version); toast('已忽略此版本提醒，下次有更新版本时会自动提示', 'info')"
+                @click="dismissVisibleUpdates"
               >
-                此版本暂不提醒
+                暂不提醒
               </button>
             </div>
           </template>
@@ -702,6 +763,7 @@ onUnmounted(() => {
 
     <ChangePasswordModal :open="pwModalOpen" @close="pwModalOpen = false" />
     <AppUpgradeModal v-if="isSuperAdmin" />
+    <WhatsNewModal />
     <ConfirmModal />
     <ToastStack />
   </div>

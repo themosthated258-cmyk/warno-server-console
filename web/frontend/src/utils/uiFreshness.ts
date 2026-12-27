@@ -1,4 +1,45 @@
-import type { AppUpdateNotice } from "../types";
+import type { AppUpdateNotice, WhatsNewResponse } from "../types";
+
+export const SEEN_WHATS_NEW_KEY = "warno_seen_whats_new";
+
+export function formatDisplayVersion(raw?: string | null): string {
+  const cleaned = String(raw ?? "")
+    .trim()
+    .replace(/^[vV]/, "");
+  if (!cleaned) return "";
+  const match = cleaned.match(/^(\d+)\.(\d+)(?:\.(\d+))?-beta/i);
+  if (match) {
+    const major = match[1];
+    const minor = match[2];
+    const patch = match[3];
+    if (!patch || patch === "0") return `${major}.${minor} Beta`;
+    return `${major}.${minor}.${patch} Beta`;
+  }
+  return cleaned;
+}
+
+export function whatsNewSignature(info: WhatsNewResponse | null): string {
+  if (!info) return "";
+  return `${info.app_version || ""}|${info.data_version || ""}`;
+}
+
+export function shouldShowWhatsNewModal(
+  info: WhatsNewResponse | null,
+  seenSignature: string
+): boolean {
+  if (!info) return false;
+  const sig = whatsNewSignature(info);
+  if (!sig || sig === seenSignature) return false;
+  return Boolean(
+    info.app_version ||
+      info.app_display_version ||
+      info.data_version ||
+      info.release_name ||
+      info.release_notes ||
+      info.data_headline ||
+      info.data_changelog_markdown
+  );
+}
 
 export function isUserBusyEditing(hasConfirmOpen: boolean, doc?: Document | null): boolean {
   if (hasConfirmOpen) return true;

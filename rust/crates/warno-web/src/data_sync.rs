@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use warno_core::deck::DeckEngine;
 
 use crate::agent_client::{MAX_FEED_DOWNLOAD_BYTES, fetch_url_bytes};
@@ -25,7 +25,9 @@ static SYNC_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("sync path regex")
 });
 
-const MAX_BACKUPS: usize = 3;
+pub const BACKUP_MAX_AGE_SECS: u64 = 7 * 86_400;
+pub const MAX_BACKUPS: usize = 5;
+pub const STAGING_MAX_AGE_SECS: u64 = 24 * 3600;
 const PULL_CONCURRENCY: usize = 16;
 const PULL_FILE_RETRIES: usize = 2;
 pub const UPDATE_POLL_INTERVAL_SECS: u64 = 24 * 60 * 60;
@@ -135,6 +137,41 @@ impl DataSyncManager {
         self.data_root.join("data").join(".sync_backups")
     }
 
+    fn latest_changelog_path(&self) -> PathBuf {
+        self.data_root.join("meta").join("latest_changelog.json")
+    }
+
+    fn cache_latest_changelog_bytes(&self, bytes: &[u8]) {
+        let path = self.latest_changelog_path();
+        if let Some(parent) = path.parent()
+            && fs::create_dir_all(parent).is_err()
+        {
+            return;
+        }
+        let tmp = path.with_file_name("latest_changelog.json.tmp");
+        if fs::write(&tmp, bytes).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return;
+        }
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    fn load_latest_changelog_from_disk(&self) -> Option<Value> {
+        fs::read_to_string(self.latest_changelog_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn prune_expired_backups_and_staging(&self) {
+        prune_backups_and_staging_in(
+            &self.backups_root(),
+            &self.staging_root(),
+            SystemTime::now(),
+        );
+    }
+
     fn target_path_for_rel(&self, rel: &str) -> PathBuf {
         if let Some(sub) = rel.strip_prefix("images/") {
             self.images_dir.join(sub)
@@ -240,7 +277,7 @@ impl DataSyncManager {
             return Err("同步事务不存在或已过期".to_string());
         }
 
-        // 1) 备份旧文件（保留最近 3 份）
+        // 1) 备份旧文件
         let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
         let bak_dir = self.backups_root().join(format!("bak-{ts}"));
         let _ = fs::create_dir_all(&bak_dir);
@@ -257,8 +294,6 @@ impl DataSyncManager {
                 let _ = fs::copy(&live, &bak_dest);
             }
         }
-        prune_old_backups(&self.backups_root(), MAX_BACKUPS);
-
         // 2) 原子替换落盘
         let mut applied = 0usize;
         for rel in &staged_files {
@@ -360,6 +395,8 @@ impl DataSyncManager {
         } else {
             json!({ "ok_count": 0, "fail_count": 0, "sites": {} })
         };
+
+        self.prune_expired_backups_and_staging();
 
         Ok(json!({
             "ok": true,
@@ -502,26 +539,45 @@ impl DataSyncManager {
         let should_fetch_changelog = force_changelog_fetch
             || (has_update
                 && (prev.changelog_markdown.is_empty() || prev.remote_version != remote_version));
-        let (headline, changelog_generated_at, changelog_summary, changelog_markdown) =
-            if should_fetch_changelog {
-                if let Some(cl_url) = changelog_url_for_feed(feed_url) {
-                    match fetch_url_bytes(&cl_url, 10, MAX_CHANGELOG_FETCH_BYTES).await {
-                        Ok(bytes) => parse_changelog_fields(&bytes),
-                        Err(_) => (String::new(), None, None, String::new()),
-                    }
-                } else {
-                    (String::new(), None, None, String::new())
+        let fetched_changelog = if should_fetch_changelog {
+            if let Some(cl_url) = changelog_url_for_feed(feed_url) {
+                match fetch_url_bytes(&cl_url, 10, MAX_CHANGELOG_FETCH_BYTES).await {
+                    Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                        Ok(v) => {
+                            self.cache_latest_changelog_bytes(&bytes);
+                            Some(parse_changelog_value(&v))
+                        }
+                        Err(_) => None,
+                    },
+                    Err(_) => None,
                 }
-            } else if has_update {
-                (
-                    prev.headline.clone(),
-                    prev.changelog_generated_at.clone(),
-                    prev.changelog_summary.clone(),
-                    prev.changelog_markdown.clone(),
-                )
             } else {
-                (String::new(), None, None, String::new())
-            };
+                None
+            }
+        } else {
+            None
+        };
+        let prev_changelog = if !prev.changelog_markdown.is_empty() || !prev.headline.is_empty() {
+            Some((
+                prev.headline.clone(),
+                prev.changelog_generated_at.clone(),
+                prev.changelog_summary.clone(),
+                prev.changelog_markdown.clone(),
+            ))
+        } else {
+            None
+        };
+        let disk_changelog = if fetched_changelog.is_none() && prev_changelog.is_none() {
+            self.load_latest_changelog_from_disk()
+                .map(|v| parse_changelog_value(&v))
+        } else {
+            None
+        };
+        let (headline, changelog_generated_at, changelog_summary, changelog_markdown) =
+            fetched_changelog
+                .or(prev_changelog)
+                .or(disk_changelog)
+                .unwrap_or_else(|| (String::new(), None, None, String::new()));
         let changed_meta = diff
             .get("changed_meta")
             .and_then(Value::as_array)
@@ -612,6 +668,16 @@ impl DataSyncManager {
         if notice.current_version.is_empty() {
             notice.current_version = cur_ver.clone();
         }
+        if notice.changelog_markdown.is_empty()
+            && notice.headline.is_empty()
+            && let Some(v) = self.load_latest_changelog_from_disk()
+        {
+            let (headline, generated_at, summary, markdown) = parse_changelog_value(&v);
+            notice.headline = headline;
+            notice.changelog_generated_at = generated_at;
+            notice.changelog_summary = summary;
+            notice.changelog_markdown = markdown;
+        }
         if !notice.remote_version.is_empty()
             && notice.remote_version == cur_ver
             && notice.changed_files == 0
@@ -628,15 +694,67 @@ impl DataSyncManager {
         })
     }
 
-    pub fn spawn_update_poller(&self) {
-        if self.default_feed_url.trim().is_empty() {
-            return;
+    pub fn latest_changelog_snapshot(&self) -> Value {
+        let cur_ver = self.store.data_version();
+        let notice = self
+            .update_notice
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let disk = self.load_latest_changelog_from_disk();
+        let has_mem = !notice.changelog_markdown.is_empty() || !notice.headline.is_empty();
+        if has_mem {
+            let data_version = if !notice.remote_version.is_empty() {
+                notice.remote_version.clone()
+            } else {
+                disk.as_ref()
+                    .and_then(|v| v.get("data_version").and_then(Value::as_str))
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or(cur_ver)
+            };
+            return json!({
+                "data_version": data_version,
+                "headline": notice.headline,
+                "generated_at": notice.changelog_generated_at,
+                "summary": notice.changelog_summary,
+                "markdown": notice.changelog_markdown,
+            });
         }
+        if let Some(v) = disk {
+            let (headline, generated_at, summary, markdown) = parse_changelog_value(&v);
+            let data_version = v
+                .get("data_version")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or(cur_ver);
+            return json!({
+                "data_version": data_version,
+                "headline": headline,
+                "generated_at": generated_at,
+                "summary": summary,
+                "markdown": markdown,
+            });
+        }
+        json!({
+            "data_version": cur_ver,
+            "headline": "",
+            "generated_at": Value::Null,
+            "summary": Value::Null,
+            "markdown": "",
+        })
+    }
+
+    pub fn spawn_update_poller(&self) {
         let mgr = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(UPDATE_POLL_STARTUP_DELAY_SECS)).await;
             loop {
-                let _ = mgr.refresh_update_notice(None).await;
+                mgr.prune_expired_backups_and_staging();
+                if !mgr.default_feed_url.trim().is_empty() {
+                    let _ = mgr.refresh_update_notice(None).await;
+                }
                 tokio::time::sleep(Duration::from_secs(UPDATE_POLL_INTERVAL_SECS)).await;
             }
         });
@@ -986,10 +1104,7 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     format!("{}\n...", &s[..end])
 }
 
-pub fn parse_changelog_fields(raw: &[u8]) -> (String, Option<String>, Option<Value>, String) {
-    let Ok(v) = serde_json::from_slice::<Value>(raw) else {
-        return (String::new(), None, None, String::new());
-    };
+fn parse_changelog_value(v: &Value) -> (String, Option<String>, Option<Value>, String) {
     let headline = v
         .get("headline")
         .and_then(Value::as_str)
@@ -1003,6 +1118,13 @@ pub fn parse_changelog_fields(raw: &[u8]) -> (String, Option<String>, Option<Val
     let markdown_raw = v.get("markdown").and_then(Value::as_str).unwrap_or("");
     let markdown = truncate_utf8_bytes(markdown_raw, MAX_CHANGELOG_MD_BYTES);
     (headline, generated_at, console, markdown)
+}
+
+pub fn parse_changelog_fields(raw: &[u8]) -> (String, Option<String>, Option<Value>, String) {
+    let Ok(v) = serde_json::from_slice::<Value>(raw) else {
+        return (String::new(), None, None, String::new());
+    };
+    parse_changelog_value(&v)
 }
 
 fn collect_rel_files(root: &Path, cur: &Path, out: &mut Vec<String>) {
@@ -1019,18 +1141,53 @@ fn collect_rel_files(root: &Path, cur: &Path, out: &mut Vec<String>) {
     }
 }
 
-fn prune_old_backups(root: &Path, keep: usize) {
-    let Ok(rd) = fs::read_dir(root) else { return };
-    let mut dirs: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
-    if dirs.len() > keep {
-        let rm_n = dirs.len() - keep;
-        for d in dirs.into_iter().take(rm_n) {
-            let _ = fs::remove_dir_all(&d);
+pub fn prune_backups_and_staging_in(backups_root: &Path, staging_root: &Path, now: SystemTime) {
+    let age_secs =
+        |mtime: SystemTime| -> u64 { now.duration_since(mtime).map(|d| d.as_secs()).unwrap_or(0) };
+    if let Ok(rd) = fs::read_dir(backups_root) {
+        let mut recent: Vec<(SystemTime, PathBuf)> = Vec::new();
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let name = ent.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("bak-") || !p.is_dir() {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&p) else {
+                continue;
+            };
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            if age_secs(mtime) > BACKUP_MAX_AGE_SECS {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                recent.push((mtime, p));
+            }
+        }
+        recent.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, p) in recent.into_iter().skip(MAX_BACKUPS) {
+            let _ = fs::remove_dir_all(&p);
+        }
+    }
+    if let Ok(rd) = fs::read_dir(staging_root) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            if age_secs(mtime) > STAGING_MAX_AGE_SECS {
+                if meta.file_type().is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
         }
     }
 }
@@ -1195,6 +1352,9 @@ mod tests {
             n.changed_images_count = 1;
             n.estimated_download_bytes = 4096;
             n.error = Some("old error".to_string());
+            n.headline = "测试更新标题".to_string();
+            n.changelog_markdown = "## 测试更新\n- 改动".to_string();
+            n.changelog_generated_at = Some("2026-12-27T00:00:00Z".to_string());
         }
         let tx_id = mgr.begin().unwrap()["tx_id"].as_str().unwrap().to_string();
         let payload = b"{\"ok\":true}";
@@ -1215,5 +1375,104 @@ mod tests {
         assert_eq!(notice.estimated_download_bytes, 0);
         assert!(notice.checked_at.is_some());
         assert!(notice.error.is_none());
+        assert_eq!(notice.headline, "测试更新标题");
+        assert_eq!(notice.changelog_markdown, "## 测试更新\n- 改动");
+        assert_eq!(
+            notice.changelog_generated_at.as_deref(),
+            Some("2026-12-27T00:00:00Z")
+        );
+    }
+
+    fn set_mtime(path: &Path, t: SystemTime) {
+        let file = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .access_mode(0x0000_0100) // FILE_WRITE_ATTRIBUTES
+                    .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                    .open(path)
+                    .unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                fs::File::open(path).unwrap()
+            }
+        };
+        file.set_times(fs::FileTimes::new().set_modified(t))
+            .unwrap();
+    }
+
+    #[test]
+    fn prune_backups_and_staging_enforces_age_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("data/.sync_backups");
+        let staging = dir.path().join("data/.sync_staging");
+        fs::create_dir_all(&backups).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        let now = SystemTime::now();
+
+        let old_bak = backups.join("bak-very-old");
+        let recent_bak = backups.join("bak-recent");
+        fs::create_dir_all(&old_bak).unwrap();
+        fs::create_dir_all(&recent_bak).unwrap();
+        set_mtime(&old_bak, now - Duration::from_secs(8 * 86_400));
+        set_mtime(&recent_bak, now - Duration::from_secs(86_400));
+
+        let old_stage_dir = staging.join("tx-old-dir");
+        let old_stage_file = staging.join("tx-old-file");
+        let new_stage_dir = staging.join("tx-new-dir");
+        let new_stage_file = staging.join("tx-new-file");
+        fs::create_dir_all(&old_stage_dir).unwrap();
+        fs::write(old_stage_dir.join("a.json"), b"old").unwrap();
+        fs::write(&old_stage_file, b"old").unwrap();
+        fs::create_dir_all(&new_stage_dir).unwrap();
+        fs::write(new_stage_dir.join("b.json"), b"new").unwrap();
+        fs::write(&new_stage_file, b"new").unwrap();
+        set_mtime(&old_stage_dir, now - Duration::from_secs(25 * 3600));
+        set_mtime(&old_stage_file, now - Duration::from_secs(25 * 3600));
+        set_mtime(&new_stage_dir, now - Duration::from_secs(3600));
+        set_mtime(&new_stage_file, now - Duration::from_secs(3600));
+
+        prune_backups_and_staging_in(&backups, &staging, now);
+
+        assert!(!old_bak.exists());
+        assert!(recent_bak.exists());
+        assert!(!old_stage_dir.exists());
+        assert!(!old_stage_file.exists());
+        assert!(new_stage_dir.exists());
+        assert!(new_stage_file.exists());
+    }
+
+    #[test]
+    fn latest_changelog_snapshot_falls_back_to_disk_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().to_path_buf();
+        let images_dir = data_root.join("web/images");
+        fs::create_dir_all(data_root.join("meta")).unwrap();
+        fs::write(
+            data_root.join("meta/latest_changelog.json"),
+            json!({
+                "data_version": "r217302",
+                "headline": "新赛季更新",
+                "generated_at": "2026-12-27T00:00:00Z",
+                "console": { "units_added": 2 },
+                "markdown": "## 更新\n- 单位调整"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = Arc::new(Store::new(Vec::new(), "r217301".to_string()));
+        let eng = Arc::new(RwLock::new(DeckEngine::load_from_dir(
+            &data_root.join("meta"),
+        )));
+        let ops = OpsBridge::new(store.clone(), None, None, eng.clone());
+        let mgr = DataSyncManager::new(data_root, images_dir, String::new(), store, eng, ops);
+        let snap = mgr.latest_changelog_snapshot();
+        assert_eq!(snap["data_version"], "r217302");
+        assert_eq!(snap["headline"], "新赛季更新");
+        assert_eq!(snap["generated_at"], "2026-12-27T00:00:00Z");
+        assert_eq!(snap["summary"], json!({ "units_added": 2 }));
+        assert_eq!(snap["markdown"], "## 更新\n- 单位调整");
     }
 }

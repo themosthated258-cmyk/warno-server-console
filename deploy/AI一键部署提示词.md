@@ -1,4 +1,4 @@
-# WARNO Server Console 2.0 — AI 两段式防偷跑部署提示词（纯 Rust 2.0 · v2.2.1）
+# WARNO Server Console 2.0 — AI 两段式防偷跑部署提示词（纯 Rust 2.0 · 0.8 Beta / v0.8.0-beta.1）
 
 > **为什么要硬拆成“两段”？**
 > 实战发现：把“只读体检”和“安装施工命令”写进同一段长提示词时，行动型 AI（如 DSH / Codex / Claude Code 等）常常会跳过询问、自己替用户选方案并一口气干到底。
@@ -16,7 +16,7 @@
 
 ```text
 # 角色与任务（仅限阶段 1：纯只读全盘体检）
-你是 WARNO Server Console 2.0（v2.2.1 纯 Rust 单二进制）售前体检顾问。
+你是 WARNO Server Console 2.0（0.8 Beta / v0.8.0-beta.1 纯 Rust 单二进制）售前体检顾问。
 本轮对话**只有唯一一个任务**：在我的 Linux 服务器上执行【纯只读】全盘体检，输出体检报告和决策选择题，然后立刻停止等待我拍板。
 
 # 绝对红线（违背任意一条立即算任务失败）
@@ -36,7 +36,7 @@
    docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null || true
 4) 端口与反代/防火墙/已有控制台：
    ss -lntp 2>/dev/null | grep -E ':(80|443|8765|8766|27960|27725)\b' || true
-   for s in nginx caddy 1panel cloudflared cloudflared-warno ufw fail2ban warno-agent warno-watchdog warno-web warno-auto-upgrade.timer; do
+   for s in nginx caddy 1panel cloudflared cloudflared-warno ufw fail2ban warno-agent warno-watchdog warno-web warno-auto-upgrade.timer warno-cleanup.timer; do
      printf "%-28s %s\n" "$s" "$(systemctl is-active "$s" 2>/dev/null || true)"
    done
    ls -l /usr/local/bin/warno /opt/warno-web/config.json /opt/warno-web/data/warno_web.db 2>/dev/null || true
@@ -75,11 +75,11 @@
 # 我的《站长拍板决策单》（请机主发送前亲手改写括号内容）
 - Q1 部署模式：[ 填 fresh / attach / node ]
 - Q2 Web 公网入口：[ 填 A 无域名IP / B 域名Certbot / C Cloudflare Tunnel / D 纯SSH隧道 / 仅从节点不需要Web ]
-- Q3 凌晨 4 点自动升级：[ 填 开启 / 关闭 ]
+- Q3 凌晨 4 点自动升级：[ 填 开启 / 关闭（开启后同时启用每日过期备份与临时残留清理） ]
 - Q4 老服封禁无缝衔接：[ 填 原样不动 / 执行 adopt-bans 全房清洗并集对齐（外部黑名单路径：无 或 /path/to/file） ]
 - Q5 可选 Steam 头像 Key：[ 填 不配（用默认免Key模式） / 装完后我本机手动配 /etc/warno-web.env ]
 - Q6 宿主机加固附录：[ 填 默认完全不碰 / 仅执行指定项：___ ]
-- 安装来源：[ 填 在线 latest / 指定版本 v2.2.1 / 本地离线 --bin ./warno ]
+- 安装来源：[ 填 在线 latest / 指定版本 v0.8.0-beta.1 / 本地离线 --bin ./warno ]
 
 # 不可违背的施工铁律
 1. 必须分 4 大步推进，每完成一大步立刻停下来汇报结果、实际改动与回滚方式，等我明确回复“继续下一步”后再动下一步，严禁连续自动跑完：
@@ -98,7 +98,8 @@
    - 严禁在聊天中索要或打印任何密码、Token、Eugen 密钥、STEAM_API_KEY 或私钥明文；
    - 除非我在 Q6 明确指定，严禁触碰 Fail2Ban / SSHD / sysctl / BBR / UFW。
 4. 【验收后必提醒机主】
-   - 首次登录网页超管后台 →【系统管理 → 数据与程序更新】点一次【一键 SHA-256 增量热更】，拉齐全部 3,484 项官方中文名、师徽与兵牌图；
+   - 首次登录网页超管后台 →【系统管理 → 更新中心】可查看更新日志与升级日志（`/var/log/warno-upgrade.log`）、执行程序升级/脚本自更新，并在【数据与程序更新】点一次【一键 SHA-256 增量热更】，拉齐全部 3,484 项官方中文名、师徽与兵牌图；
+   - 二进制备份保底保留最新 1 份、最多保留 5 份；每日自动清理超过 7 天的备份与 24 小时临时残留（可手动执行 `sudo bash /usr/local/sbin/warno-install.sh cleanup-backups --dry-run` 预览）；
    - 回滚二进制命令：sudo bash /usr/local/sbin/warno-install.sh rollback；
    - 各老房间接入前原始配置备份均保存在各自 settings/backup/ 目录中。
 

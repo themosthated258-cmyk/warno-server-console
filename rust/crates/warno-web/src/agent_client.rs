@@ -681,8 +681,12 @@ impl AgentClient {
         self.post_json("/restart", &json!({ "rooms": rooms })).await
     }
 
-    pub async fn trigger_upgrade(&self) -> Result<Value, AgentError> {
-        self.post_json("/upgrade", &json!({})).await
+    pub async fn trigger_upgrade(&self, force: bool) -> Result<Value, AgentError> {
+        self.post_json("/upgrade", &json!({ "force": force })).await
+    }
+
+    pub async fn get_upgrade_log(&self, lines: usize) -> Result<Value, AgentError> {
+        self.get_json(&format!("/upgrade-log?lines={lines}")).await
     }
 
     pub async fn rcon(&self, container: &str, command: &str) -> Result<Value, AgentError> {

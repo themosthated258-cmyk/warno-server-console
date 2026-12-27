@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # WARNO Server Console 2.0 公开分发版 - 纯 Rust 2.0 统一安装/升级/回滚/体检脚本
-# 版本: 2.3.0
+# 版本: 0.8 Beta (0.8.0-beta.1)
 #
 # 使用方式（请使用 root 或 sudo）:
 #   sudo bash install.sh inspect      # 纯只读全盘体检（系统/房间/封禁差异与隐患，零写入）
@@ -12,6 +12,7 @@
 #   sudo bash install.sh upgrade      # 安全在线升级 /usr/local/bin/warno
 #   sudo bash install.sh rollback     # 一键回滚至最近一次 .bak-* 备份
 #   sudo bash install.sh auto-upgrade # 每日凌晨 4 点自动安全升级定时器
+#   sudo bash install.sh cleanup-backups # 立即清理过期备份与临时残留（支持 --dry-run）
 #   sudo bash install.sh doctor       # 只读体检（零副作用）
 #
 # 通用选项:
@@ -35,7 +36,7 @@
 
 set -uo pipefail
 
-VERSION="2.3.0"
+VERSION="0.8.0-beta.1"
 REPO="themosthated258-cmyk/warno-server-console"
 GITHUB_BASE="https://github.com/${REPO}"
 LATEST_API="https://api.github.com/repos/${REPO}/releases/latest"
@@ -48,6 +49,7 @@ WEB_CONFIG="${WEB_DIR}/config.json"
 WEB_DATA="${WEB_DIR}/data"
 WEB_DB="${WEB_DATA}/warno_web.db"
 WEB_IMAGES="${WEB_DIR}/web/images"
+UPGRADE_LOG_FILE="${WARNO_UPGRADE_LOG_FILE:-/var/log/warno-upgrade.log}"
 AGENT_META_DIR="/opt/warno_agent"
 AGENT_CERT_DIR="/etc/warno_agent"
 AGENT_ENV_FILE="/etc/warno_agent.env"
@@ -59,6 +61,7 @@ TMP_STAGE=""
 ATOMIC_TMP=""
 STAGED_BIN=""
 LAST_BACKUP=""
+ORIG_ARGS=()
 CONSOLE_SERVICES=()
 DOCTOR_FAILS=0
 DOCTOR_WARNS=0
@@ -120,6 +123,7 @@ WARNO Server Console 2.0 公开分发版 - 统一安装/升级/回滚/体检脚�
                 只重启在跑的控制台服务、失败自动回滚、绝不重启游戏容器）
   rollback      一键回滚 /usr/local/bin/warno 至最近一次 .bak-* 备份并重启服务
   auto-upgrade  [enable|disable|status] 开启/关闭/查看每日 04:00 自动升级定时器
+  cleanup-backups 清理过期备份与临时残留（7 天留存 / 24 小时零残留，支持 --dry-run）
   doctor        一键只读体检（warno doctor + 服务 + 权限 + 健康检查 + 证书 +
                 磁盘/内存/日志轮转，零副作用）
 
@@ -148,11 +152,12 @@ WARNO Server Console 2.0 公开分发版 - 统一安装/升级/回滚/体检脚�
   sudo bash install.sh adopt-bans --import-bans /path/to/old_bans.ini
   sudo bash install.sh node
   sudo bash install.sh upgrade --auto
-  sudo bash install.sh upgrade --version v2.2.1
+  sudo bash install.sh upgrade --version v0.8.0-beta.1
   sudo bash install.sh upgrade --bin ./warno-linux-x86_64-musl
   sudo bash install.sh rollback
   sudo bash install.sh auto-upgrade enable
   sudo bash install.sh auto-upgrade status
+  sudo bash install.sh cleanup-backups --dry-run
   sudo bash install.sh doctor
 EOF
 }
@@ -166,6 +171,7 @@ LOCAL_BIN=""
 AUTO_SUB=""
 IMPORT_BANS_FILE=""
 ROOMS_DIR_OVERRIDE=""
+ORIG_ARGS=()
 
 parse_args() {
   while (($#)); do
@@ -175,12 +181,12 @@ parse_args() {
       --force) FORCE=1 ;;
       --version)
         shift
-        [[ $# -gt 0 && -n "$1" ]] || die "--version 需要一个版本号，例如 v2.2.1"
+        [[ $# -gt 0 && -n "$1" ]] || die "--version 需要一个版本号，例如 v0.8.0-beta.1"
         TARGET_VERSION="$1"
         ;;
       --version=*)
         TARGET_VERSION="${1#--version=}"
-        [[ -n "$TARGET_VERSION" ]] || die "--version 需要一个版本号，例如 v2.2.1"
+        [[ -n "$TARGET_VERSION" ]] || die "--version 需要一个版本号，例如 v0.8.0-beta.1"
         ;;
       --bin)
         shift
@@ -235,7 +241,7 @@ parse_args() {
   fi
 
   case "$ACTION" in
-    inspect|fresh|attach|adopt-bans|node|upgrade|rollback|auto-upgrade|doctor) ;;
+    inspect|fresh|attach|adopt-bans|node|upgrade|rollback|auto-upgrade|cleanup-backups|doctor) ;;
     *) die "未知子命令: $ACTION（使用 --help 查看用法）" ;;
   esac
 
@@ -338,9 +344,9 @@ ask_yes_no() {
 extract_version() {
   awk '{
     for (i = 1; i <= NF; i++) {
-      if ($i ~ /^v?[0-9]+\.[0-9]+\.[0-9]+([-+].*)?$/) {
+      if ($i ~ /^v?[0-9]+\.[0-9]+(\.[0-9]+)?([-+][A-Za-z0-9._-]+)?$/) {
         v = $i
-        sub(/^v/, "", v)
+        sub(/^[vV]/, "", v)
         print v
         exit
       }
@@ -358,18 +364,196 @@ fetch_latest_tag() {
     | head -n 1
 }
 
-prune_backups() {
-  local backups=()
-  shopt -s nullglob
-  backups=(/usr/local/bin/warno.bak-*)
-  shopt -u nullglob
-  if ((${#backups[@]} > 5)); then
-    local old=()
-    mapfile -t old < <(printf '%s\n' "${backups[@]}" | sort -r | tail -n +6)
-    if ((${#old[@]} > 0)); then
-      rm -f -- "${old[@]}" 2>/dev/null || true
-    fi
+_prune_remove() {
+  local target="$1"
+  if [[ $DRY_RUN -eq 1 ]]; then
+    info "[dry-run] 将清理: $target"
+    return 0
   fi
+  rm -rf -- "$target" 2>/dev/null || warn "清理失败（已跳过）: $target"
+}
+
+prune_backups_and_temp() {
+  local bin_dir="${WARNO_BIN_DIR:-/usr/local/bin}"
+  local tmp_root="${WARNO_TMP_ROOT:-${TMPDIR:-/tmp}}"
+  local web_data_dir="${WARNO_WEB_DATA_DIR:-${WEB_DATA}}"
+  local keep_days="${WARNO_BACKUP_KEEP_DAYS:-7}"
+  local temp_max_hours="${WARNO_TEMP_MAX_HOURS:-24}"
+  [[ "$keep_days" =~ ^[0-9]+$ ]] || keep_days=7
+  [[ "$temp_max_hours" =~ ^[0-9]+$ ]] || temp_max_hours=24
+  local now keep_secs tmp_secs mt path
+  now="$(date +%s)"
+  keep_secs=$((keep_days * 86400))
+  tmp_secs=$((temp_max_hours * 3600))
+
+  # 规则 1：程序二进制备份，永远保底保留最新 1 份；其余超过 keep_days 或最多 5 份
+  local -a backups=() sorted=()
+  shopt -s nullglob
+  backups=("${bin_dir}"/warno.bak-*)
+  shopt -u nullglob
+  if ((${#backups[@]} > 0)); then
+    sorted=()
+    while IFS=$'\t' read -r mt path; do
+      [[ -n "$path" ]] && sorted+=("$path")
+    done < <(
+      for path in "${backups[@]}"; do
+        stat -c $'%Y\t%n' -- "$path" 2>/dev/null || printf '0\t%s\n' "$path"
+      done | sort -t $'\t' -k1,1nr -k2,2r
+    )
+    if ((${#sorted[@]} != ${#backups[@]})); then
+      mapfile -t sorted < <(printf '%s\n' "${backups[@]}" | sort -r)
+    fi
+    local idx=0
+    for path in "${sorted[@]}"; do
+      if ((idx == 0)); then
+        idx=$((idx + 1))
+        continue
+      fi
+      mt="$(stat -c '%Y' -- "$path" 2>/dev/null || printf '%s' "$now")"
+      [[ "$mt" =~ ^[0-9]+$ ]] || mt="$now"
+      if ((idx >= 5)) || ((now - mt > keep_secs)); then
+        _prune_remove "$path"
+      fi
+      idx=$((idx + 1))
+    done
+  fi
+
+  # 规则 2：游戏数据热更备份 bak-* 目录，过期严格全删，7 天内最多保留 5 份
+  local -a sync_backups=() sync_sorted=()
+  shopt -s nullglob
+  for path in "${web_data_dir}/.sync_backups"/bak-*; do
+    [[ -d "$path" ]] && sync_backups+=("$path")
+  done
+  shopt -u nullglob
+  if ((${#sync_backups[@]} > 0)); then
+    sync_sorted=()
+    while IFS=$'\t' read -r mt path; do
+      [[ -n "$path" ]] && sync_sorted+=("$path")
+    done < <(
+      for path in "${sync_backups[@]}"; do
+        stat -c $'%Y\t%n' -- "$path" 2>/dev/null || printf '0\t%s\n' "$path"
+      done | sort -t $'\t' -k1,1nr -k2,2r
+    )
+    if ((${#sync_sorted[@]} != ${#sync_backups[@]})); then
+      mapfile -t sync_sorted < <(printf '%s\n' "${sync_backups[@]}" | sort -r)
+    fi
+    idx=0
+    for path in "${sync_sorted[@]}"; do
+      mt="$(stat -c '%Y' -- "$path" 2>/dev/null || printf '%s' "$now")"
+      [[ "$mt" =~ ^[0-9]+$ ]] || mt="$now"
+      if ((now - mt > keep_secs)) || ((idx >= 5)); then
+        _prune_remove "$path"
+      fi
+      idx=$((idx + 1))
+    done
+  fi
+
+  # 规则 3：超过 temp_max_hours 的临时与暂存残留彻底清理
+  local -a temp_items=()
+  shopt -s nullglob
+  temp_items+=(
+    "${bin_dir}"/.warno.new.*
+    "${bin_dir}"/.warno.rollback.*
+    "${tmp_root}"/warno-install.*
+    "${tmp_root}"/.warno-install-self.*
+    "${tmp_root}"/.warno-sudoers.*
+    "${web_data_dir}"/.sync_staging/*
+    "${web_data_dir}"/.sync_staging/.[!.]*
+    "${web_data_dir}"/.sync_staging/..?*
+  )
+  shopt -u nullglob
+  for path in "${temp_items[@]}"; do
+    [[ -e "$path" || -L "$path" ]] || continue
+    mt="$(stat -c '%Y' -- "$path" 2>/dev/null || printf '%s' "$now")"
+    [[ "$mt" =~ ^[0-9]+$ ]] || mt="$now"
+    if ((now - mt > tmp_secs)); then
+      _prune_remove "$path"
+    fi
+  done
+}
+
+check_upgrade_disk_space() {
+  local min_mb="${WARNO_MIN_FREE_MB:-100}"
+  [[ "$min_mb" =~ ^[0-9]+$ ]] || min_mb=100
+  local target="/usr/local/bin"
+  [[ -d "$target" ]] || target="/"
+  local avail_mb=""
+  avail_mb="$(df -Pm "$target" 2>/dev/null | awk 'NR==2 {print $4}')"
+  if [[ ! "$avail_mb" =~ ^[0-9]+$ ]]; then
+    warn "无法读取磁盘可用空间，跳过磁盘空间预检"
+    return 0
+  fi
+  if ((avail_mb < min_mb)); then
+    die "磁盘可用空间不足（当前 ${avail_mb} MB，至少需要 ${min_mb} MB），已中止升级，未改动任何文件"
+  fi
+  info "磁盘可用空间预检通过：${target} 所在分区可用 ${avail_mb} MB（至少需要 ${min_mb} MB）"
+}
+
+self_update_installer_if_needed() {
+  if [[ $DRY_RUN -eq 1 || -n "$LOCAL_BIN" || "${WARNO_SELF_UPDATED:-0}" == "1" ]]; then
+    return 0
+  fi
+  command -v curl >/dev/null 2>&1 || return 0
+  local url="${WARNO_INSTALL_SELF_URL:-https://raw.githubusercontent.com/${REPO}/main/install.sh}"
+  local tmp_new="" first_line=""
+  tmp_new="$(mktemp "${TMPDIR:-/tmp}/.warno-install-self.XXXXXX" 2>/dev/null)" || {
+    warn "拉取最新 install.sh 失败，降级使用本地脚本继续升级"
+    return 0
+  }
+  if ! curl -fsSL --connect-timeout 10 --max-time 30 -o "$tmp_new" "$url" 2>/dev/null; then
+    rm -f -- "$tmp_new" 2>/dev/null || true
+    warn "拉取最新 install.sh 失败，降级使用本地脚本继续升级"
+    return 0
+  fi
+  first_line="$(head -n 1 -- "$tmp_new" 2>/dev/null | tr -d '\r' || true)"
+  if [[ ! -s "$tmp_new" ]] \
+    || [[ "$first_line" != "#!/usr/bin/env bash" ]] \
+    || grep -q $'\r' "$tmp_new" 2>/dev/null \
+    || ! bash -n "$tmp_new" 2>/dev/null; then
+    rm -f -- "$tmp_new" 2>/dev/null || true
+    warn "拉取最新 install.sh 校验失败，降级使用本地脚本继续升级"
+    return 0
+  fi
+
+  local need_copy=0 old_sum="" new_sum=""
+  if [[ -f "$INSTALLER_SELF" ]]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      old_sum="$(sha256sum "$INSTALLER_SELF" 2>/dev/null | awk '{print $1}')"
+      new_sum="$(sha256sum "$tmp_new" 2>/dev/null | awk '{print $1}')"
+      if [[ -z "$old_sum" || "$old_sum" != "$new_sum" ]]; then
+        need_copy=1
+      fi
+    elif ! cmp -s -- "$tmp_new" "$INSTALLER_SELF" 2>/dev/null; then
+      need_copy=1
+    fi
+  else
+    need_copy=1
+  fi
+  if [[ $need_copy -eq 0 ]]; then
+    rm -f -- "$tmp_new" 2>/dev/null || true
+    info "安装脚本 install.sh 已是最新，跳过自更新"
+    return 0
+  fi
+
+  install -d -m 0755 "$(dirname -- "$INSTALLER_SELF")" 2>/dev/null || true
+  local tmp_dst="${INSTALLER_SELF}.tmp.$$"
+  if ! { cp -- "$tmp_new" "$tmp_dst" && chmod 0755 "$tmp_dst" && mv -f -- "$tmp_dst" "$INSTALLER_SELF"; }; then
+    rm -f -- "$tmp_dst" "$tmp_new" 2>/dev/null || true
+    warn "自更新 install.sh 失败，降级使用本地脚本继续升级"
+    return 0
+  fi
+  if [[ -d "$WEB_DIR" ]]; then
+    local tmp_web="${WEB_DIR}/.install.sh.tmp.$$"
+    if cp -- "$tmp_new" "$tmp_web" 2>/dev/null && chmod 0755 "$tmp_web" 2>/dev/null; then
+      mv -f -- "$tmp_web" "${WEB_DIR}/install.sh" 2>/dev/null || warn "同步 ${WEB_DIR}/install.sh 失败"
+    else
+      warn "同步 ${WEB_DIR}/install.sh 失败"
+    fi
+    rm -f -- "$tmp_web" 2>/dev/null || true
+  fi
+  rm -f -- "$tmp_new" 2>/dev/null || true
+  info "已自更新 install.sh，正在使用最新脚本重新执行升级..."
+  WARNO_SELF_UPDATED=1 exec /usr/bin/env bash "$INSTALLER_SELF" "${ORIG_ARGS[@]}"
 }
 
 stage_warno_binary() {
@@ -483,7 +667,7 @@ install_binary_atomic() {
 
   mv -f -- "$ATOMIC_TMP" "$BIN_PATH" || die "原子替换 ${BIN_PATH} 失败"
   ATOMIC_TMP=""
-  prune_backups
+  prune_backups_and_temp
   ok "已原子安装 warno 到 ${BIN_PATH}（版本: $(extract_version "$new_ver_raw")）"
 }
 
@@ -561,12 +745,52 @@ sync_installer_self() {
   fi
 }
 
+install_cleanup_timer() {
+  if [[ $DRY_RUN -eq 1 ]]; then
+    info "[dry-run] 将写入 /etc/systemd/system/warno-cleanup.service 与 warno-cleanup.timer（每日清理过期备份与临时残留）"
+    return 0
+  fi
+  if ! command -v systemctl >/dev/null 2>&1; then
+    warn "未找到 systemctl，跳过每日清理定时器安装"
+    return 0
+  fi
+  cat > /etc/systemd/system/warno-cleanup.service <<'EOF'
+[Unit]
+Description=WARNO Server Console Daily Cleanup of Old Backups and Temp Residue
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/warno-install.sh cleanup-backups
+EOF
+  cat > /etc/systemd/system/warno-cleanup.timer <<'EOF'
+[Unit]
+Description=WARNO Server Console Daily Cleanup Timer
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1800
+Persistent=true
+Unit=warno-cleanup.service
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  if systemctl enable --now warno-cleanup.timer >/dev/null 2>&1; then
+    ok "已启用每日清理定时器 warno-cleanup.timer（7 天备份留存 / 24 小时零残留）"
+  else
+    warn "启用 warno-cleanup.timer 失败（可稍后手动执行: sudo bash ${INSTALLER_SELF} cleanup-backups）"
+  fi
+}
+
 install_web_upgrade_trigger() {
   if [[ $DRY_RUN -eq 1 ]]; then
     info "[dry-run] 将写入一次性升级服务 /etc/systemd/system/warno-upgrade.service（ExecStart=${INSTALLER_SELF} upgrade --auto）"
+    info "[dry-run] 将写入强制升级服务 /etc/systemd/system/warno-upgrade-force.service（ExecStart=${INSTALLER_SELF} upgrade --auto --force）"
     if command -v systemctl >/dev/null 2>&1 && id -u warno-web >/dev/null 2>&1 && [[ -d /etc/sudoers.d ]]; then
-      info "[dry-run] 将写入最小 sudoers 规则 /etc/sudoers.d/warno-web-upgrade（仅允许 warno-web 无密码执行 systemctl start --no-block warno-upgrade.service）"
+      info "[dry-run] 将写入最小 sudoers 规则 /etc/sudoers.d/warno-web-upgrade（仅允许 warno-web 无密码执行 systemctl start --no-block warno-upgrade.service 与 warno-upgrade-force.service）"
     fi
+    install_cleanup_timer
     return 0
   fi
   if ! command -v systemctl >/dev/null 2>&1; then
@@ -583,6 +807,16 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/usr/local/sbin/warno-install.sh upgrade --auto
 EOF
+  cat > /etc/systemd/system/warno-upgrade-force.service <<'EOF'
+[Unit]
+Description=WARNO Server Console One-Click Force Safe Upgrade
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/warno-install.sh upgrade --auto --force
+EOF
   systemctl daemon-reload >/dev/null 2>&1 || true
   if id -u warno-web >/dev/null 2>&1 && [[ -d /etc/sudoers.d ]]; then
     local systemctl_bin tmp_sudoers
@@ -595,6 +829,7 @@ EOF
     fi
     tmp_sudoers="$(mktemp "${TMPDIR:-/tmp}/.warno-sudoers.XXXXXX")"
     printf 'warno-web ALL=(root) NOPASSWD: %s start --no-block warno-upgrade.service\n' "$systemctl_bin" > "$tmp_sudoers"
+    printf 'warno-web ALL=(root) NOPASSWD: %s start --no-block warno-upgrade-force.service\n' "$systemctl_bin" >> "$tmp_sudoers"
     if command -v visudo >/dev/null 2>&1; then
       if visudo -cf "$tmp_sudoers" >/dev/null 2>&1; then
         install -m 0440 "$tmp_sudoers" /etc/sudoers.d/warno-web-upgrade || warn "写入 /etc/sudoers.d/warno-web-upgrade 失败"
@@ -606,7 +841,8 @@ EOF
     fi
     rm -f -- "$tmp_sudoers" 2>/dev/null || true
   fi
-  ok "已激活网页端超管一键安全升级触发器（仅放行零参数 warno-upgrade.service）"
+  install_cleanup_timer
+  ok "已激活网页端超管一键安全升级触发器（仅放行零参数 warno-upgrade.service / warno-upgrade-force.service）"
 }
 
 ensure_warno_binary() {
@@ -1744,6 +1980,7 @@ EOF
 
 cmd_upgrade() {
   need_root
+  self_update_installer_if_needed
   [[ -x "$BIN_PATH" ]] || die "未找到已安装的 ${BIN_PATH}，请先执行 fresh / attach / node 安装"
   local current_raw="" current_ver=""
   current_raw="$("$BIN_PATH" --version 2>/dev/null || true)"
@@ -1771,7 +2008,17 @@ cmd_upgrade() {
   else
     if [[ "$TARGET_VERSION" == "latest" ]]; then
       target_tag="$(fetch_latest_tag || true)"
-      [[ -n "$target_tag" ]] || die "查询 GitHub Releases 最新版本失败（可能是网络或 API 限流）；请稍后重试或使用 --bin 离线升级"
+      if [[ -z "$target_tag" ]]; then
+        if [[ $DRY_RUN -eq 0 ]]; then
+          install -d -m 0755 "$(dirname -- "$UPGRADE_LOG_FILE")" 2>/dev/null || true
+          {
+            printf '\n========== WARNO 升级日志 %s ==========\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+            printf '[错误] 查询 GitHub Releases 最新版本失败（可能是网络超时或 API 限流）\n'
+          } >> "$UPGRADE_LOG_FILE" 2>/dev/null || true
+          chmod 0644 "$UPGRADE_LOG_FILE" 2>/dev/null || true
+        fi
+        die "查询 GitHub Releases 最新版本失败（可能是网络或 API 限流）；请稍后重试或使用 --bin 离线升级"
+      fi
     else
       target_tag="$TARGET_VERSION"
       [[ "$target_tag" == v* ]] || target_tag="v${target_tag}"
@@ -1787,11 +2034,15 @@ cmd_upgrade() {
   fi
 
   if [[ $DRY_RUN -eq 1 ]]; then
+    local min_free_mb="${WARNO_MIN_FREE_MB:-100}"
+    [[ "$min_free_mb" =~ ^[0-9]+$ ]] || min_free_mb=100
+    info "[dry-run] 将检查磁盘剩余空间 >= ${min_free_mb} MB"
     info "[dry-run] 将从 ${target_tag} 获取 warno（离线 --bin 或 GitHub Release + SHA256SUMS.txt 强校验）并校验新二进制 --version"
     info "[dry-run] 将备份旧二进制到 /usr/local/bin/warno.bak-<YYYYMMDD-HHMMSS>，再写临时文件并 mv -f 原子替换"
     info "[dry-run] 将仅检测并重启当前 active 的 warno-agent / warno-watchdog / warno-web，绝不重启 Docker 游戏容器"
     info "[dry-run] 将等待最多 10 秒验证 active 与 warno-web /api/health=200；失败则自动还原备份并红色告警退出 1"
-    info "[dry-run] 将保留最近 5 份 .bak-* 备份并自动清理更早备份"
+    info "[dry-run] 将输出同步写入 ${UPGRADE_LOG_FILE}（0644，供网页端只读查看）"
+    info "[dry-run] 将保底保留最新 1 份 .bak-*、最多保留最近 5 份且清理超过 7 天的备份与 24 小时临时残留"
     return 0
   fi
 
@@ -1799,7 +2050,34 @@ cmd_upgrade() {
     confirm_or_abort "将升级 ${BIN_PATH}: ${current_ver} -> ${target_ver:-$target_tag}（SHA-256 校验；只重启控制台服务，不重启游戏容器；失败自动回滚）。是否继续？"
   fi
 
-  if [[ $offline_explicit -eq 0 ]]; then
+  install -d -m 0755 "$(dirname -- "$UPGRADE_LOG_FILE")" 2>/dev/null || warn "创建升级日志目录失败: $(dirname -- "$UPGRADE_LOG_FILE")"
+  if [[ -f "$UPGRADE_LOG_FILE" ]]; then
+    local log_lines=""
+    log_lines="$(wc -l < "$UPGRADE_LOG_FILE" 2>/dev/null || echo 0)"
+    if [[ "$log_lines" =~ ^[0-9]+$ ]] && ((log_lines > 200)); then
+      local tmp_log="${UPGRADE_LOG_FILE}.trim.$$"
+      if tail -n 150 "$UPGRADE_LOG_FILE" > "$tmp_log" 2>/dev/null; then
+        mv -f -- "$tmp_log" "$UPGRADE_LOG_FILE" 2>/dev/null || rm -f -- "$tmp_log" 2>/dev/null || true
+      else
+        rm -f -- "$tmp_log" 2>/dev/null || true
+      fi
+    fi
+  fi
+  {
+    printf '\n========== WARNO 升级日志 %s ==========\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+    printf '升级前版本: %s；目标版本: %s（%s）\n' "$current_ver" "${target_ver:-未知}" "$target_tag"
+  } >> "$UPGRADE_LOG_FILE" 2>/dev/null || warn "写入升级日志失败: ${UPGRADE_LOG_FILE}"
+  chmod 0644 "$UPGRADE_LOG_FILE" 2>/dev/null || true
+
+  cmd_upgrade_apply "$current_ver" "$target_tag" "$target_ver" "$offline_explicit" 2>&1 | tee -a "$UPGRADE_LOG_FILE"
+  local rc="${PIPESTATUS[0]}"
+  return "$rc"
+}
+
+cmd_upgrade_apply() {
+  local current_ver="$1" target_tag="$2" target_ver="$3" offline_explicit="$4"
+  check_upgrade_disk_space
+  if [[ "$offline_explicit" -eq 0 ]]; then
     ALLOW_AUTO_OFFLINE=0
     TARGET_VERSION="$target_tag"
   fi
@@ -1807,7 +2085,7 @@ cmd_upgrade() {
   local backup="$LAST_BACKUP"
   if [[ -z "$backup" || ! -f "$backup" ]]; then
     rerror "升级中止：未找到本次升级生成的旧二进制备份，无法保证自动回滚；当前二进制可能已被替换，请立即检查 ${BIN_PATH}"
-    exit 1
+    return 1
   fi
   install_web_upgrade_trigger
 
@@ -1820,7 +2098,8 @@ cmd_upgrade() {
   fi
 
   if restart_and_verify_console_services "${svcs[@]}"; then
-    ok "升级成功：${current_ver} -> ${target_ver:-$target_tag}（仅重启控制台服务，未触碰任何 Docker 游戏容器；已保留最近 5 份 .bak 备份）"
+    prune_backups_and_temp
+    ok "升级成功：${current_ver} -> ${target_ver:-$target_tag}（仅重启控制台服务，未触碰任何 Docker 游戏容器；已保留最新 .bak 保底并清理过期备份/临时残留）"
     return 0
   fi
 
@@ -1836,7 +2115,7 @@ cmd_upgrade() {
     rollback_rc=1
     rerror "自动回滚失败：无法恢复备份 ${backup}！请立即人工执行 cp -a ${backup} ${BIN_PATH} 并检查服务状态"
   fi
-  exit 1
+  return 1
 }
 
 cmd_rollback() {
@@ -1931,6 +2210,11 @@ doctor_report() {
     d_ok "warno-auto-upgrade.timer 已启用（每日 04:00 左右自动安全升级）"
   else
     d_warn "warno-auto-upgrade.timer 未启用（可选：sudo bash ${INSTALLER_SELF} auto-upgrade enable）"
+  fi
+  if systemctl is-enabled --quiet warno-cleanup.timer 2>/dev/null; then
+    d_ok "warno-cleanup.timer 已启用（每日自动清理过期备份与临时残留）"
+  else
+    d_warn "warno-cleanup.timer 未启用（可选：重新执行安装激活，或手动 sudo bash ${INSTALLER_SELF} cleanup-backups）"
   fi
 
   echo "  ---- /opt/warno-web 权限边界 ----"
@@ -2070,7 +2354,7 @@ cmd_doctor() {
     dry_web_port="$(detect_web_port)"
     info "[dry-run] 将执行只读体检（不写入任何文件）："
     info "[dry-run] 1) ${BIN_PATH} doctor --db ${WEB_DB} --cert ${AGENT_CERT_FILE} --web-port ${dry_web_port} --agent-port ${AGENT_PORT}"
-    info "[dry-run] 2) 检查 systemd 状态（warno-agent / warno-watchdog / warno-web / warno-auto-upgrade.timer）"
+    info "[dry-run] 2) 检查 systemd 状态（warno-agent / warno-watchdog / warno-web / warno-auto-upgrade.timer / warno-cleanup.timer）"
     info "[dry-run] 3) 检查 ${WEB_DIR} 权限（0751）、config.json（0600）、data（0700）"
     info "[dry-run] 4) 检查 http://127.0.0.1:${dry_web_port}/api/health = 200"
     info "[dry-run] 5) 检查 Agent 证书有效期、磁盘/内存、日志轮转"
@@ -2082,7 +2366,22 @@ cmd_doctor() {
   doctor_report
 }
 
+cmd_cleanup_backups() {
+  if [[ $DRY_RUN -eq 1 ]]; then
+    info "[dry-run] cleanup-backups 预览：仅打印将清理的过期备份与临时残留，绝不删除任何文件"
+  else
+    info "开始清理过期备份与临时残留（保留策略：二进制备份最新 1 份保底 / 最多 5 份 / 7 天；临时残留 24 小时）"
+  fi
+  prune_backups_and_temp
+  if [[ $DRY_RUN -eq 1 ]]; then
+    info "[dry-run] 预览完成，未删除任何文件"
+  else
+    ok "备份与临时残留清理完成"
+  fi
+}
+
 main() {
+  ORIG_ARGS=("$@")
   parse_args "$@"
   case "$ACTION" in
     inspect) cmd_inspect ;;
@@ -2093,6 +2392,7 @@ main() {
     upgrade) cmd_upgrade ;;
     rollback) cmd_rollback ;;
     auto-upgrade) cmd_auto_upgrade ;;
+    cleanup-backups) cmd_cleanup_backups ;;
     doctor) cmd_doctor ;;
   esac
 }

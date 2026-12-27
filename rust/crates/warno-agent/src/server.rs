@@ -5,6 +5,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::State as AxumState;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use axum::routing::any;
+use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as HyperBuilder;
@@ -12,7 +13,7 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -248,7 +249,63 @@ pub fn agent_upgrade_capable() -> bool {
         && Path::new("/usr/local/sbin/warno-install.sh").is_file()
 }
 
-async fn spawn_agent_upgrade_unit() -> Result<(), String> {
+pub fn agent_force_upgrade_capable() -> bool {
+    if std::env::var("WARNO_UPGRADE_TRIGGER_CMD")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    Path::new("/etc/systemd/system/warno-upgrade-force.service").is_file()
+        && Path::new("/usr/local/sbin/warno-install.sh").is_file()
+}
+
+const UPGRADE_LOG_TAIL_BYTES: u64 = 128 * 1024;
+
+fn read_upgrade_log(max_lines: usize) -> Value {
+    let max_lines = max_lines.clamp(20, 200);
+    let path = std::env::var("WARNO_UPGRADE_LOG_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/var/log/warno-upgrade.log".to_string());
+    let p = Path::new(&path);
+    if !p.is_file() {
+        return json!({
+            "ok": true,
+            "exists": false,
+            "updated_at": Value::Null,
+            "lines": [],
+            "text": "尚无升级日志记录"
+        });
+    }
+    let updated_at = fs::metadata(p)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
+    let mut bytes = Vec::new();
+    if let Ok(mut f) = fs::File::open(p) {
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let start = len.saturating_sub(UPGRADE_LOG_TAIL_BYTES);
+        if f.seek(SeekFrom::Start(start)).is_ok() {
+            let _ = f.read_to_end(&mut bytes);
+        }
+    }
+    let content = String::from_utf8_lossy(&bytes);
+    let all_lines: Vec<String> = content.lines().map(ToString::to_string).collect();
+    let skip = all_lines.len().saturating_sub(max_lines);
+    let lines: Vec<String> = all_lines.into_iter().skip(skip).collect();
+    let text = lines.join("\n");
+    json!({
+        "ok": true,
+        "exists": true,
+        "updated_at": updated_at,
+        "lines": lines,
+        "text": text,
+    })
+}
+
+async fn spawn_agent_upgrade_unit(force: bool) -> Result<(), String> {
     let cmd_override = std::env::var("WARNO_UPGRADE_TRIGGER_CMD")
         .ok()
         .map(|s| s.trim().to_string())
@@ -260,8 +317,13 @@ async fn spawn_agent_upgrade_unit() -> Result<(), String> {
             .await
             .map_err(|e| format!("执行升级触发命令失败: {e}"))?
     } else {
+        let unit = if force {
+            "warno-upgrade-force.service"
+        } else {
+            "warno-upgrade.service"
+        };
         tokio::process::Command::new("systemctl")
-            .args(["start", "--no-block", "warno-upgrade.service"])
+            .args(["start", "--no-block", unit])
             .output()
             .await
             .map_err(|e| format!("执行 systemctl 失败: {e}"))?
@@ -422,6 +484,7 @@ async fn handle_health(ctx: &AppCtx) -> Response<Body> {
             "roster_mismatches": total_mismatches,
             "telemetry_alerts": alerts_count,
             "upgrade_capable": agent_upgrade_capable(),
+            "force_upgrade_capable": agent_force_upgrade_capable(),
             "containers": containers,
         }),
     )
@@ -753,6 +816,14 @@ async fn handle_get(
                 ),
             }
         }
+        "/upgrade-log" => {
+            let lines = query
+                .get("lines")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(80)
+                .clamp(20, 200);
+            json_resp(200, read_upgrade_log(lines))
+        }
         "/" | "/index.html" => json_resp(
             200,
             json!({
@@ -771,7 +842,7 @@ async fn handle_get(
                     "GET /health", "GET /servers", "GET /state", "GET /states",
                     "GET /events", "GET /log", "GET /debug", "GET /maps",
                     "GET /variables", "GET /deckguard", "GET /emptyrestart",
-                    "GET /backups",
+                    "GET /backups", "GET /upgrade-log",
                     "POST /ban", "POST /unban", "POST /ban-sync", "POST /admins",
                     "POST /maps", "POST /vars (410)", "POST /variables", "POST /rcon",
                     "POST /bans", "POST /restart", "POST /audit", "POST /deckguard",
@@ -828,12 +899,22 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
         .unwrap_or("system");
     match path {
         "/upgrade" => {
-            if !agent_upgrade_capable() {
+            let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let capable = if force {
+                agent_force_upgrade_capable()
+            } else {
+                agent_upgrade_capable()
+            };
+            if !capable {
                 return json_resp(
                     400,
                     json!({
                         "ok": false,
-                        "error": "本节点尚未激活一键升级服务，请先在终端执行一次: sudo bash /usr/local/sbin/warno-install.sh upgrade"
+                        "error": if force {
+                            "本节点尚未激活强制重装服务，请先在终端执行一次: sudo bash /usr/local/sbin/warno-install.sh upgrade"
+                        } else {
+                            "本节点尚未激活一键升级服务，请先在终端执行一次: sudo bash /usr/local/sbin/warno-install.sh upgrade"
+                        }
                     }),
                 );
             }
@@ -857,16 +938,27 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
             if let Ok(mut guard) = ctx.last_upgrade_trigger.lock() {
                 *guard = Some(Instant::now());
             }
-            ctx.audit
-                .record("upgrade", json!({ "from_version": AGENT_VERSION }));
-            match spawn_agent_upgrade_unit().await {
+            ctx.audit.record(
+                "upgrade",
+                json!({
+                    "from_version": AGENT_VERSION,
+                    "force": force,
+                    "mode": if force { "force_reinstall" } else { "upgrade" }
+                }),
+            );
+            match spawn_agent_upgrade_unit(force).await {
                 Ok(()) => json_resp(
                     202,
                     json!({
                         "ok": true,
                         "triggered": true,
+                        "force": force,
                         "current_version": AGENT_VERSION,
-                        "message": "已拉起独立升级服务，约 10 秒内完成（绝不重启游戏容器）"
+                        "message": if force {
+                            "已拉起独立强制重装服务，将重新拉取当前版本，约 10 秒内完成（绝不重启游戏容器）"
+                        } else {
+                            "已拉起独立升级服务，约 10 秒内完成（绝不重启游戏容器）"
+                        }
                     }),
                 ),
                 Err(e) => {
@@ -2198,6 +2290,10 @@ mod tests {
         .await;
         assert_eq!(s, 200);
         assert!(v.get("upgrade_capable").is_some_and(Value::is_boolean));
+        assert!(
+            v.get("force_upgrade_capable")
+                .is_some_and(Value::is_boolean)
+        );
 
         let (s, _) = call(
             &router,
@@ -2207,5 +2303,50 @@ mod tests {
         )
         .await;
         assert_eq!(s, 401);
+    }
+
+    #[tokio::test]
+    async fn upgrade_log_requires_auth_and_reads_temp_log_file() {
+        let (ctx, dir) = test_ctx(false, "tok123");
+        let log_path = dir.path().join("warno-upgrade.log");
+        let content = (1..=100)
+            .map(|i| format!("upgrade-line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&log_path, content).unwrap();
+        // SAFETY: 环境变量仅由本测试读写，并在测试结束前恢复。
+        unsafe {
+            std::env::set_var("WARNO_UPGRADE_LOG_FILE", &log_path);
+        }
+        let router = build_router(ctx);
+
+        let (s, _) = call(
+            &router,
+            HttpRequest::get("/upgrade-log")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, 401);
+
+        let (s, v) = call(
+            &router,
+            HttpRequest::get("/upgrade-log?lines=20")
+                .header("X-Agent-Token", "tok123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["exists"], true);
+        assert_eq!(v["lines"].as_array().unwrap().len(), 20);
+        assert_eq!(v["lines"][0], "upgrade-line-81");
+        assert_eq!(v["lines"][19], "upgrade-line-100");
+
+        // SAFETY: 恢复环境变量，避免影响同进程其他测试。
+        unsafe {
+            std::env::remove_var("WARNO_UPGRADE_LOG_FILE");
+        }
     }
 }

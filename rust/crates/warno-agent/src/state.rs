@@ -13,11 +13,11 @@ use warno_core::rcon::RconClient;
 
 pub const AGENT_VERSION: &str = match option_env!("WARNO_RELEASE_VERSION") {
     Some(v) => v,
-    None => "2.3.0",
+    None => "0.8.0-beta.1",
 };
 pub const AGENT_BUILD: &str = match option_env!("WARNO_RELEASE_VERSION") {
     Some(v) => v,
-    None => "rust-2.3.0",
+    None => "rust-2.3.1",
 };
 pub const MAX_EVENTS: usize = 800;
 pub const MAX_RAW_LINES: usize = 2000;

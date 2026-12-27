@@ -1,7 +1,7 @@
-# WARNO Server Console 2.0（WARNO 服务器控制台）
+# WARNO Server Console 2.0（WARNO 服务器控制台 · 0.8 Beta）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v2.3.0-blue.svg)](../../releases)
+[![Release](https://img.shields.io/badge/release-v0.8.0--beta.1-blue.svg)](../../releases)
 
 面向多节点 / 多容器 **WARNO 专用服务器**的纯 Rust 单文件控制台、实时卡组保安与游戏数据一键解包套件。
 
@@ -82,13 +82,13 @@ curl -fsSL https://raw.githubusercontent.com/themosthated258-cmyk/warno-server-c
 
 ## 零打扰满血自动更新
 
-- **网页端全集群傻瓜一键升级**：`warno-web` 后台每 24 小时巡检新版并在超管顶部弹出横幅；点击**【一键升级控制台】**即可勾选主控机与全部在线远程从节点一键安全升级（通过独立 `warno-upgrade.service` + 零参数窄权限白名单触发，脱离 Web 进程树绝不中断、先升从节点再升主控、升级完自动重连刷新界面）。
+- **网页端「一键全量更新中心」**：`warno-web` 后台每 24 小时巡检新版并在超管顶部弹出横幅；进入更新中心即可完成**程序升级 + 脚本自更新 + 游戏数据热更 + 更新日志查看 + 升级日志只读查看**（`/var/log/warno-upgrade.log`），还可勾选主控机与全部在线远程从节点一键安全升级（通过独立 `warno-upgrade.service` / `warno-upgrade-force.service` + 零参数窄权限白名单触发，脱离 Web 进程树绝不中断、先升从节点再升主控、升级完自动重连刷新界面）。
 - **命令行一键安全升级**：`sudo bash install.sh upgrade`（或 `curl ... | sudo bash -s -- upgrade`，已支持真实终端 `/dev/tty` 读随机 4 位确认码）自动比对 GitHub Release 最新版本；版本已一致时零写入零重启直接退出。有新版本则下载 `warno-linux-x86_64-musl` 与 `SHA256SUMS.txt` 强校验 SHA-256，验证新二进制 `--version` 可执行，备份旧二进制为 `/usr/local/bin/warno.bak-<时间戳>`，用同分区临时文件 + `mv -f` **原子替换**（绝不直接覆盖运行中的文件）。
 - **只重启控制台，不碰游戏房**：仅检测并重启处于 `active` 的 `warno-agent` / `warno-watchdog` /
   `warno-web`，随后最多等 10 秒逐个验证恢复 `active`，若 `warno-web` 在跑还验证
   `/api/health` 返回 200。**绝不重启任何 Docker 游戏容器**。
 - **失败自动回滚**：任一服务 10 秒内未恢复或健康检查失败，立即还原 `.bak-<时间戳>`、重新拉起
-  原有服务、输出醒目红色告警并以退出码 1 结束；保留最近 5 份备份自动清理更早的。
+  原有服务、输出醒目红色告警并以退出码 1 结束；备份保底保留最新 1 份、最多保留 5 份，并每日自动清理超过 7 天的备份与 24 小时临时残留（`cleanup-backups`，可通过 `warno-cleanup.timer` 或手动执行）。
 - **手动回滚**：`sudo bash install.sh rollback` 一键回滚至最近一次 `.bak-*` 并重启本机正在跑的
   控制台服务。
 - **可选凌晨 4 点自动升级**：`sudo bash install.sh auto-upgrade enable` 开启
@@ -131,7 +131,7 @@ curl -fsSL https://raw.githubusercontent.com/themosthated258-cmyk/warno-server-c
 |---|---|---|
 | `warno`（`rust/crates/warno-cli`） | Linux (`x86_64-musl`) | 纯静态单文件，支持 `agent` / `web` / `watchdog` / `probe` / `doctor` / `install-service` / `init-admin` / `setup` / `run` 子命令（升级与回滚由 `install.sh` 完成） |
 | `warno-tools.exe`（`rust/crates/warno-tools`） | Windows (`x86_64`) | 本地 WARNO 游戏数据解包、WebP 转码、战术数值导出、清单打包与热更推送工具 |
-| `install.sh` | Linux | 纯 Rust 2.0 统一安装/体检/封禁衔接/升级/回滚/定时自动升级入口（`inspect` / `fresh` / `attach` / `adopt-bans` / `node` / `upgrade` / `rollback` / `auto-upgrade` / `doctor`） |
+| `install.sh` | Linux | 纯 Rust 2.0 统一安装/体检/封禁衔接/升级/回滚/定时自动升级/过期清理入口（`inspect` / `fresh` / `attach` / `adopt-bans` / `node` / `upgrade` / `rollback` / `auto-upgrade` / `cleanup-backups` / `doctor`） |
 | `web/frontend/` | Web SPA | Vue 3 + TypeScript 前端源码（构建后内嵌于 `warno` 二进制） |
 | `tools/` | Windows | 游戏大版本更新一键同步脚本与自动更新日志生成器 |
 | `deploy/` | Linux | 部署教程、AI 一键部署提示词、4 套 Web 入口实战案例与可选主机加固附录 |
