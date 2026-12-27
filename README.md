@@ -1,7 +1,7 @@
 # WARNO Server Console 2.0（WARNO 服务器控制台）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v2.2.0-blue.svg)](../../releases)
+[![Release](https://img.shields.io/badge/release-v2.2.1-blue.svg)](../../releases)
 
 面向多节点 / 多容器 **WARNO 专用服务器**的纯 Rust 单文件控制台、实时卡组保安与游戏数据一键解包套件。
 
@@ -12,12 +12,25 @@
 > 所有命令、教程与配置中的 IP、域名、邮箱、Token、密码均为占位符，请替换成你自己的值，
 > 切勿把真实凭据提交到公开仓库或聊天记录。
 
-### 方式 1：一行命令在线安装 / 接入 / 升级（Linux）
+### 方式 1：一行命令在线体检 / 无损接入 / 升级（Linux）
 
-已有 WARNO 房间、想无损接入三件套（先只读体检并人工确认，绝不覆盖任何房间配置）：
+先对服务器做一次**纯只读全盘体检**（零写入，自动查房间、RCON 暴露、各房封禁人数与差异/坏行、配置隐患）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/themosthated258-cmyk/warno-server-console/main/install.sh -o /tmp/warno-install.sh && sudo bash /tmp/warno-install.sh attach
+curl -fsSL https://raw.githubusercontent.com/themosthated258-cmyk/warno-server-console/main/install.sh -o /tmp/warno-install.sh && sudo bash /tmp/warno-install.sh inspect
+```
+
+已有 WARNO 房间、想无损接入三件套（先只读体检 + 输入随机 4 位人工确认码 + 自动在各房 `settings/backup/` 留存接入前原始备份，绝不覆盖任何房间配置）：
+
+```bash
+sudo bash /tmp/warno-install.sh attach
+```
+
+老服多房间封禁不一致，或想导入外部旧黑名单并自动清洗 `#` 注释与溢出时间戳（`<= 2147483647`）：
+
+```bash
+sudo bash /tmp/warno-install.sh adopt-bans --dry-run
+sudo bash /tmp/warno-install.sh adopt-bans --import-bans /path/to/old_bans.ini
 ```
 
 远程从节点（仅装 `agent` + `watchdog`）或后续一键升级，直接把末尾换成 `node` / `upgrade` / `doctor`：
@@ -28,12 +41,14 @@ curl -fsSL https://raw.githubusercontent.com/themosthated258-cmyk/warno-server-c
 
 > 全新空机需要一并创建 WARNO 游戏房间容器（`fresh`）时，请直接用下方「方式 2」下载整合包解压后运行 `sudo bash install.sh fresh`（内含 `deploy/warno-deploy.sh` 与离线二进制）。
 
+- 纯只读体检用 `inspect`：零写入全面盘点系统、端口、房间配置雷区与各房封禁差异。
 - 全新空机用 `fresh`：一条龙完成开服、安装 `warno` 二进制、部署 `agent` / `watchdog` / `web`
   三件套、初始化超管、可选开启凌晨 4 点自动安全升级，并跑 `doctor` 终检。
-- 已有老服用 `attach`：先强制执行只读 `warno probe --full` 体检，人工确认绝不覆盖任何房间配置，
-  再只补装三件套。
+- 已有老服用 `attach`：先只读体检，确认后自动在各房 `settings/backup/` 留存接入前原始配置备份，
+  再补装三件套，并可按需把各房封禁名单无缝清洗对齐。
+- 封禁无缝衔接用 `adopt-bans`：先备份原文件再清洗 `#` 注释与溢出时间戳，把多房与可选外部黑名单取真并集原子写入全部房间，且自动同步进网页封禁列表。
 - 远程从节点用 `node`：只装 `agent` + `watchdog`，并打印主控机 `config.json` 占位对接模板。
-- 所有写操作前都会强制交互确认；只想预览可加 `--dry-run`。
+- 所有写操作前均强制**非交互拦截 + 随机 4 位人工确认码**（防止 AI/脚本擅自偷跑）；预览可加 `--dry-run`。
 
 ### 方式 2：下载 Release 群发 / 离线整合包
 
@@ -57,12 +72,11 @@ curl -fsSL https://raw.githubusercontent.com/themosthated258-cmyk/warno-server-c
 - 全部 4 个产物均附带 `SHA256SUMS.txt` 与 **SLSA Build Provenance** 溯源证明，可用
   `sha256sum -c SHA256SUMS.txt` 与 `gh attestation verify <文件> -R <OWNER>/<REPO>` 验真。
 
-### 方式 3：交给 AI 助手一步步安全部署
+### 方式 3：交给 AI 助手两段式安全部署（防 DSH / Agent 偷跑）
 
-直接打开 [`deploy/AI一键部署提示词.md`](deploy/AI一键部署提示词.md)，把其中的“托管提示词模板”
-整段复制给任意 AI 助手。它被强制要求：**先只读全盘调查 → 汇报风险并逐项征询你的决定 →
-给出“改什么 / 绝不碰什么 / 怎么回滚”清单 → 每步确认后再执行**，严禁擅自改防火墙、SSHD、
-Fail2Ban 或覆盖任何已有房间配置。
+直接打开 [`deploy/AI一键部署提示词.md`](deploy/AI一键部署提示词.md)，按内置的**物理断电两段式**操作：
+1. **先只发「阶段 1：纯只读体检提示词」**（正文零安装命令，AI 只能运行只读 `inspect` 并输出体检表与 6 道选择题，想偷跑也没命令可跑）；
+2. **你看完报告亲手填好《站长拍板决策单》后，再发「阶段 2：施工提示词」**——AI 只能按你的勾选结果分步执行，且遇到 `install.sh` 的随机 4 位人工确认码时必须由你本人确认。
 
 ---
 
@@ -108,8 +122,10 @@ Fail2Ban 或覆盖任何已有房间配置。
 - **数据解包与热更新流水线**：Windows 工具 `warno-tools.exe` 支持多核并发解包 Steam WARNO
   游戏数据（地图、师团、单位属性、WebP 卡图与 9 大战术数值数据集），支持直推自建服务器或发布到
   公开静态数据仓库免重启热更。
-- **冷启动一键热更**：首次登录超管后台，在【系统管理 → 数据与程序更新】点一次
-  **【一键 SHA-256 增量热更】**，即可免重启拉齐全部 3,484 项官方中文译名、师徽与兵牌图。
+- **冷启动一键热更与 Steam 头像免配即用**：首次登录超管后台，在【系统管理 → 数据与程序更新】点一次
+  **【一键 SHA-256 增量热更】**，即可免重启拉齐全部 3,484 项官方中文译名、师徽与兵牌图；玩家 Steam
+  头像默认免 Key 自动通过海外服务端代理并本地 7 天磁盘缓存直出（多房服主也可按教程可选配置 `STEAM_API_KEY`
+  开启 100 人批量极速模式）。
 
 ## 组件一览
 
@@ -117,7 +133,7 @@ Fail2Ban 或覆盖任何已有房间配置。
 |---|---|---|
 | `warno`（`rust/crates/warno-cli`） | Linux (`x86_64-musl`) | 纯静态单文件，支持 `agent` / `web` / `watchdog` / `probe` / `doctor` / `install-service` / `init-admin` / `setup` / `run` 子命令（升级与回滚由 `install.sh` 完成） |
 | `warno-tools.exe`（`rust/crates/warno-tools`） | Windows (`x86_64`) | 本地 WARNO 游戏数据解包、WebP 转码、战术数值导出、清单打包与热更推送工具 |
-| `install.sh` | Linux | 纯 Rust 2.0 统一安装/升级/回滚/定时自动升级/体检入口（`fresh` / `attach` / `node` / `upgrade` / `rollback` / `auto-upgrade` / `doctor`） |
+| `install.sh` | Linux | 纯 Rust 2.0 统一安装/体检/封禁衔接/升级/回滚/定时自动升级入口（`inspect` / `fresh` / `attach` / `adopt-bans` / `node` / `upgrade` / `rollback` / `auto-upgrade` / `doctor`） |
 | `web/frontend/` | Web SPA | Vue 3 + TypeScript 前端源码（构建后内嵌于 `warno` 二进制） |
 | `tools/` | Windows | 游戏大版本更新一键同步脚本与自动更新日志生成器 |
 | `deploy/` | Linux | 部署教程、AI 一键部署提示词、4 套 Web 入口实战案例与可选主机加固附录 |

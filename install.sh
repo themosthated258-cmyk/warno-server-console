@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # WARNO Server Console 2.0 公开分发版 - 纯 Rust 2.0 统一安装/升级/回滚/体检脚本
-# 版本: 2.2.0
+# 版本: 2.2.1
 #
 # 使用方式（请使用 root 或 sudo）:
+#   sudo bash install.sh inspect      # 纯只读全盘体检（系统/房间/封禁差异与隐患，零写入）
 #   sudo bash install.sh fresh        # 全新空机一条龙部署
-#   sudo bash install.sh attach       # 已有老服无损接入三件套
+#   sudo bash install.sh attach       # 已有老服无损接入三件套（接入前自动备份 + 可选封禁对齐）
+#   sudo bash install.sh adopt-bans   # 老服封禁无缝衔接（清洗坏行 + 多房/外部黑名单真并集写入）
 #   sudo bash install.sh node         # 仅安装远程从节点 agent + watchdog
 #   sudo bash install.sh upgrade      # 安全在线升级 /usr/local/bin/warno
 #   sudo bash install.sh rollback     # 一键回滚至最近一次 .bak-* 备份
@@ -13,23 +15,27 @@
 #   sudo bash install.sh doctor       # 只读体检（零副作用）
 #
 # 通用选项:
-#   --dry-run           仅打印将执行步骤，不改任何文件，无需确认
-#   --auto / --yes      仅用于 upgrade 与 auto-upgrade（跳过交互确认）
-#   --version <vX.Y.Z>  指定下载/升级的 Release 版本（默认 latest）
-#   --bin <path>        指定本地离线 warno 二进制（支持网盘/群发整合包离线安装）
-#   --force             upgrade 时即使版本一致也强制重新安装
-#   -h, --help          显示帮助
+#   --dry-run             仅打印将执行步骤，不改任何文件，无需确认
+#   --auto / --yes        仅用于 upgrade 与 auto-upgrade（跳过交互确认）
+#   --version <vX.Y.Z>    指定下载/升级的 Release 版本（默认 latest）
+#   --bin <path>          指定本地离线 warno 二进制（支持网盘/群发整合包离线安装）
+#   --import-bans <file>  adopt-bans / attach 可选导入外部旧封禁名单文件
+#   --rooms-dir <dir>     inspect / adopt-bans 可选显式指定房间配置父目录（默认自动从 Docker 发现）
+#   --force               upgrade 时即使版本一致也强制重新安装
+#   -h, --help            显示帮助
 #
 # 安全说明:
 #   - 在线下载强制使用 SHA256SUMS.txt 校验，校验失败立即退出，绝不覆盖旧二进制。
 #   - 二进制更新一律先写同分区临时文件，校验可执行后 mv -f 原子替换并保留 .bak 备份。
+#   - fresh / attach / node / adopt-bans / rollback 写操作强制要求人工输入随机 4 位确认码，
+#     防止 AI 助手或非交互脚本擅自替用户拍板执行。
 #   - upgrade/rollback 只重启 warno-agent / warno-watchdog / warno-web，
 #     绝不重启任何 Docker 游戏容器或房间。
 # ==============================================================================
 
 set -uo pipefail
 
-VERSION="2.2.0"
+VERSION="2.2.1"
 REPO="themosthated258-cmyk/warno-server-console"
 GITHUB_BASE="https://github.com/${REPO}"
 LATEST_API="https://api.github.com/repos/${REPO}/releases/latest"
@@ -100,10 +106,14 @@ WARNO Server Console 2.0 公开分发版 - 统一安装/升级/回滚/体检脚�
   sudo bash install.sh <子命令> [选项]
 
 子命令:
+  inspect       纯只读全盘体检（系统/端口/代理/Docker 房间/封禁差异与坏行/配置隐患，
+                零写入零副作用，适合作为 AI 两段式部署的第 1 阶段）
   fresh         全新空机一条龙：开服 + 安装 warno + 部署 agent/watchdog/web
                 + 初始化超管 + 可选每日凌晨 4 点自动安全升级 + doctor 终检
-  attach        已有老服无损接入三件套：先只读 warno probe --full 体检，
-                人工确认绝不覆盖任何房间配置后再安装 + 可选自动升级 + 终检
+  attach        已有老服无损接入三件套：只读体检 → 人工确认 → 自动在各房 settings/backup/
+                留存接入前原始基线备份 → 安装三件套 → 可选封禁清洗并集对齐 → doctor 终检
+  adopt-bans    老服封禁无缝衔接：先在各房 settings/backup/ 留存原文件备份，再清洗 # 注释
+                与超限时间戳（<=2147483647），将多房（含可选外部黑名单）取真并集原子写入各房
   node          远程从节点：只读 probe 确认后仅装 agent + watchdog，
                 并打印主控机 config.json 占位对接模板与查看敏感值的命令
   upgrade       安全在线升级 /usr/local/bin/warno（SHA-256 强校验、
@@ -114,13 +124,15 @@ WARNO Server Console 2.0 公开分发版 - 统一安装/升级/回滚/体检脚�
                 磁盘/内存/日志轮转，零副作用）
 
 选项:
-  --dry-run           仅打印将执行步骤，不改任何文件，无需确认
-  --auto, --yes       仅用于 upgrade 与 auto-upgrade，跳过交互确认
-  --version <vX.Y.Z>  指定下载/升级的 Release 版本（默认 latest）
-  --bin <path>        指定本地离线 warno 二进制（也自动探测脚本同目录的
-                      ./warno 或 ./warno-linux-x86_64-musl，用于完全离线安装）
-  --force             upgrade 时即使版本一致也强制重新安装
-  -h, --help          显示本帮助
+  --dry-run             仅打印将执行步骤，不改任何文件，无需确认
+  --auto, --yes         仅用于 upgrade 与 auto-upgrade，跳过交互确认
+  --version <vX.Y.Z>    指定下载/升级的 Release 版本（默认 latest）
+  --bin <path>          指定本地离线 warno 二进制（也自动探测脚本同目录的
+                        ./warno 或 ./warno-linux-x86_64-musl，用于完全离线安装）
+  --import-bans <file>  adopt-bans / attach 可选导入外部旧封禁名单文件
+  --rooms-dir <dir>     inspect / adopt-bans 可选指定房间配置父目录（默认自动从 Docker 发现）
+  --force               upgrade 时即使版本一致也强制重新安装
+  -h, --help            显示本帮助
 
 环境变量（用于 fresh/attach 配置 systemd 服务，可按需覆盖）:
   WEB_PORT=8765
@@ -129,11 +141,14 @@ WARNO Server Console 2.0 公开分发版 - 统一安装/升级/回滚/体检脚�
   IMAGE_BASE_URL=          (可选：独立图片 CDN 前缀，如 https://img.<YOUR_DOMAIN>)
 
 示例:
+  sudo bash install.sh inspect
   sudo bash install.sh fresh
   sudo bash install.sh attach --dry-run
+  sudo bash install.sh adopt-bans --dry-run
+  sudo bash install.sh adopt-bans --import-bans /path/to/old_bans.ini
   sudo bash install.sh node
   sudo bash install.sh upgrade --auto
-  sudo bash install.sh upgrade --version v2.2.0
+  sudo bash install.sh upgrade --version v2.2.1
   sudo bash install.sh upgrade --bin ./warno-linux-x86_64-musl
   sudo bash install.sh rollback
   sudo bash install.sh auto-upgrade enable
@@ -149,6 +164,8 @@ FORCE=0
 TARGET_VERSION="latest"
 LOCAL_BIN=""
 AUTO_SUB=""
+IMPORT_BANS_FILE=""
+ROOMS_DIR_OVERRIDE=""
 
 parse_args() {
   while (($#)); do
@@ -158,12 +175,12 @@ parse_args() {
       --force) FORCE=1 ;;
       --version)
         shift
-        [[ $# -gt 0 && -n "$1" ]] || die "--version 需要一个版本号，例如 v2.2.0"
+        [[ $# -gt 0 && -n "$1" ]] || die "--version 需要一个版本号，例如 v2.2.1"
         TARGET_VERSION="$1"
         ;;
       --version=*)
         TARGET_VERSION="${1#--version=}"
-        [[ -n "$TARGET_VERSION" ]] || die "--version 需要一个版本号，例如 v2.2.0"
+        [[ -n "$TARGET_VERSION" ]] || die "--version 需要一个版本号，例如 v2.2.1"
         ;;
       --bin)
         shift
@@ -173,6 +190,24 @@ parse_args() {
       --bin=*)
         LOCAL_BIN="${1#--bin=}"
         [[ -n "$LOCAL_BIN" ]] || die "--bin 需要一个本地二进制路径"
+        ;;
+      --import-bans)
+        shift
+        [[ $# -gt 0 && -n "$1" ]] || die "--import-bans 需要一个文件路径"
+        IMPORT_BANS_FILE="$1"
+        ;;
+      --import-bans=*)
+        IMPORT_BANS_FILE="${1#--import-bans=}"
+        [[ -n "$IMPORT_BANS_FILE" ]] || die "--import-bans 需要一个文件路径"
+        ;;
+      --rooms-dir)
+        shift
+        [[ $# -gt 0 && -n "$1" ]] || die "--rooms-dir 需要一个目录路径"
+        ROOMS_DIR_OVERRIDE="$1"
+        ;;
+      --rooms-dir=*)
+        ROOMS_DIR_OVERRIDE="${1#--rooms-dir=}"
+        [[ -n "$ROOMS_DIR_OVERRIDE" ]] || die "--rooms-dir 需要一个目录路径"
         ;;
       -h|--help)
         usage
@@ -200,12 +235,12 @@ parse_args() {
   fi
 
   case "$ACTION" in
-    fresh|attach|node|upgrade|rollback|auto-upgrade|doctor) ;;
+    inspect|fresh|attach|adopt-bans|node|upgrade|rollback|auto-upgrade|doctor) ;;
     *) die "未知子命令: $ACTION（使用 --help 查看用法）" ;;
   esac
 
   if [[ $ASSUME_YES -eq 1 && "$ACTION" != "upgrade" && "$ACTION" != "auto-upgrade" ]]; then
-    die "--auto / --yes 仅可用于 upgrade 与 auto-upgrade；fresh/attach/node 写操作必须人工交互确认"
+    die "--auto / --yes 仅可用于 upgrade 与 auto-upgrade；fresh/attach/adopt-bans/node/rollback 写操作必须人工输入随机确认码"
   fi
 
   if [[ "$ACTION" == "auto-upgrade" ]]; then
@@ -236,21 +271,32 @@ check_arch() {
   esac
 }
 
+gen_confirm_code() {
+  local charset="ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+  local code="" i=0 idx=0 len=${#charset}
+  for ((i = 0; i < 4; i++)); do
+    idx=$((RANDOM % len))
+    code+="${charset:$idx:1}"
+  done
+  printf '%s' "$code"
+}
+
 confirm_or_abort() {
   local prompt="${1:-是否继续？}"
   if [[ $DRY_RUN -eq 1 ]]; then
     return 0
   fi
   if [[ ! -t 0 ]]; then
-    die "当前不是交互终端，写操作已取消。请登录服务器终端人工执行（$prompt）"
+    die "当前不是交互终端，写操作已拦截。请由机主本人登录交互终端执行，或改用只读 inspect / --dry-run（$prompt）"
   fi
-  local ans=""
-  printf '%s\n' "$prompt"
-  read -r -p "输入 y/yes 继续，其它任意输入取消: " ans || true
-  case "${ans,,}" in
-    y|yes) ;;
-    *) die "用户已取消，未做任何修改" ;;
-  esac
+  local code="" ans=""
+  code="$(gen_confirm_code)"
+  printf '\n%s%s%s\n' "$C_YELLOW$C_BOLD" "$prompt" "$C_RESET"
+  printf '【人工确认门禁】为防止 AI / 自动化脚本越权代劳，请手动输入随机 4 位确认码 %s%s%s 继续（其它任意输入取消）: ' "$C_RED$C_BOLD" "$code" "$C_RESET"
+  read -r ans || true
+  if [[ "${ans^^}" != "$code" ]]; then
+    die "确认码不匹配（已取消），未对系统做任何修改"
+  fi
 }
 
 ask_yes_no() {
@@ -1135,42 +1181,445 @@ EOF
   fi
 }
 
+ROOM_SETTINGS_DIRS=()
+ROOM_SETTINGS_NAMES=()
+INSPECT_ISSUES_CRIT=0
+INSPECT_ISSUES_WARN=0
+BANS_NEED_ATTENTION=0
+
+discover_room_settings_dirs() {
+  ROOM_SETTINGS_DIRS=()
+  ROOM_SETTINGS_NAMES=()
+  local seen_paths=$'\n'
+
+  if [[ -n "$ROOMS_DIR_OVERRIDE" ]]; then
+    [[ -d "$ROOMS_DIR_OVERRIDE" ]] || die "--rooms-dir 指定的目录不存在: ${ROOMS_DIR_OVERRIDE}"
+    if [[ -f "${ROOMS_DIR_OVERRIDE}/variables.ini" || -f "${ROOMS_DIR_OVERRIDE}/banned_clients.ini" ]]; then
+      ROOM_SETTINGS_DIRS+=("$ROOMS_DIR_OVERRIDE")
+      ROOM_SETTINGS_NAMES+=("$(basename -- "$(dirname -- "$ROOMS_DIR_OVERRIDE")")/$(basename -- "$ROOMS_DIR_OVERRIDE")")
+      return 0
+    fi
+    local d="" sub=""
+    for d in "${ROOMS_DIR_OVERRIDE}"/*; do
+      [[ -d "$d" ]] || continue
+      if [[ -d "${d}/settings" ]]; then
+        sub="${d}/settings"
+      elif [[ -f "${d}/variables.ini" || -f "${d}/banned_clients.ini" ]]; then
+        sub="$d"
+      else
+        continue
+      fi
+      ROOM_SETTINGS_DIRS+=("$sub")
+      ROOM_SETTINGS_NAMES+=("$(basename -- "$d")")
+    done
+    return 0
+  fi
+
+  command -v docker >/dev/null 2>&1 || return 0
+  local cname="" line="" src="" dst=""
+  while IFS= read -r cname; do
+    [[ -n "$cname" ]] || continue
+    while IFS=$'\t' read -r src dst; do
+      [[ -n "$src" && -d "$src" ]] || continue
+      if [[ "$dst" == *settings* || -f "${src}/variables.ini" || -f "${src}/banned_clients.ini" ]]; then
+        if [[ "$seen_paths" != *$'\n'"${src}"$'\n'* ]]; then
+          seen_paths+="${src}"$'\n'
+          ROOM_SETTINGS_DIRS+=("$src")
+          ROOM_SETTINGS_NAMES+=("$cname")
+        fi
+        break
+      fi
+    done < <(docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\t"}}{{.Destination}}{{"\n"}}{{end}}{{end}}' "$cname" 2>/dev/null || true)
+  done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | sort || true)
+}
+
+backup_rooms_pre_attach() {
+  discover_room_settings_dirs
+  if ((${#ROOM_SETTINGS_DIRS[@]} == 0)); then
+    info "未发现需要留存基线备份的本地房间目录"
+    return 0
+  fi
+  local ts="" i=0 sdir="" rname="" bdir="" fname="" backed=0
+  ts="$(date +%Y%m%d-%H%M%S)"
+  step "接入前自动留存各老房间原始配置基线到 settings/backup/（绝不修改原文件）"
+  for ((i = 0; i < ${#ROOM_SETTINGS_DIRS[@]}; i++)); do
+    sdir="${ROOM_SETTINGS_DIRS[$i]}"
+    rname="${ROOM_SETTINGS_NAMES[$i]}"
+    bdir="${sdir}/backup"
+    mkdir -p "$bdir" || warn "无法创建备份目录 ${bdir}，跳过该房间基线备份"
+    for fname in variables.ini maps.txt banned_clients.ini admins.ini; do
+      if [[ -f "${sdir}/${fname}" ]]; then
+        cp -p "${sdir}/${fname}" "${bdir}/${fname}.bak-${ts}-pre-attach" 2>/dev/null \
+          && backed=$((backed + 1)) || warn "备份失败: ${sdir}/${fname}"
+      fi
+    done
+    info "  ${rname}: 原始配置已留档至 ${bdir}/"
+  done
+  ok "接入前原始基线备份完成（共归档 ${backed} 个文件，原文件零改动）"
+}
+
+audit_rooms_seamless() {
+  BANS_NEED_ATTENTION=0
+  discover_room_settings_dirs
+  echo "  ---- WARNO 老房间无缝衔接体检（只读）----"
+  if ((${#ROOM_SETTINGS_DIRS[@]} == 0)); then
+    info "未检测到本机挂载的 WARNO 房间 settings 目录（若是全新空机属正常）"
+    return 0
+  fi
+
+  local union_tmp="" i=0 sdir="" rname="" bfile=""
+  union_tmp="$(mktemp "${TMPDIR:-/tmp}/.warno_bans_union.XXXXXX")"
+  local -a room_valid_counts=()
+  local total_comments=0 total_overflow=0
+
+  for ((i = 0; i < ${#ROOM_SETTINGS_DIRS[@]}; i++)); do
+    sdir="${ROOM_SETTINGS_DIRS[$i]}"
+    rname="${ROOM_SETTINGS_NAMES[$i]}"
+    bfile="${sdir}/banned_clients.ini"
+    local cnt=0 cmts=0 ovf=0
+    if [[ -f "$bfile" ]]; then
+      local stats=""
+      stats="$(awk '
+        BEGIN { valid=0; cmt=0; ovf=0; }
+        {
+          gsub(/\r$/, "", $0);
+          if (NR == 1) sub(/^\xef\xbb\xbf/, "", $0);
+          line = $0;
+          gsub(/^[ \t]+|[ \t]+$/, "", line);
+          if (line == "") next;
+          if (substr(line, 1, 1) == "#") { cmt++; next; }
+          if (substr(line, 1, 1) == ";" || (substr(line, 1, 1) == "[" && substr(line, length(line), 1) == "]")) next;
+          eq = index(line, "=");
+          if (eq > 0) {
+            id = substr(line, 1, eq - 1);
+            ts = substr(line, eq + 1);
+            gsub(/^[ \t]+|[ \t]+$/, "", id);
+            gsub(/^[ \t]+|[ \t]+$/, "", ts);
+            if (id ~ /^[0-9]+$/ && ts ~ /^[0-9]+(\.[0-9]+)?$/) {
+              val = int(ts + 0);
+              if (val > 2147483647) { ovf++; val = 2147483647; }
+              if (!(id in seen) || val > seen[id]) seen[id] = val;
+            }
+          }
+        }
+        END {
+          for (k in seen) { valid++; printf "ENTRY\t%s\t%d\n", k, seen[k] > out; }
+          printf "%d %d %d\n", valid, cmt, ovf;
+        }
+      ' out="$union_tmp.room.$i" "$bfile")"
+      read -r cnt cmts ovf <<< "$stats"
+      if [[ -f "$union_tmp.room.$i" ]]; then
+        cat "$union_tmp.room.$i" >> "$union_tmp"
+        rm -f "$union_tmp.room.$i"
+      fi
+    fi
+    room_valid_counts+=("$cnt")
+    total_comments=$((total_comments + cmts))
+    total_overflow=$((total_overflow + ovf))
+
+    if ((cmts > 0)); then
+      rerror "[CRITICAL] ${rname}: banned_clients.ini 含 ${cmts} 行 # 注释（BUG-015 会导致游戏服崩溃）"
+      INSPECT_ISSUES_CRIT=$((INSPECT_ISSUES_CRIT + 1))
+      BANS_NEED_ATTENTION=1
+    fi
+    if ((ovf > 0)); then
+      rerror "[CRITICAL] ${rname}: banned_clients.ini 含 ${ovf} 条时间戳 > 2147483647（int32 溢出失效）"
+      INSPECT_ISSUES_CRIT=$((INSPECT_ISSUES_CRIT + 1))
+      BANS_NEED_ATTENTION=1
+    fi
+
+    if [[ ! -f "${sdir}/maps.txt" && -f "${sdir}/maps.ini" ]]; then
+      warn "[WARN] ${rname}: 仅有旧版 maps.ini 而缺少 maps.txt（WARNO 服务端只认 maps.txt 裸地图代码）"
+      INSPECT_ISSUES_WARN=$((INSPECT_ISSUES_WARN + 1))
+    fi
+    if [[ -f "${sdir}/variables.ini" ]]; then
+      if grep -qiE '^[[:space:]]*InverseSpawnPoints[[:space:]]*=[[:space:]]*1([[:space:]]|$)' "${sdir}/variables.ini"; then
+        warn "[WARN] ${rname}: variables.ini 设置了 InverseSpawnPoints = 1（会锁死反边跳过随机出生点，建议 0 + MustRandomizeStartingPoints=1）"
+        INSPECT_ISSUES_WARN=$((INSPECT_ISSUES_WARN + 1))
+      fi
+      if grep -qE '^[[:space:]]*ServerName[[:space:]]*=.*[][]' "${sdir}/variables.ini"; then
+        warn "[WARN] ${rname}: variables.ini 的 ServerName 含 [ 或 ]，与 RCON 语法冲突"
+        INSPECT_ISSUES_WARN=$((INSPECT_ISSUES_WARN + 1))
+      fi
+    fi
+  done
+
+  local union_count=0
+  if [[ -s "$union_tmp" ]]; then
+    union_count="$(awk -F'\t' '{seen[$2]=1} END{print length(seen)}' "$union_tmp")"
+  fi
+  rm -f "$union_tmp"
+
+  local diff_rooms=0
+  for ((i = 0; i < ${#ROOM_SETTINGS_DIRS[@]}; i++)); do
+    rname="${ROOM_SETTINGS_NAMES[$i]}"
+    local rc="${room_valid_counts[$i]}"
+    local missing=$((union_count - rc))
+    if ((missing > 0)); then
+      diff_rooms=$((diff_rooms + 1))
+      BANS_NEED_ATTENTION=1
+      warn "[WARN] ${rname}: 现有有效封禁 ${rc} 人，比全服并集（${union_count} 人）少 ${missing} 人"
+      INSPECT_ISSUES_WARN=$((INSPECT_ISSUES_WARN + 1))
+    else
+      ok "[OK]   ${rname}: 现有有效封禁 ${rc} 人（与全服并集 ${union_count} 人一致）"
+    fi
+  done
+
+  if ((BANS_NEED_ATTENTION == 1)); then
+    info "提示：可用 'sudo bash install.sh adopt-bans --dry-run' 预览清洗坏行并把全服 ${union_count} 名封禁玩家取并集写入所有房间"
+  fi
+}
+
+cmd_inspect() {
+  INSPECT_ISSUES_CRIT=0
+  INSPECT_ISSUES_WARN=0
+  step "WARNO 纯只读全盘体检（inspect · 零写入零副作用）"
+
+  echo "  ---- 系统与资源 ----"
+  if [[ -f /etc/os-release ]]; then
+    awk -F= '/^(PRETTY_NAME|ID|VERSION_ID)=/{print "  " $0}' /etc/os-release
+  fi
+  echo "  Kernel  : $(uname -r 2>/dev/null || echo unknown) ($(uname -m 2>/dev/null || echo unknown))"
+  echo "  CPU/Mem : $(nproc 2>/dev/null || echo '?') vCPU | $(free -h 2>/dev/null | awk '/^Mem:/{print "总计 " $2 ", 可用 " $7}' || echo 'N/A')"
+  echo "  Disk /  : $(df -h / 2>/dev/null | awk 'NR==2{print "已用 " $3 "/" $2 " (" $5 ")"}' || echo 'N/A')"
+
+  echo "  ---- 端口、反代与防火墙现状 ----"
+  local svc="" st=""
+  for svc in docker nginx caddy 1panel cloudflared cloudflared-warno ufw fail2ban warno-agent warno-watchdog warno-web warno-auto-upgrade.timer; do
+    if command -v systemctl >/dev/null 2>&1; then
+      st="$(systemctl is-active "$svc" 2>/dev/null || true)"
+      [[ -n "$st" && "$st" != "inactive" && "$st" != "unknown" ]] && echo "  服务 ${svc}: ${st}"
+    fi
+  done
+  if command -v ss >/dev/null 2>&1; then
+    local ports=""
+    ports="$(ss -lntp 2>/dev/null | grep -E ':(80|443|8765|8766|27960|27725)\b' || true)"
+    if [[ -n "$ports" ]]; then
+      echo "  关键端口监听："
+      printf '%s\n' "$ports" | sed 's/^/    /'
+      if printf '%s\n' "$ports" | grep -qE '(0\.0\.0\.0|\*|\[::\]):27725\b'; then
+        rerror "[CRITICAL] 检测到 RCON 端口 27725 绑定在全网地址，请立即排查防火墙与容器映射！"
+        INSPECT_ISSUES_CRIT=$((INSPECT_ISSUES_CRIT + 1))
+      fi
+    else
+      echo "  关键端口（80/443/8765/27960/27725）当前均未监听"
+    fi
+  fi
+
+  echo "  ---- 已有控制台二进制与配置 ----"
+  if [[ -x "$BIN_PATH" ]]; then
+    ok "已安装 ${BIN_PATH} ($("$BIN_PATH" --version 2>/dev/null || echo unknown))"
+  else
+    info "尚未安装 ${BIN_PATH}"
+  fi
+  [[ -f "$WEB_CONFIG" ]] && info "已存在 ${WEB_CONFIG}（后续接入绝不覆盖）" || info "尚无 ${WEB_CONFIG}"
+  [[ -f "$WEB_DB" ]] && info "已存在 ${WEB_DB}（保留全部既有账号/日志）" || info "尚无 ${WEB_DB}"
+
+  local probe_bin=""
+  if [[ -n "$LOCAL_BIN" && -x "$LOCAL_BIN" ]]; then
+    probe_bin="$LOCAL_BIN"
+  elif [[ -x "$BIN_PATH" ]]; then
+    probe_bin="$BIN_PATH"
+  fi
+  if [[ -n "$probe_bin" && -z "$ROOMS_DIR_OVERRIDE" ]]; then
+    step "附带执行只读深度探测：${probe_bin} probe --full"
+    "$probe_bin" probe --full || warn "warno probe --full 返回非零，请核对上方输出"
+  fi
+
+  audit_rooms_seamless
+
+  echo
+  if ((INSPECT_ISSUES_CRIT > 0)); then
+    rerror "只读体检汇总：发现 ${INSPECT_ISSUES_CRIT} 项 CRITICAL 严重隐患，${INSPECT_ISSUES_WARN} 项 WARN 建议项（未对系统做任何修改）"
+  else
+    ok "只读体检汇总：0 项 CRITICAL，${INSPECT_ISSUES_WARN} 项 WARN 建议项（未对系统做任何修改）"
+  fi
+  return 0
+}
+
+cmd_adopt_bans() {
+  local skip_confirm="${1:-0}"
+  step "adopt-bans 老服封禁名单无缝衔接（清洗坏行 + 全房真并集写入）"
+  if [[ -n "$IMPORT_BANS_FILE" && ! -f "$IMPORT_BANS_FILE" ]]; then
+    die "--import-bans 指定的文件不存在: ${IMPORT_BANS_FILE}"
+  fi
+
+  discover_room_settings_dirs
+  if ((${#ROOM_SETTINGS_DIRS[@]} == 0)); then
+    die "未发现任何 WARNO 房间 settings 目录（请确认 Docker 容器已挂载 settings，或用 --rooms-dir <目录> 指定）"
+  fi
+
+  local tmp_dir="" merged_file="" ext_count=0 total_union=0 i=0 sdir="" rname="" bfile=""
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/.warno_adopt_bans.XXXXXX")"
+  merged_file="${tmp_dir}/merged_banned_clients.ini"
+
+  local -a awk_inputs=()
+  for ((i = 0; i < ${#ROOM_SETTINGS_DIRS[@]}; i++)); do
+    bfile="${ROOM_SETTINGS_DIRS[$i]}/banned_clients.ini"
+    if [[ -f "$bfile" ]]; then
+      awk_inputs+=("$bfile")
+    fi
+  done
+  if [[ -n "$IMPORT_BANS_FILE" ]]; then
+    awk_inputs+=("$IMPORT_BANS_FILE")
+  fi
+
+  local parse_summary=""
+  if ((${#awk_inputs[@]} > 0)); then
+    parse_summary="$(awk '
+      BEGIN { cmt=0; ovf=0; raw_rows=0; }
+      {
+        gsub(/\r$/, "", $0);
+        if (FNR == 1) sub(/^\xef\xbb\xbf/, "", $0);
+        line = $0;
+        gsub(/^[ \t]+|[ \t]+$/, "", line);
+        if (line == "") next;
+        if (substr(line, 1, 1) == "#") { cmt++; next; }
+        if (substr(line, 1, 1) == ";" || (substr(line, 1, 1) == "[" && substr(line, length(line), 1) == "]")) next;
+        id = ""; val = 0;
+        eq = index(line, "=");
+        if (eq > 0) {
+          id = substr(line, 1, eq - 1);
+          ts = substr(line, eq + 1);
+          gsub(/^[ \t]+|[ \t]+$/, "", id);
+          gsub(/^[ \t]+|[ \t]+$/, "", ts);
+          if (id ~ /^[0-9]+$/ && ts ~ /^[0-9]+(\.[0-9]+)?$/) {
+            val = int(ts + 0);
+          } else {
+            next;
+          }
+        } else if (line ~ /^[0-9]+$/) {
+          id = line;
+          val = 2147483647;
+        } else {
+          next;
+        }
+        if (val <= 0) next;
+        if (val > 2147483647) { ovf++; val = 2147483647; }
+        raw_rows++;
+        if (!(id in max_ts) || val > max_ts[id]) max_ts[id] = val;
+      }
+      END {
+        n = 0;
+        for (k in max_ts) {
+          n++;
+          printf "%s = %d\n", k, max_ts[k] > raw_out;
+        }
+        printf "%d %d %d %d\n", n, cmt, ovf, raw_rows;
+      }
+    ' raw_out="${tmp_dir}/unsorted.txt" "${awk_inputs[@]}")"
+  else
+    parse_summary="0 0 0 0"
+  fi
+
+  local cmt_cleaned=0 ovf_clamped=0 raw_rows=0
+  read -r total_union cmt_cleaned ovf_clamped raw_rows <<< "$parse_summary"
+
+  {
+    printf '[bans]\n'
+    if [[ -s "${tmp_dir}/unsorted.txt" ]]; then
+      LC_ALL=C sort -t' ' -k1,1n "${tmp_dir}/unsorted.txt"
+    fi
+  } > "$merged_file"
+
+  echo "发现目标房间数 : ${#ROOM_SETTINGS_DIRS[@]} 个"
+  [[ -n "$IMPORT_BANS_FILE" ]] && echo "外部导入名单   : ${IMPORT_BANS_FILE}"
+  echo "合并去重总人数 : ${total_union} 人（将清洗 # 注释 ${cmt_cleaned} 行、钳制超限时间戳 ${ovf_clamped} 条至 <= 2147483647）"
+  for ((i = 0; i < ${#ROOM_SETTINGS_DIRS[@]}; i++)); do
+    echo "  - ${ROOM_SETTINGS_NAMES[$i]}  (${ROOM_SETTINGS_DIRS[$i]}/banned_clients.ini)"
+  done
+
+  if [[ $DRY_RUN -eq 1 ]]; then
+    info "[dry-run] 预览完毕，未写入任何房间文件（合并结果共 ${total_union} 人）"
+    rm -rf -- "$tmp_dir"
+    return 0
+  fi
+
+  if [[ "$skip_confirm" != "1" ]]; then
+    confirm_or_abort "确认先备份各房原 banned_clients.ini 到 settings/backup/，再将清洗后的 ${total_union} 名封禁真并集原子写入全部 ${#ROOM_SETTINGS_DIRS[@]} 个房间？"
+  fi
+
+  local ts="" bdir="" atomic_dst=""
+  ts="$(date +%Y%m%d-%H%M%S)"
+  for ((i = 0; i < ${#ROOM_SETTINGS_DIRS[@]}; i++)); do
+    sdir="${ROOM_SETTINGS_DIRS[$i]}"
+    rname="${ROOM_SETTINGS_NAMES[$i]}"
+    bfile="${sdir}/banned_clients.ini"
+    bdir="${sdir}/backup"
+    mkdir -p "$bdir" || { rm -rf -- "$tmp_dir"; die "创建备份目录失败: ${bdir}"; }
+    if [[ -f "$bfile" ]]; then
+      cp -p "$bfile" "${bdir}/banned_clients.ini.bak-${ts}-adopt" || { rm -rf -- "$tmp_dir"; die "备份原封禁文件失败: ${bfile}"; }
+    fi
+    atomic_dst="${sdir}/.banned_clients.ini.tmp.$$"
+    cp "$merged_file" "$atomic_dst" || { rm -rf -- "$tmp_dir"; die "写入临时封禁文件失败: ${atomic_dst}"; }
+    mv -f "$atomic_dst" "$bfile" || { rm -rf -- "$tmp_dir"; die "原子替换封禁文件失败: ${bfile}"; }
+    # 立即自检：严禁出现 # 注释或 > 2147483647 时间戳
+    if grep -q '^[[:space:]]*#' "$bfile"; then
+      rm -rf -- "$tmp_dir"
+      die "安全自检失败：${bfile} 中检测到非法 # 注释"
+    fi
+    ok "已原子写入 ${rname}: ${total_union} 名封禁（原文件已留档至 ${bdir}/）"
+  done
+
+  rm -rf -- "$tmp_dir"
+  ok "全部 ${#ROOM_SETTINGS_DIRS[@]} 个房间封禁名单已无缝清洗对齐（0 注释、0 溢出）！"
+  info "若 warno-web 正在运行，后台会在 5 秒~5 分钟内自动同步进网页端封禁列表，无需重启游戏容器。"
+}
+
 cmd_attach() {
   step "attach 已有老服无损接入计划"
   cat <<EOF
 将执行：
-  1. 获取/暂存并校验 warno 二进制（不先改动系统），强制只读运行 warno probe --full
-  2. 展示体检结果并等待你人工确认
-  3. 确认后原子安装 ${BIN_PATH}，同步安装脚本
-  4. 创建/修正目录与所有者，生成 Agent Token（已有 ${AGENT_ENV_FILE} 则保留不覆盖）
-  5. warno install-service 生成/更新三件套 systemd 单元并启动
-  6. 仅当 ${WEB_CONFIG} 不存在时写入本机对接配置；已有配置绝不覆盖
-  7. 仅在数据库无管理员时交互执行 warno init-admin
-  8. 可选开启每日凌晨 4 点自动安全升级定时器
-  9. doctor 只读终检
-绝不碰：任何已有房间 variables.ini / maps.txt / banned_clients.ini / params_for_ai.json
+  1. 获取/暂存并校验 warno 二进制（不先改动系统），强制只读运行 warno probe --full 与房间无缝体检
+  2. 展示体检结果并要求人工输入随机 4 位确认码
+  3. 确认后先在各老房间 settings/backup/ 自动留存接入前原始配置基线（原文件零改动）
+  4. 原子安装 ${BIN_PATH}，同步安装脚本
+  5. 创建/修正目录与所有者，生成 Agent Token（已有 ${AGENT_ENV_FILE} 则保留不覆盖）
+  6. warno install-service 生成/更新三件套 systemd 单元并启动
+  7. 仅当 ${WEB_CONFIG} 不存在时写入本机对接配置；已有配置绝不覆盖
+  8. 仅在数据库无管理员时交互执行 warno init-admin
+  9. 若检测到各房封禁差异/坏行或指定了 --import-bans，询问是否执行 adopt-bans 清洗并全房对齐（默认不改）
+ 10. 可选开启每日凌晨 4 点自动安全升级定时器 + doctor 只读终检
+绝不碰：默认绝不改写任何已有房间 variables.ini / maps.txt / banned_clients.ini / params_for_ai.json
        任何已有 ${WEB_CONFIG} 与已启用的管理员账号数据
 EOF
 
   if [[ $DRY_RUN -eq 1 ]]; then
     print_dry_binary_plan
-    info "[dry-run] 将运行只读 warno probe --full；展示结果后要求人工确认"
-    info "[dry-run] 确认后将部署三件套、保留已有配置、可选开启定时器并运行 doctor"
+    info "[dry-run] 将运行只读 warno probe --full + 房间封禁/配置体检；展示结果后要求输入随机 4 位确认码"
+    info "[dry-run] 确认后将自动留存各房原始基线备份至 settings/backup/，部署三件套并运行 doctor"
     return 0
   fi
 
   need_root
   stage_warno_binary 1
   run_probe_readonly
-  confirm_or_abort "请人工核对以上只读体检结果。确认继续接入，且承诺绝不覆盖任何已有房间配置？"
+  audit_rooms_seamless
+  confirm_or_abort "请人工核对以上只读体检结果。确认继续接入，且承诺先在各房 settings/backup/ 留存原始基线、不覆盖任何房间配置？"
 
+  backup_rooms_pre_attach
   ensure_warno_binary
   setup_local_console
+
+  if [[ -n "$IMPORT_BANS_FILE" || "$BANS_NEED_ATTENTION" == "1" ]]; then
+    echo
+    info "体检发现老房间存在封禁差异/坏行，或你指定了外部封禁文件。"
+    if ask_yes_no "是否现在执行 adopt-bans（先备份再清洗 # 注释/超限时间戳，并将封禁真并集写入全部房间）？" n; then
+      cmd_adopt_bans 1
+    else
+      info "已保留各房原有 banned_clients.ini 原状；稍后可随时运行: sudo bash ${INSTALLER_SELF} adopt-bans --dry-run"
+    fi
+  fi
+
   maybe_enable_auto_upgrade
   step "doctor 只读终检"
   if ! doctor_report; then
     die "终检存在失败项，请按上方提示修复后重新执行: sudo bash ${INSTALLER_SELF} doctor"
   fi
+  echo
+  ok "老服无缝接入完成！接下来建议做两件可选小事："
+  info "  1) 登录网页超管后台 →【系统管理 → 数据与程序更新】点一次【一键 SHA-256 增量热更】，拉齐 3,484 项中文名/师徽/卡图"
+  info "  2) （可选）多房服主可在 /etc/warno-web.env 写入 STEAM_API_KEY=...（chmod 600）给 Steam 头像开启 100 人批量极速模式（不配也能用默认免 Key 模式出图）"
 }
 
 cmd_node() {
@@ -1547,8 +1996,10 @@ cmd_doctor() {
 main() {
   parse_args "$@"
   case "$ACTION" in
+    inspect) cmd_inspect ;;
     fresh) cmd_fresh ;;
     attach) cmd_attach ;;
+    adopt-bans) cmd_adopt_bans 0 ;;
     node) cmd_node ;;
     upgrade) cmd_upgrade ;;
     rollback) cmd_rollback ;;
