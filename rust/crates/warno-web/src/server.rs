@@ -16,7 +16,7 @@ use std::fs;
 use std::io::{BufReader, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -51,6 +51,13 @@ pub const WEB_VERSION: &str = match option_env!("WARNO_RELEASE_VERSION") {
     Some(v) => v,
     None => "0.8.0-beta.1",
 };
+pub static WEB_INSTANCE_ID: LazyLock<String> = LazyLock::new(|| {
+    use rand::RngCore;
+    let mut buf = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    hex::encode(buf)
+});
+pub static WEB_STARTED_AT: LazyLock<i64> = LazyLock::new(|| chrono::Utc::now().timestamp());
 pub const DEFAULT_DATA_FEED_URL: &str =
     "https://themosthated258-cmyk.github.io/warno-data/manifest.json";
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -494,6 +501,8 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
                         "ok": true,
                         "version": WEB_VERSION,
                         "ui_build_id": ctx.ui_build_id,
+                        "instance_id": WEB_INSTANCE_ID.as_str(),
+                        "started_at": *WEB_STARTED_AT,
                     }),
                     &[],
                 );
@@ -1359,20 +1368,20 @@ async fn handle_api_get(
                 Ok(v) => v,
                 Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
             };
-            let notice = ctx.app_update.notice_snapshot();
-            let release_name = notice
+            let installed = ctx.app_update.installed_release_snapshot();
+            let release_name = installed
                 .as_ref()
                 .map(|n| n.release_name.clone())
                 .unwrap_or_default();
-            let release_notes = notice
+            let release_notes = installed
                 .as_ref()
                 .map(|n| n.release_notes.clone())
                 .unwrap_or_default();
-            let release_url = notice
+            let release_url = installed
                 .as_ref()
                 .map(|n| n.release_url.clone())
                 .unwrap_or_default();
-            let published_at = notice
+            let published_at = installed
                 .as_ref()
                 .map(|n| n.published_at.clone())
                 .unwrap_or_default();
@@ -1635,13 +1644,32 @@ async fn handle_api_get(
             }
             "/api/admin/app-update/nodes" => {
                 let sites = ctx.store.sites_list.clone();
-                let site_entries = futures_util::future::join_all(sites.into_iter().map(|site| {
+                let site_healthes = futures_util::future::join_all(sites.iter().map(|site| {
                     let client = site.client.clone();
-                    let site_id = site.site_id.clone();
-                    let base_url = site.client.base_url.clone();
-                    async move {
-                        let loopback = is_loopback_agent_url(&base_url);
-                        match client.health().await {
+                    async move { client.health().await }
+                }))
+                .await;
+                let mut loopback_agent_upgrade_capable = false;
+                let mut loopback_agent_force_upgrade_capable = false;
+                for (site, health) in sites.iter().zip(site_healthes.iter()) {
+                    if is_loopback_agent_url(&site.client.base_url)
+                        && let Ok(h) = health
+                    {
+                        if h.get("upgrade_capable").and_then(Value::as_bool) == Some(true) {
+                            loopback_agent_upgrade_capable = true;
+                        }
+                        if h.get("force_upgrade_capable").and_then(Value::as_bool) == Some(true) {
+                            loopback_agent_force_upgrade_capable = true;
+                        }
+                    }
+                }
+                let site_entries: Vec<Value> = sites
+                    .iter()
+                    .zip(site_healthes)
+                    .map(|(site, health)| {
+                        let site_id = site.site_id.clone();
+                        let loopback = is_loopback_agent_url(&site.client.base_url);
+                        match health {
                             Ok(h) => {
                                 let current_version = h
                                     .get("agent")
@@ -1655,6 +1683,8 @@ async fn handle_api_get(
                                     "online": true,
                                     "current_version": current_version,
                                     "display_version": format_display_version(current_version),
+                                    "instance_id": h.get("instance_id").cloned().unwrap_or(Value::Null),
+                                    "started_at": h.get("started_at").cloned().unwrap_or(Value::Null),
                                     "upgrade_capable": if loopback {
                                         local_upgrade_capable()
                                     } else {
@@ -1676,14 +1706,15 @@ async fn handle_api_get(
                                 "online": false,
                                 "current_version": "",
                                 "display_version": "",
+                                "instance_id": Value::Null,
+                                "started_at": Value::Null,
                                 "upgrade_capable": if loopback { local_upgrade_capable() } else { false },
                                 "force_upgrade_capable": if loopback { local_force_upgrade_capable() } else { false },
                                 "error": e.to_string(),
                             }),
                         }
-                    }
-                }))
-                .await;
+                    })
+                    .collect();
                 let mut nodes = vec![json!({
                     "id": "__self__",
                     "name": "本机主控面板",
@@ -1692,8 +1723,10 @@ async fn handle_api_get(
                     "online": true,
                     "current_version": WEB_VERSION,
                     "display_version": format_display_version(WEB_VERSION),
-                    "upgrade_capable": local_upgrade_capable(),
-                    "force_upgrade_capable": local_force_upgrade_capable(),
+                    "instance_id": WEB_INSTANCE_ID.as_str(),
+                    "started_at": *WEB_STARTED_AT,
+                    "upgrade_capable": local_upgrade_capable() || loopback_agent_upgrade_capable,
+                    "force_upgrade_capable": local_force_upgrade_capable() || loopback_agent_force_upgrade_capable,
                     "error": Value::Null,
                 })];
                 nodes.extend(site_entries);
@@ -2608,34 +2641,14 @@ async fn handle_api_post(
                         let (online, upgrade_capable, force_upgrade_capable) = match health {
                             Some(h) => (
                                 true,
-                                if loopback {
-                                    local_upgrade_capable()
-                                } else {
-                                    h.get("upgrade_capable")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false)
-                                },
-                                if loopback {
-                                    local_force_upgrade_capable()
-                                } else {
-                                    h.get("force_upgrade_capable")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false)
-                                },
+                                h.get("upgrade_capable")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                h.get("force_upgrade_capable")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
                             ),
-                            None => (
-                                false,
-                                if loopback {
-                                    local_upgrade_capable()
-                                } else {
-                                    false
-                                },
-                                if loopback {
-                                    local_force_upgrade_capable()
-                                } else {
-                                    false
-                                },
-                            ),
+                            None => (false, false, false),
                         };
                         NodeInfo {
                             site_id: site.site_id.clone(),
@@ -2660,12 +2673,21 @@ async fn handle_api_post(
                 let mut selected: Vec<usize> = Vec::new();
                 let mut results: Vec<Value> = Vec::new();
                 if explicit.is_empty() {
-                    let self_capable = if force {
+                    let local_self_capable = if force {
                         local_force_upgrade_capable()
                     } else {
                         local_upgrade_capable()
                     };
-                    if self_capable {
+                    let loopback_self_capable = infos.iter().any(|info| {
+                        info.shares_host
+                            && info.online
+                            && (if force {
+                                info.force_upgrade_capable
+                            } else {
+                                info.upgrade_capable
+                            })
+                    });
+                    if local_self_capable || loopback_self_capable {
                         need_self = true;
                     }
                     for (idx, info) in infos.iter().enumerate() {
@@ -2734,6 +2756,19 @@ async fn handle_api_post(
                         }
                     }
                 }
+                if need_self && ctx.sync.is_pull_running() {
+                    return json_resp(
+                        ctx,
+                        headers,
+                        user.as_ref(),
+                        409,
+                        json!({
+                            "ok": false,
+                            "error": "游戏数据正在热更新，请等待几秒完成后再升级主控机"
+                        }),
+                        &[],
+                    );
+                }
                 let remote_results =
                     futures_util::future::join_all(selected.into_iter().map(|idx| {
                         let site = sites[idx].clone();
@@ -2777,32 +2812,98 @@ async fn handle_api_post(
                 results.extend(remote_results);
                 let mut self_triggered = false;
                 if need_self {
-                    match ctx.app_update.trigger_local_upgrade(force).await {
-                        Ok(()) => {
-                            self_triggered = true;
-                            results.push(json!({
-                                "id": "__self__",
-                                "name": "本机主控面板",
-                                "is_self": true,
-                                "ok": true,
-                                "triggered": true,
-                                "message": if force {
-                                    "已触发本机强制重装任务"
-                                } else {
-                                    "已触发本机安全升级任务"
-                                },
-                            }));
+                    let local_capable = if force {
+                        local_force_upgrade_capable()
+                    } else {
+                        local_upgrade_capable()
+                    };
+                    if local_capable {
+                        match ctx.app_update.trigger_local_upgrade(force).await {
+                            Ok(()) => {
+                                self_triggered = true;
+                                results.push(json!({
+                                    "id": "__self__",
+                                    "name": "本机主控面板",
+                                    "is_self": true,
+                                    "ok": true,
+                                    "triggered": true,
+                                    "message": if force {
+                                        "已触发本机强制重装任务"
+                                    } else {
+                                        "已触发本机安全升级任务"
+                                    },
+                                }));
+                            }
+                            Err(e) => {
+                                results.push(json!({
+                                    "id": "__self__",
+                                    "name": "本机主控面板",
+                                    "is_self": true,
+                                    "ok": false,
+                                    "triggered": false,
+                                    "message": e,
+                                }));
+                            }
                         }
-                        Err(e) => {
-                            results.push(json!({
-                                "id": "__self__",
-                                "name": "本机主控面板",
-                                "is_self": true,
-                                "ok": false,
-                                "triggered": false,
-                                "message": e,
-                            }));
+                    } else if let Some((idx, _)) = infos.iter().enumerate().find(|(_, info)| {
+                        info.shares_host
+                            && info.online
+                            && (if force {
+                                info.force_upgrade_capable
+                            } else {
+                                info.upgrade_capable
+                            })
+                    }) {
+                        match sites[idx].client.trigger_upgrade(force).await {
+                            Ok(v) => {
+                                let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                                let triggered =
+                                    v.get("triggered").and_then(Value::as_bool).unwrap_or(ok);
+                                let message = v
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(if triggered {
+                                        "已触发本机升级"
+                                    } else {
+                                        "本机升级任务未触发"
+                                    })
+                                    .to_string();
+                                if triggered {
+                                    self_triggered = true;
+                                }
+                                results.push(json!({
+                                    "id": "__self__",
+                                    "name": "本机主控面板",
+                                    "is_self": true,
+                                    "ok": ok,
+                                    "triggered": triggered,
+                                    "message": message,
+                                }));
+                            }
+                            Err(e) => {
+                                results.push(json!({
+                                    "id": "__self__",
+                                    "name": "本机主控面板",
+                                    "is_self": true,
+                                    "ok": false,
+                                    "triggered": false,
+                                    "message": e.to_string(),
+                                }));
+                            }
                         }
+                    } else {
+                        results.push(json!({
+                            "id": "__self__",
+                            "name": "本机主控面板",
+                            "is_self": true,
+                            "ok": false,
+                            "triggered": false,
+                            "message": if force {
+                                "本机强制重装能力未就绪：请先启用 .path 触发器或本机回环 Agent"
+                            } else {
+                                "本机一键升级能力未就绪：请先启用 .path 触发器或本机回环 Agent"
+                            },
+                        }));
                     }
                 }
                 let any_triggered = self_triggered
@@ -4080,7 +4181,7 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
     let avatars = SteamAvatarService::new(stats.clone(), avatar_cache_dir, steam_api_key, cfg.demo);
 
     let ui_build_id = compute_ui_build_id(cfg.static_dir.as_deref());
-    let app_update = AppUpdateManager::new(WEB_VERSION, None);
+    let app_update = AppUpdateManager::new(WEB_VERSION, cfg.data_root.clone(), None);
     if !cfg.demo {
         sync.spawn_update_poller();
         app_update.spawn_poller();

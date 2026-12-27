@@ -4,6 +4,7 @@ import {
   ArrowUpCircle,
   Database,
   ExternalLink,
+  Loader2,
   Sparkles,
   X,
 } from "lucide-vue-next";
@@ -13,6 +14,7 @@ import { formatDisplayVersion } from "../utils/uiFreshness";
 const {
   whatsNewModalOpen,
   whatsNewInfo,
+  whatsNewLoading,
   isSuperAdmin,
   appUpdateNotice,
   serverVersion,
@@ -33,7 +35,7 @@ const displayVersion = computed(() =>
 const appVersionRaw = computed(
   () =>
     whatsNewInfo.value?.app_version ||
-    appUpdateNotice.value?.latest_version ||
+    appUpdateNotice.value?.current_version ||
     serverVersion.value ||
     ""
 );
@@ -180,6 +182,13 @@ onUnmounted(() => {
               <ExternalLink class="w-3 h-3 shrink-0" />
             </a>
           </template>
+          <p
+            v-else-if="whatsNewLoading && !hasProgramDetails"
+            class="flex items-center gap-1.5 text-xs leading-relaxed text-[var(--ink-3)]"
+          >
+            <Loader2 class="w-3.5 h-3.5 animate-spin shrink-0" />
+            正在加载当前版本更新说明...
+          </p>
           <p
             v-else
             class="text-xs leading-relaxed text-[var(--ink-2)]"

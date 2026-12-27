@@ -30,7 +30,11 @@ interface HealthInfo {
   ok?: boolean;
   version?: string;
   ui_build_id?: string;
+  instance_id?: string;
+  started_at?: number;
 }
+
+const POLL_TIMEOUT_SECS = 120;
 
 const {
   appUpgradeModalOpen,
@@ -82,9 +86,12 @@ let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 let pollStartedAt = 0;
 let baselineSelfVersion = "";
 let baselineSelfBuildId = "";
-let baselineSelfLogUpdatedAt = "";
-let baselineNodeLogUpdatedAt: Record<string, string> = {};
+let baselineSelfInstanceId = "";
+let baselineNodeInstanceId: Record<string, string> = {};
+let baselineLogByteLen: Record<string, number> = {};
 let baselineNodeAtTarget: Record<string, boolean> = {};
+let pollRound = 0;
+let failedNodeIds = new Set<string>();
 let openSeq = 0;
 let dataChoiceInitialized = false;
 
@@ -255,6 +262,39 @@ function updateDataStatusMessage(job: DataSyncJobStatus | null) {
   statusMessage.value = `${label}${detail}${job.stage === "done" ? "" : "…"}`;
 }
 
+function extractLatestRunLog(text: string): string {
+  const raw = String(text || "");
+  const marker = "========== WARNO 升级日志";
+  const idx = raw.lastIndexOf(marker);
+  return idx >= 0 ? raw.slice(idx) : raw;
+}
+
+async function fetchNodeLog(
+  nodeId: string,
+  lines = 20
+): Promise<{ text: string; byteLen: number; updatedAt: string } | null> {
+  try {
+    const res: AppUpgradeLogResponse = await api.getAppUpgradeLogs(nodeId, lines);
+    const text =
+      res.text || (Array.isArray(res.lines) ? res.lines.join("\n") : "");
+    return {
+      text: text || "",
+      byteLen: Number(res.byte_len || 0),
+      updatedAt: res.updated_at || "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isNetworkDisconnectError(e: any): boolean {
+  if (typeof TypeError !== "undefined" && e instanceof TypeError) return true;
+  const name = String(e?.name || "");
+  if (name === "TypeError" || name === "NetworkError") return true;
+  const msg = String(e?.message || e || "");
+  return /Failed to fetch|NetworkError|Load failed|fetch/i.test(msg);
+}
+
 function cleanupTimers() {
   if (pollTimer !== null) {
     clearTimeout(pollTimer);
@@ -302,9 +342,12 @@ function resetState() {
   pollStartedAt = 0;
   baselineSelfVersion = "";
   baselineSelfBuildId = "";
-  baselineSelfLogUpdatedAt = "";
-  baselineNodeLogUpdatedAt = {};
+  baselineSelfInstanceId = "";
+  baselineNodeInstanceId = {};
+  baselineLogByteLen = {};
   baselineNodeAtTarget = {};
+  pollRound = 0;
+  failedNodeIds = new Set<string>();
   dataChoiceInitialized = false;
 }
 
@@ -412,6 +455,8 @@ function startPolling() {
   runPhase.value = "nodes";
   pollStartedAt = Date.now();
   pollElapsed.value = 0;
+  pollRound = 0;
+  failedNodeIds = new Set<string>();
   statusType.value = "info";
   statusMessage.value = selfTriggered.value
     ? "主控机正在安全重启（约 3–5 秒），自动重连中…"
@@ -422,8 +467,9 @@ function startPolling() {
 async function pollTick() {
   if (!appUpgradeModalOpen.value || !pollActive.value) return;
   const seq = openSeq;
+  pollRound += 1;
   pollElapsed.value = Math.min(
-    45,
+    POLL_TIMEOUT_SECS,
     Math.max(1, Math.round((Date.now() - pollStartedAt) / 1000))
   );
 
@@ -463,36 +509,6 @@ async function pollTick() {
   const nonSelfTriggered = triggeredResults.filter(
     (r) => !r.is_self && r.id !== "__self__"
   );
-  let nonSelfDone = true;
-  for (const r of nonSelfTriggered) {
-    const node = latestNodes.find((n) => n.id === r.id);
-    const atTarget = Boolean(
-      node && target && normVer(node.current_version) === normVer(target)
-    );
-    if (!atTarget) {
-      nonSelfDone = false;
-      break;
-    }
-    const baseLog = baselineNodeLogUpdatedAt[r.id];
-    if (forceMode.value && baselineNodeAtTarget[r.id]) {
-      let logAdvanced = false;
-      try {
-        const log = await api.getAppUpgradeLogs(r.id, 1);
-        logAdvanced = baseLog
-          ? Boolean(log.updated_at && log.updated_at > baseLog)
-          : Boolean(log.updated_at);
-      } catch {
-        logAdvanced = false;
-      }
-      if (seq !== openSeq || !appUpgradeModalOpen.value || !pollActive.value) return;
-      if (!logAdvanced) {
-        nonSelfDone = false;
-        break;
-      }
-    }
-  }
-
-  let selfDone = true;
   const selfNode = latestNodes.find((n) => n.is_self);
   const healthVersion = String(health.version || "");
   const selfNodeVersion = String(selfNode?.current_version || "");
@@ -512,33 +528,123 @@ async function pollTick() {
     target && baselineSelfVersion && normVer(baselineSelfVersion) === normVer(target)
   );
   const versionReachedTarget = Boolean(atTarget && !baselineAtTarget);
-  let forceLogAdvanced = false;
-  if (
-    selfWasTriggered &&
-    !(mainVersionChanged || versionReachedTarget || mainBuildChanged) &&
-    forceMode.value
-  ) {
-    try {
-      const log = await api.getAppUpgradeLogs("__self__", 1);
-      forceLogAdvanced = baselineSelfLogUpdatedAt
-        ? Boolean(log.updated_at && log.updated_at > baselineSelfLogUpdatedAt)
-        : Boolean(log.updated_at);
-    } catch {
-      forceLogAdvanced = false;
-    }
-    if (seq !== openSeq || !appUpgradeModalOpen.value || !pollActive.value) return;
-  }
-  if (selfWasTriggered) {
-    selfDone =
-      mainVersionChanged || versionReachedTarget || mainBuildChanged || forceLogAdvanced;
+  const healthInstanceId = String(health.instance_id || "");
+  const selfIdChanged = Boolean(
+    baselineSelfInstanceId &&
+      healthInstanceId &&
+      healthInstanceId !== baselineSelfInstanceId
+  );
+  const selfIds = selfWasTriggered
+    ? triggeredIds.filter(
+        (id) => id === "__self__" || Boolean(resultById.value[id]?.is_self)
+      )
+    : [];
+  if (selfWasTriggered && selfIds.length === 0) {
+    selfIds.push("__self__");
+    if (!triggeredIds.includes("__self__")) triggeredIds.push("__self__");
   }
 
-  if (nonSelfDone && selfDone) {
+  const doneById: Record<string, boolean> = {};
+  for (const id of triggeredIds) {
+    if (failedNodeIds.has(id)) continue;
+    const isSelf = id === "__self__" || Boolean(resultById.value[id]?.is_self);
+    if (isSelf) {
+      if (baselineSelfInstanceId && healthInstanceId) {
+        doneById[id] = healthInstanceId !== baselineSelfInstanceId;
+      } else {
+        doneById[id] = mainVersionChanged || versionReachedTarget || mainBuildChanged;
+      }
+    }
+  }
+
+  for (const r of nonSelfTriggered) {
+    const id = r.id;
+    if (failedNodeIds.has(id)) continue;
+    const node = latestNodes.find((n) => n.id === id);
+    const nodeAtTarget = Boolean(
+      node && target && normVer(node.current_version) === normVer(target)
+    );
+    const nodeInstanceId = String(node?.instance_id || "");
+    const baselineInstanceId = baselineNodeInstanceId[id] || "";
+    if (baselineInstanceId && nodeInstanceId) {
+      if (forceMode.value) {
+        doneById[id] = nodeInstanceId !== baselineInstanceId;
+      } else {
+        doneById[id] =
+          nodeInstanceId !== baselineInstanceId ||
+          (nodeAtTarget && !baselineNodeAtTarget[id]);
+      }
+    } else if (forceMode.value) {
+      let okInNewLog = false;
+      const logInfo = await fetchNodeLog(id, 20);
+      if (seq !== openSeq || !appUpgradeModalOpen.value || !pollActive.value) return;
+      if (logInfo) {
+        const baselineBytes = baselineLogByteLen[id] || 0;
+        if (logInfo.byteLen > baselineBytes) {
+          okInNewLog = extractLatestRunLog(logInfo.text).includes("[WARNO_UPGRADE_OK]");
+        }
+      }
+      doneById[id] = okInNewLog;
+    } else {
+      doneById[id] = nodeAtTarget;
+    }
+  }
+
+  // 每 3 轮（约 6 秒）检查一次未完成且在线节点的升级日志，基于字节偏移基线提前感知失败
+  if (pollRound % 3 === 0) {
+    for (const id of triggeredIds) {
+      if (failedNodeIds.has(id) || doneById[id]) continue;
+      const isSelf = id === "__self__" || Boolean(resultById.value[id]?.is_self);
+      const node =
+        latestNodes.find((n) => n.id === id) || (isSelf ? selfNode : undefined);
+      const online = isSelf ? true : Boolean(node?.online);
+      if (!online) continue;
+      const logInfo = await fetchNodeLog(id, 20);
+      if (seq !== openSeq || !appUpgradeModalOpen.value || !pollActive.value) return;
+      if (!logInfo) continue;
+      const baselineBytes = baselineLogByteLen[id] || 0;
+      if (logInfo.byteLen > baselineBytes) {
+        if (extractLatestRunLog(logInfo.text).includes("[WARNO_UPGRADE_FAIL]")) {
+          failedNodeIds.add(id);
+          progressById.value = {
+            ...progressById.value,
+            [id]: "升级失败并已保护现场/自动回滚，请查看下方升级日志",
+          };
+          nodeMsgKind.value = { ...nodeMsgKind.value, [id]: "error" };
+          logsOpenById.value = { ...logsOpenById.value, [id]: true };
+          logsTextById.value = { ...logsTextById.value, [id]: logInfo.text };
+          logsUpdatedById.value = {
+            ...logsUpdatedById.value,
+            [id]: logInfo.updatedAt || "",
+          };
+          logsExistsById.value = { ...logsExistsById.value, [id]: true };
+          logsErrorById.value = { ...logsErrorById.value, [id]: "" };
+        }
+      }
+    }
+  }
+
+  let allSuccess = true;
+  for (const id of triggeredIds) {
+    if (!doneById[id]) {
+      allSuccess = false;
+      break;
+    }
+  }
+  let allEnded = true;
+  for (const id of triggeredIds) {
+    if (!doneById[id] && !failedNodeIds.has(id)) {
+      allEnded = false;
+      break;
+    }
+  }
+
+  if (allSuccess) {
     successDone.value = true;
     pollActive.value = false;
     runPhase.value = "done";
     pollElapsed.value = Math.min(
-      45,
+      POLL_TIMEOUT_SECS,
       Math.max(1, Math.round((Date.now() - pollStartedAt) / 1000))
     );
     statusType.value = "success";
@@ -559,23 +665,57 @@ async function pollTick() {
     void refreshAppUpdateNotice(false);
     if (dataUpdatedThisRun.value) void refreshDataUpdateNotice(false);
     if (
+      selfIdChanged ||
       mainVersionChanged ||
       mainBuildChanged ||
-      versionReachedTarget ||
-      (selfWasTriggered && forceLogAdvanced)
+      versionReachedTarget
     ) {
       scheduleReload();
     }
     return;
   }
 
-  if (pollElapsed.value >= 45) {
+  if (allEnded) {
+    pollActive.value = false;
+    successDone.value = false;
+    timeoutReached.value = false;
+    runPhase.value = "done";
+    pollElapsed.value = Math.min(
+      POLL_TIMEOUT_SECS,
+      Math.max(1, Math.round((Date.now() - pollStartedAt) / 1000))
+    );
+    const failedCount = triggeredIds.filter((id) =>
+      failedNodeIds.has(id)
+    ).length;
+    statusType.value = "error";
+    statusMessage.value = `升级结束：${failedCount} 个节点失败，请查看节点升级日志`;
+    for (const id of triggeredIds) {
+      if (failedNodeIds.has(id)) continue;
+      progressById.value = {
+        ...progressById.value,
+        [id]: `已升级至 ${target || "目标版本"}`,
+      };
+      nodeMsgKind.value = { ...nodeMsgKind.value, [id]: "ok" };
+    }
+    toast("部分节点升级失败，请查看升级日志", "error");
+    if (
+      selfWasTriggered &&
+      selfIds.every((id) => Boolean(doneById[id])) &&
+      (selfIdChanged || mainVersionChanged || mainBuildChanged || versionReachedTarget)
+    ) {
+      scheduleReload();
+    }
+    return;
+  }
+
+  if (pollElapsed.value >= POLL_TIMEOUT_SECS) {
     timeoutReached.value = true;
     pollActive.value = false;
     statusType.value = "error";
     statusMessage.value =
-      '等待超过 45 秒仍未检测到版本变化，请点开对应节点的“查看日志”排查升级日志';
+      `等待超过 ${POLL_TIMEOUT_SECS} 秒仍未检测到版本变化，请点开对应节点的“查看日志”排查升级日志`;
     for (const id of triggeredIds) {
+      if (failedNodeIds.has(id)) continue;
       progressById.value = {
         ...progressById.value,
         [id]: '等待超时，请点开“查看日志”排查升级日志',
@@ -588,7 +728,7 @@ async function pollTick() {
   statusType.value = "info";
   statusMessage.value = `主控机已恢复连接，正在等待各节点完成安全重启并切换至 ${
     target || "目标版本"
-  }（已等待 ${pollElapsed.value} 秒 / 45 秒）…`;
+  }（已等待 ${pollElapsed.value} 秒 / ${POLL_TIMEOUT_SECS} 秒）…`;
   schedulePoll();
 }
 
@@ -651,6 +791,8 @@ async function confirmUpgrade() {
   progressById.value = {};
   nodeMsgKind.value = {};
   dataUpdatedThisRun.value = false;
+  pollRound = 0;
+  failedNodeIds = new Set<string>();
 
   if (shouldData) {
     runPhase.value = "data";
@@ -697,31 +839,30 @@ async function confirmUpgrade() {
     nodes.value.find((n) => n.is_self)?.current_version ||
     "";
   baselineSelfBuildId = baselineHealth?.ui_build_id || "";
-  baselineSelfLogUpdatedAt = "";
-  baselineNodeLogUpdatedAt = {};
+  baselineSelfInstanceId =
+    baselineHealth?.instance_id ||
+    nodes.value.find((n) => n.is_self)?.instance_id ||
+    "";
+  baselineNodeInstanceId = {};
+  baselineLogByteLen = {};
   baselineNodeAtTarget = {};
   for (const id of targets) {
     const node = nodes.value.find((n) => n.id === id);
     baselineNodeAtTarget[id] = node ? isNodeUpToDate(node) : false;
+    baselineNodeInstanceId[id] =
+      (node?.instance_id || "") ||
+      (id === "__self__" ? baselineSelfInstanceId : "");
   }
-  if (force) {
-    await Promise.all(
-      targets.map(async (id) => {
-        try {
-          const log = await api.getAppUpgradeLogs(id, 1);
-          if (log.updated_at) baselineNodeLogUpdatedAt[id] = log.updated_at;
-        } catch {
-          // ignore baseline log read failure
-        }
-      })
-    );
-  }
-  try {
-    const selfLog = await api.getAppUpgradeLogs("__self__", 1);
-    baselineSelfLogUpdatedAt = selfLog.updated_at || "";
-  } catch {
-    baselineSelfLogUpdatedAt = "";
-  }
+  await Promise.all(
+    targets.map(async (id) => {
+      try {
+        const log = await api.getAppUpgradeLogs(id, 20);
+        baselineLogByteLen[id] = Number(log.byte_len || 0);
+      } catch {
+        baselineLogByteLen[id] = 0;
+      }
+    })
+  );
   if (seq !== openSeq || !appUpgradeModalOpen.value) return;
 
   try {
@@ -759,6 +900,27 @@ async function confirmUpgrade() {
     startPolling();
   } catch (e: any) {
     if (!appUpgradeModalOpen.value) return;
+    if (targets.includes("__self__") && isNetworkDisconnectError(e)) {
+      const selfProgress = "主控机连接已断开，可能正在安全重启，自动重连检测中…";
+      selfTriggered.value = true;
+      resultById.value = {
+        ...resultById.value,
+        __self__: {
+          id: "__self__",
+          name: "本机主控面板",
+          is_self: true,
+          ok: true,
+          triggered: true,
+          message: selfProgress,
+        },
+      };
+      progressById.value = { ...progressById.value, __self__: selfProgress };
+      nodeMsgKind.value = { ...nodeMsgKind.value, __self__: "wait" };
+      applyError.value = "";
+      applying.value = false;
+      startPolling();
+      return;
+    }
     applyError.value = e?.message || "下发一键升级指令失败";
     statusType.value = "error";
     statusMessage.value = applyError.value;

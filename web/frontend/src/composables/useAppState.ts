@@ -181,7 +181,11 @@ const dismissedAppVersion = ref<string>(readStoredDismissed(DISMISSED_APP_VERSIO
 const appUpgradeModalOpen = ref<boolean>(false);
 const whatsNewInfo = ref<WhatsNewResponse | null>(null);
 const whatsNewModalOpen = ref<boolean>(false);
+const whatsNewLoading = ref<boolean>(false);
 const seenWhatsNewSig = ref<string>(readStoredDismissed(SEEN_WHATS_NEW_KEY));
+let whatsNewInFlight: Promise<void> | null = null;
+let whatsNewAutoRetried = false;
+let whatsNewRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
 const connMode = ref<"sse" | "reconnecting" | "poll" | "offline">("offline");
 const serverVersion = ref("0.2.0");
@@ -399,43 +403,65 @@ function closeAppUpgradeModal() {
 
 async function refreshWhatsNew(autoOpen = false) {
   if (authEnabled.value && !user.value) return;
-  try {
-    const res = await api.getWhatsNew();
-    if (!res) return;
-    whatsNewInfo.value = res;
-    if (!autoOpen) return;
-    if (
-      shouldShowWhatsNewModal(res, seenWhatsNewSig.value) &&
-      !appUpgradeModalOpen.value &&
-      !whatsNewModalOpen.value &&
-      !isUserBusyEditing(
-        !!confirmDialog.value,
-        typeof document !== "undefined" ? document : null
-      )
-    ) {
-      whatsNewModalOpen.value = true;
+  if (whatsNewInFlight) return whatsNewInFlight;
+  whatsNewLoading.value = true;
+  const run = (async () => {
+    try {
+      const res = await api.getWhatsNew();
+      if (!res) return;
+      whatsNewInfo.value = res;
+      if (!autoOpen) return;
+      if (!res.release_notes && !whatsNewAutoRetried) {
+        whatsNewAutoRetried = true;
+        if (whatsNewRetryTimer) clearTimeout(whatsNewRetryTimer);
+        whatsNewRetryTimer = setTimeout(() => {
+          whatsNewRetryTimer = null;
+          if (authEnabled.value && !user.value) return;
+          void refreshWhatsNew(true);
+        }, 3500);
+        return;
+      }
+      if (
+        shouldShowWhatsNewModal(res, seenWhatsNewSig.value) &&
+        !appUpgradeModalOpen.value &&
+        !whatsNewModalOpen.value &&
+        !isUserBusyEditing(
+          !!confirmDialog.value,
+          typeof document !== "undefined" ? document : null
+        )
+      ) {
+        whatsNewModalOpen.value = true;
+      }
+    } catch {
+      // 更新公告属于非阻塞增强能力，网络异常静默忽略
+    } finally {
+      whatsNewLoading.value = false;
+      whatsNewInFlight = null;
     }
-  } catch {
-    // 更新公告属于非阻塞增强能力，网络异常静默忽略
-  }
+  })();
+  whatsNewInFlight = run;
+  return run;
 }
 
 function openWhatsNewModal() {
   whatsNewModalOpen.value = true;
-  if (!whatsNewInfo.value) {
+  if (!whatsNewInfo.value || !whatsNewInfo.value.release_notes) {
     void refreshWhatsNew(false);
   }
 }
 
 function dismissWhatsNewModal() {
-  const sig = whatsNewSignature(whatsNewInfo.value);
-  seenWhatsNewSig.value = sig;
-  try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(SEEN_WHATS_NEW_KEY, sig);
+  const info = whatsNewInfo.value;
+  const sig = whatsNewSignature(info);
+  if (info && sig && sig !== "|") {
+    seenWhatsNewSig.value = sig;
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(SEEN_WHATS_NEW_KEY, sig);
+      }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
   }
   whatsNewModalOpen.value = false;
 }
@@ -609,6 +635,13 @@ function resetSessionState() {
   appUpgradeModalOpen.value = false;
   whatsNewInfo.value = null;
   whatsNewModalOpen.value = false;
+  whatsNewLoading.value = false;
+  whatsNewInFlight = null;
+  whatsNewAutoRetried = false;
+  if (whatsNewRetryTimer) {
+    clearTimeout(whatsNewRetryTimer);
+    whatsNewRetryTimer = null;
+  }
   state.value = {
     seq: 0,
     sites: {},
@@ -954,6 +987,7 @@ export function useAppState() {
     closeAppUpgradeModal,
     whatsNewInfo,
     whatsNewModalOpen,
+    whatsNewLoading,
     refreshWhatsNew,
     openWhatsNewModal,
     dismissWhatsNewModal,

@@ -716,6 +716,8 @@ export interface AppUpgradeNode {
   display_version?: string;
   force_upgrade_capable?: boolean;
   error?: string | null;
+  instance_id?: string | null;
+  started_at?: number | null;
 }
 
 export interface AppUpgradeNodesResponse {
@@ -755,6 +757,7 @@ export interface AppUpgradeLogResponse {
   updated_at?: string | null;
   lines?: string[];
   text?: string;
+  byte_len?: number;
   error?: string;
 }
 

@@ -50,6 +50,8 @@ WEB_DATA="${WEB_DIR}/data"
 WEB_DB="${WEB_DATA}/warno_web.db"
 WEB_IMAGES="${WEB_DIR}/web/images"
 UPGRADE_LOG_FILE="${WARNO_UPGRADE_LOG_FILE:-/var/log/warno-upgrade.log}"
+UPGRADE_LOCK_FILE="${WARNO_UPGRADE_LOCK_FILE:-/run/warno-upgrade.lock}"
+UPGRADE_TRIGGER_DIR="${WARNO_UPGRADE_TRIGGER_DIR:-/var/lib/warno-upgrade}"
 AGENT_META_DIR="/opt/warno_agent"
 AGENT_CERT_DIR="/etc/warno_agent"
 AGENT_ENV_FILE="/etc/warno_agent.env"
@@ -59,6 +61,7 @@ AGENT_PORT="27960"
 
 TMP_STAGE=""
 ATOMIC_TMP=""
+BAK_TMP=""
 STAGED_BIN=""
 LAST_BACKUP=""
 ORIG_ARGS=()
@@ -90,6 +93,9 @@ cleanup() {
   fi
   if [[ -n "${ATOMIC_TMP:-}" && -e "$ATOMIC_TMP" ]]; then
     rm -f -- "$ATOMIC_TMP" 2>/dev/null || true
+  fi
+  if [[ -n "${BAK_TMP:-}" && -e "$BAK_TMP" ]]; then
+    rm -f -- "$BAK_TMP" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
@@ -657,10 +663,24 @@ install_binary_atomic() {
   fi
 
   if [[ -e "$BIN_PATH" ]]; then
-    local ts backup
+    local ts backup bak_tmp
     ts="$(date +%Y%m%d-%H%M%S)"
-    backup="${BIN_PATH}.bak-${ts}"
-    cp -a -f -- "$BIN_PATH" "$backup" || die "备份旧二进制失败: $backup"
+    backup="${BIN_PATH}.bak-${ts}-$$"
+    bak_tmp="${BIN_PATH}.bak-tmp.$$"
+    BAK_TMP="$bak_tmp"
+    cp -f -- "$BIN_PATH" "$bak_tmp" || die "备份旧二进制失败: $backup"
+    chmod 0755 "$bak_tmp" || { rm -f -- "$bak_tmp" 2>/dev/null || true; BAK_TMP=""; die "设置备份文件权限失败: $backup"; }
+    if ! touch "$bak_tmp"; then
+      rm -f -- "$bak_tmp" 2>/dev/null || true
+      BAK_TMP=""
+      die "刷新备份文件时间戳失败"
+    fi
+    if ! mv -f -- "$bak_tmp" "$backup"; then
+      rm -f -- "$bak_tmp" 2>/dev/null || true
+      BAK_TMP=""
+      die "备份旧二进制失败: $backup"
+    fi
+    BAK_TMP=""
     LAST_BACKUP="$backup"
     info "已备份旧二进制: $backup"
   fi
@@ -785,10 +805,11 @@ EOF
 
 install_web_upgrade_trigger() {
   if [[ $DRY_RUN -eq 1 ]]; then
-    info "[dry-run] 将写入一次性升级服务 /etc/systemd/system/warno-upgrade.service（ExecStart=${INSTALLER_SELF} upgrade --auto）"
-    info "[dry-run] 将写入强制升级服务 /etc/systemd/system/warno-upgrade-force.service（ExecStart=${INSTALLER_SELF} upgrade --auto --force）"
-    if command -v systemctl >/dev/null 2>&1 && id -u warno-web >/dev/null 2>&1 && [[ -d /etc/sudoers.d ]]; then
-      info "[dry-run] 将写入最小 sudoers 规则 /etc/sudoers.d/warno-web-upgrade（仅允许 warno-web 无密码执行 systemctl start --no-block warno-upgrade.service 与 warno-upgrade-force.service）"
+    info "[dry-run] 将安装 warno-upgrade.service（ExecStart=${INSTALLER_SELF} upgrade --auto）"
+    info "[dry-run] 将安装 warno-upgrade-force.service（ExecStart=${INSTALLER_SELF} upgrade --auto --force）"
+    if id -u warno-web >/dev/null 2>&1; then
+      info "[dry-run] 将创建 ${UPGRADE_TRIGGER_DIR}（0700 warno-web:warno-web），启用 warno-upgrade.path 与 warno-upgrade-force.path（systemd .path 零 sudo 监听）"
+      info "[dry-run] 将清理废弃的 /etc/sudoers.d/warno-web-upgrade"
     fi
     install_cleanup_timer
     return 0
@@ -797,52 +818,80 @@ install_web_upgrade_trigger() {
     warn "未找到 systemctl，跳过网页端一键升级触发器安装"
     return 0
   fi
-  cat > /etc/systemd/system/warno-upgrade.service <<'EOF'
+  local rm_bin=""
+  if [[ -x /usr/bin/rm ]]; then
+    rm_bin="/usr/bin/rm"
+  elif [[ -x /bin/rm ]]; then
+    rm_bin="/bin/rm"
+  else
+    rm_bin="$(command -v rm 2>/dev/null || echo /bin/rm)"
+  fi
+  cat > /etc/systemd/system/warno-upgrade.service <<EOF
 [Unit]
 Description=WARNO Server Console One-Click Safe Upgrade
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=2
 
 [Service]
 Type=oneshot
+ExecStartPre=${rm_bin} -f ${UPGRADE_TRIGGER_DIR}/trigger
 ExecStart=/usr/local/sbin/warno-install.sh upgrade --auto
 EOF
-  cat > /etc/systemd/system/warno-upgrade-force.service <<'EOF'
+  cat > /etc/systemd/system/warno-upgrade-force.service <<EOF
 [Unit]
 Description=WARNO Server Console One-Click Force Safe Upgrade
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=2
 
 [Service]
 Type=oneshot
+ExecStartPre=${rm_bin} -f ${UPGRADE_TRIGGER_DIR}/trigger-force
 ExecStart=/usr/local/sbin/warno-install.sh upgrade --auto --force
 EOF
   systemctl daemon-reload >/dev/null 2>&1 || true
-  if id -u warno-web >/dev/null 2>&1 && [[ -d /etc/sudoers.d ]]; then
-    local systemctl_bin tmp_sudoers
-    if [[ -x /usr/bin/systemctl ]]; then
-      systemctl_bin="/usr/bin/systemctl"
-    elif [[ -x /bin/systemctl ]]; then
-      systemctl_bin="/bin/systemctl"
-    else
-      systemctl_bin="$(command -v systemctl)"
+  if id -u warno-web >/dev/null 2>&1; then
+    if ! install -d -m 0700 -o warno-web -g warno-web "$UPGRADE_TRIGGER_DIR"; then
+      warn "创建升级触发目录 ${UPGRADE_TRIGGER_DIR} 失败"
     fi
-    tmp_sudoers="$(mktemp "${TMPDIR:-/tmp}/.warno-sudoers.XXXXXX")"
-    printf 'warno-web ALL=(root) NOPASSWD: %s start --no-block warno-upgrade.service\n' "$systemctl_bin" > "$tmp_sudoers"
-    printf 'warno-web ALL=(root) NOPASSWD: %s start --no-block warno-upgrade-force.service\n' "$systemctl_bin" >> "$tmp_sudoers"
-    if command -v visudo >/dev/null 2>&1; then
-      if visudo -cf "$tmp_sudoers" >/dev/null 2>&1; then
-        install -m 0440 "$tmp_sudoers" /etc/sudoers.d/warno-web-upgrade || warn "写入 /etc/sudoers.d/warno-web-upgrade 失败"
-      else
-        warn "sudoers 规则校验失败，跳过写入 /etc/sudoers.d/warno-web-upgrade"
-      fi
+    rm -f -- "${UPGRADE_TRIGGER_DIR}/trigger" "${UPGRADE_TRIGGER_DIR}/trigger-force" 2>/dev/null || true
+    cat > /etc/systemd/system/warno-upgrade.path <<EOF
+[Unit]
+Description=WARNO Server Console Web Upgrade Trigger Path
+
+[Path]
+PathExists=${UPGRADE_TRIGGER_DIR}/trigger
+Unit=warno-upgrade.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    cat > /etc/systemd/system/warno-upgrade-force.path <<EOF
+[Unit]
+Description=WARNO Server Console Web Force Upgrade Trigger Path
+
+[Path]
+PathExists=${UPGRADE_TRIGGER_DIR}/trigger-force
+Unit=warno-upgrade-force.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if systemctl enable --now warno-upgrade.path warno-upgrade-force.path >/dev/null 2>&1; then
+      ok "已激活网页端超管一键安全升级触发器（systemd .path 零 sudo 监听，保留 NoNewPrivileges=true）"
     else
-      install -m 0440 "$tmp_sudoers" /etc/sudoers.d/warno-web-upgrade || warn "写入 /etc/sudoers.d/warno-web-upgrade 失败"
+      warn "启用 warno-upgrade.path / warno-upgrade-force.path 失败"
     fi
-    rm -f -- "$tmp_sudoers" 2>/dev/null || true
+    rm -f /etc/sudoers.d/warno-web-upgrade 2>/dev/null || true
+  else
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    ok "已激活从节点升级服务（warno-upgrade.service / warno-upgrade-force.service）"
   fi
   install_cleanup_timer
-  ok "已激活网页端超管一键安全升级触发器（仅放行零参数 warno-upgrade.service / warno-upgrade-force.service）"
 }
 
 ensure_warno_binary() {
@@ -944,10 +993,29 @@ latest_binary_backup() {
   shopt -s nullglob
   backups=(/usr/local/bin/warno.bak-*)
   shopt -u nullglob
+  local filtered=() p
+  for p in "${backups[@]}"; do
+    [[ -f "$p" ]] || continue
+    [[ "$p" == *.bak-tmp.* ]] && continue
+    filtered+=("$p")
+  done
+  backups=("${filtered[@]}")
   if ((${#backups[@]} == 0)); then
     return 0
   fi
-  printf '%s\n' "${backups[@]}" | sort | tail -n 1
+  local sorted=() mt path
+  while IFS=$'\t' read -r mt path; do
+    [[ -n "$path" ]] && sorted+=("$path")
+  done < <(
+    for path in "${backups[@]}"; do
+      stat -c $'%Y\t%n' -- "$path" 2>/dev/null || printf '0\t%s\n' "$path"
+    done | sort -t $'\t' -k1,1nr -k2,2r
+  )
+  if ((${#sorted[@]} == 0)); then
+    printf '%s\n' "${backups[@]}" | sort -r | head -n 1
+    return 0
+  fi
+  printf '%s\n' "${sorted[0]}"
 }
 
 ensure_warno_web_user() {
@@ -1981,6 +2049,16 @@ EOF
 cmd_upgrade() {
   need_root
   self_update_installer_if_needed
+  if [[ $DRY_RUN -eq 0 ]] && command -v flock >/dev/null 2>&1; then
+    install -d -m 0755 "$(dirname -- "$UPGRADE_LOCK_FILE")" 2>/dev/null || true
+    exec 9>"$UPGRADE_LOCK_FILE"
+    if ! flock -n 9; then
+      install -d -m 0755 "$(dirname -- "$UPGRADE_LOG_FILE")" 2>/dev/null || true
+      printf '[WARNO_UPGRADE_FAIL] 另一升级任务正在进行中\n' >> "$UPGRADE_LOG_FILE" 2>/dev/null || true
+      chmod 0644 "$UPGRADE_LOG_FILE" 2>/dev/null || true
+      die "另一升级任务正在进行中（锁文件 ${UPGRADE_LOCK_FILE} 被占用），请稍后再试"
+    fi
+  fi
   [[ -x "$BIN_PATH" ]] || die "未找到已安装的 ${BIN_PATH}，请先执行 fresh / attach / node 安装"
   local current_raw="" current_ver=""
   current_raw="$("$BIN_PATH" --version 2>/dev/null || true)"
@@ -2014,6 +2092,7 @@ cmd_upgrade() {
           {
             printf '\n========== WARNO 升级日志 %s ==========\n' "$(date '+%Y-%m-%d %H:%M:%S')"
             printf '[错误] 查询 GitHub Releases 最新版本失败（可能是网络超时或 API 限流）\n'
+            printf '[WARNO_UPGRADE_FAIL] 查询 GitHub Releases 最新版本失败\n'
           } >> "$UPGRADE_LOG_FILE" 2>/dev/null || true
           chmod 0644 "$UPGRADE_LOG_FILE" 2>/dev/null || true
         fi
@@ -2085,9 +2164,18 @@ cmd_upgrade_apply() {
   local backup="$LAST_BACKUP"
   if [[ -z "$backup" || ! -f "$backup" ]]; then
     rerror "升级中止：未找到本次升级生成的旧二进制备份，无法保证自动回滚；当前二进制可能已被替换，请立即检查 ${BIN_PATH}"
+    printf '[WARNO_UPGRADE_FAIL] %s -> %s\n' "$current_ver" "${target_ver:-$target_tag}"
     return 1
   fi
   install_web_upgrade_trigger
+  if id -u warno-web >/dev/null 2>&1 && [[ -d "$WEB_DIR" ]]; then
+    chown warno-web:warno-web "$WEB_DATA" "${WEB_DIR}/meta" 2>/dev/null || true
+    local own_target
+    for own_target in "$WEB_DATA" "${WEB_DIR}/meta"; do
+      [[ -d "$own_target" ]] || continue
+      find "$own_target" -mindepth 1 -maxdepth 1 ! -type l -exec chown warno-web:warno-web {} + 2>/dev/null || true
+    done
+  fi
 
   detect_active_console_services
   local -a svcs=("${CONSOLE_SERVICES[@]}")
@@ -2100,6 +2188,7 @@ cmd_upgrade_apply() {
   if restart_and_verify_console_services "${svcs[@]}"; then
     prune_backups_and_temp
     ok "升级成功：${current_ver} -> ${target_ver:-$target_tag}（仅重启控制台服务，未触碰任何 Docker 游戏容器；已保留最新 .bak 保底并清理过期备份/临时残留）"
+    printf '[WARNO_UPGRADE_OK] %s -> %s\n' "$current_ver" "${target_ver:-$target_tag}"
     return 0
   fi
 
@@ -2115,6 +2204,7 @@ cmd_upgrade_apply() {
     rollback_rc=1
     rerror "自动回滚失败：无法恢复备份 ${backup}！请立即人工执行 cp -a ${backup} ${BIN_PATH} 并检查服务状态"
   fi
+  printf '[WARNO_UPGRADE_FAIL] %s -> %s\n' "$current_ver" "${target_ver:-$target_tag}"
   return 1
 }
 
@@ -2211,10 +2301,52 @@ doctor_report() {
   else
     d_warn "warno-auto-upgrade.timer 未启用（可选：sudo bash ${INSTALLER_SELF} auto-upgrade enable）"
   fi
-  if systemctl is-enabled --quiet warno-cleanup.timer 2>/dev/null; then
-    d_ok "warno-cleanup.timer 已启用（每日自动清理过期备份与临时残留）"
+  if systemctl is-enabled --quiet warno-cleanup.timer 2>/dev/null \
+    && systemctl is-active --quiet warno-cleanup.timer 2>/dev/null; then
+    d_ok "warno-cleanup.timer 已启用且处于 active 状态（每日自动清理过期备份与临时残留）"
   else
-    d_warn "warno-cleanup.timer 未启用（可选：重新执行安装激活，或手动 sudo bash ${INSTALLER_SELF} cleanup-backups）"
+    d_warn "warno-cleanup.timer 未启用或未处于 active 状态（可选：重新执行安装激活，或手动 sudo bash ${INSTALLER_SELF} cleanup-backups）"
+  fi
+  local has_web_role=0
+  if systemctl cat warno-web.service >/dev/null 2>&1 || id -u warno-web >/dev/null 2>&1; then
+    has_web_role=1
+  fi
+  if [[ $has_web_role -eq 1 ]]; then
+    local trigger_unit
+    for trigger_unit in warno-upgrade.path warno-upgrade-force.path; do
+      if systemctl is-enabled --quiet "$trigger_unit" 2>/dev/null \
+        && systemctl is-active --quiet "$trigger_unit" 2>/dev/null; then
+        d_ok "${trigger_unit} 已启用且处于 active 状态"
+      else
+        d_warn "${trigger_unit} 未启用或未处于 active 状态（修复：sudo bash ${INSTALLER_SELF} upgrade --force）"
+      fi
+    done
+    if [[ -d "$UPGRADE_TRIGGER_DIR" ]]; then
+      local trig_mode="" trig_owner="" trig_group=""
+      trig_mode="$(stat -c '%a' "$UPGRADE_TRIGGER_DIR" 2>/dev/null || echo unknown)"
+      trig_owner="$(stat -c '%U' "$UPGRADE_TRIGGER_DIR" 2>/dev/null || echo unknown)"
+      trig_group="$(stat -c '%G' "$UPGRADE_TRIGGER_DIR" 2>/dev/null || echo unknown)"
+      if [[ "$trig_mode" == "700" && "$trig_owner" == "warno-web" && "$trig_group" == "warno-web" ]]; then
+        d_ok "${UPGRADE_TRIGGER_DIR} 目录存在，权限 0700，属主 warno-web:warno-web"
+      else
+        d_warn "${UPGRADE_TRIGGER_DIR} 权限/属主异常（当前 ${trig_mode} ${trig_owner}:${trig_group}，应为 0700 warno-web:warno-web；修复：sudo bash ${INSTALLER_SELF} upgrade --force）"
+      fi
+    else
+      d_warn "未找到升级触发目录 ${UPGRADE_TRIGGER_DIR}（修复：sudo bash ${INSTALLER_SELF} upgrade --force）"
+    fi
+    if [[ -e /etc/sudoers.d/warno-web-upgrade ]]; then
+      d_warn "检测到已废弃的 /etc/sudoers.d/warno-web-upgrade，可安全清理: sudo rm -f /etc/sudoers.d/warno-web-upgrade"
+    fi
+  else
+    local node_upgrade_unit
+    for node_upgrade_unit in warno-upgrade.service warno-upgrade-force.service; do
+      if systemctl cat "$node_upgrade_unit" >/dev/null 2>&1 \
+        || [[ -f "/etc/systemd/system/${node_upgrade_unit}" ]]; then
+        d_ok "${node_upgrade_unit} 已安装"
+      else
+        d_warn "${node_upgrade_unit} 尚未安装（修复：sudo bash ${INSTALLER_SELF} upgrade --force）"
+      fi
+    done
   fi
 
   echo "  ---- /opt/warno-web 权限边界 ----"

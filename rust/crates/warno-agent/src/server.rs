@@ -16,7 +16,7 @@ use std::fs;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -52,6 +52,14 @@ pub const RCON_ACTIVE_INTERVAL_S: u64 = 15;
 pub const RCON_ROSTER_DEBOUNCE_S: u64 = 2;
 pub const MAX_LONG_POLL_WAIT_S: u64 = 15;
 pub const MEM_GC_LIMIT_MB: f64 = 120.0;
+
+pub static AGENT_INSTANCE_ID: LazyLock<String> = LazyLock::new(|| {
+    use rand::RngCore;
+    let mut buf = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    hex::encode(buf)
+});
+pub static AGENT_STARTED_AT: LazyLock<i64> = LazyLock::new(|| Utc::now().timestamp());
 
 #[derive(Clone)]
 pub struct AppCtx {
@@ -275,18 +283,19 @@ fn read_upgrade_log(max_lines: usize) -> Value {
             "ok": true,
             "exists": false,
             "updated_at": Value::Null,
+            "byte_len": 0,
             "lines": [],
             "text": "尚无升级日志记录"
         });
     }
+    let byte_len = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let updated_at = fs::metadata(p)
         .ok()
         .and_then(|m| m.modified().ok())
         .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
     let mut bytes = Vec::new();
     if let Ok(mut f) = fs::File::open(p) {
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let start = len.saturating_sub(UPGRADE_LOG_TAIL_BYTES);
+        let start = byte_len.saturating_sub(UPGRADE_LOG_TAIL_BYTES);
         if f.seek(SeekFrom::Start(start)).is_ok() {
             let _ = f.read_to_end(&mut bytes);
         }
@@ -300,6 +309,7 @@ fn read_upgrade_log(max_lines: usize) -> Value {
         "ok": true,
         "exists": true,
         "updated_at": updated_at,
+        "byte_len": byte_len,
         "lines": lines,
         "text": text,
     })
@@ -485,6 +495,8 @@ async fn handle_health(ctx: &AppCtx) -> Response<Body> {
             "telemetry_alerts": alerts_count,
             "upgrade_capable": agent_upgrade_capable(),
             "force_upgrade_capable": agent_force_upgrade_capable(),
+            "instance_id": AGENT_INSTANCE_ID.as_str(),
+            "started_at": *AGENT_STARTED_AT,
             "containers": containers,
         }),
     )
@@ -918,8 +930,8 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                     }),
                 );
             }
-            {
-                let guard = ctx
+            let prev_trigger = {
+                let mut guard = ctx
                     .last_upgrade_trigger
                     .lock()
                     .expect("upgrade trigger lock");
@@ -934,10 +946,10 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                         }),
                     );
                 }
-            }
-            if let Ok(mut guard) = ctx.last_upgrade_trigger.lock() {
+                let prev = *guard;
                 *guard = Some(Instant::now());
-            }
+                prev
+            };
             ctx.audit.record(
                 "upgrade",
                 json!({
@@ -963,7 +975,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                 ),
                 Err(e) => {
                     if let Ok(mut guard) = ctx.last_upgrade_trigger.lock() {
-                        *guard = None;
+                        *guard = prev_trigger;
                     }
                     json_resp(500, json!({ "ok": false, "error": e }))
                 }
@@ -2291,6 +2303,16 @@ mod tests {
         assert_eq!(s, 200);
         assert!(v.get("upgrade_capable").is_some_and(Value::is_boolean));
         assert!(
+            v.get("instance_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(
+            v.get("started_at")
+                .and_then(Value::as_i64)
+                .is_some_and(|t| t > 0)
+        );
+        assert!(
             v.get("force_upgrade_capable")
                 .is_some_and(Value::is_boolean)
         );
@@ -2313,7 +2335,7 @@ mod tests {
             .map(|i| format!("upgrade-line-{i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        fs::write(&log_path, content).unwrap();
+        fs::write(&log_path, &content).unwrap();
         // SAFETY: 环境变量仅由本测试读写，并在测试结束前恢复。
         unsafe {
             std::env::set_var("WARNO_UPGRADE_LOG_FILE", &log_path);
@@ -2341,6 +2363,7 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["exists"], true);
         assert_eq!(v["lines"].as_array().unwrap().len(), 20);
+        assert_eq!(v["byte_len"], content.len() as u64);
         assert_eq!(v["lines"][0], "upgrade-line-81");
         assert_eq!(v["lines"][19], "upgrade-line-100");
 

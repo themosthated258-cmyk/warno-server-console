@@ -11,6 +11,7 @@ thiserror.workspace = true
 indexmap.workspace = true
 regex.workspace = true
 hex.workspace = true
+rand.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 chrono.workspace = true

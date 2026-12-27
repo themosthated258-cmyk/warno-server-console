@@ -13,6 +13,7 @@ use serde_json::Value;
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -25,6 +26,19 @@ pub const DEFAULT_APP_RELEASE_URL: &str =
 pub const DEFAULT_UPGRADE_COMMAND: &str = "curl -fsSL https://raw.githubusercontent.com/themosthated258-cmyk/warno-server-console/main/install.sh | sudo bash -s -- upgrade";
 pub const APP_UPDATE_POLL_INTERVAL_SECS: u64 = 86_400;
 pub const UPGRADE_COOLDOWN_SECS: u64 = 60;
+pub const DEFAULT_UPGRADE_TRIGGER_DIR: &str = "/var/lib/warno-upgrade";
+pub const UPGRADE_TRIGGER_FILE: &str = "trigger";
+pub const UPGRADE_FORCE_TRIGGER_FILE: &str = "trigger-force";
+
+fn normalize_version(raw: &str) -> String {
+    raw.trim().trim_start_matches(['v', 'V']).to_string()
+}
+
+fn trigger_cmd_configured() -> bool {
+    std::env::var("WARNO_UPGRADE_TRIGGER_CMD")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
 
 pub fn is_loopback_agent_url(raw: &str) -> bool {
     let Ok(url) = Url::parse(raw.trim()) else {
@@ -40,32 +54,40 @@ pub fn is_loopback_agent_url(raw: &str) -> bool {
 fn resolve_systemctl_bin() -> &'static str {
     ["/usr/bin/systemctl", "/bin/systemctl"]
         .into_iter()
-        .find(|p| std::path::Path::new(p).is_file())
+        .find(|p| Path::new(p).is_file())
         .unwrap_or("systemctl")
 }
 
-pub fn local_upgrade_capable() -> bool {
-    if std::env::var("WARNO_UPGRADE_TRIGGER_CMD")
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    if !std::path::Path::new("/etc/systemd/system/warno-upgrade.service").is_file()
-        || !std::path::Path::new("/usr/local/sbin/warno-install.sh").is_file()
-    {
+pub fn resolve_upgrade_trigger_dir() -> PathBuf {
+    std::env::var("WARNO_UPGRADE_TRIGGER_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_UPGRADE_TRIGGER_DIR))
+}
+
+pub fn is_trigger_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
         return false;
     }
+    let probe = dir.join(format!(".cap_probe.{}", std::process::id()));
+    match std::fs::write(&probe, b"") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&probe);
+            false
+        }
+    }
+}
+
+pub fn is_systemd_unit_active(unit: &str) -> bool {
     let systemctl = resolve_systemctl_bin();
-    std::process::Command::new("sudo")
-        .args([
-            "-n",
-            "-l",
-            systemctl,
-            "start",
-            "--no-block",
-            "warno-upgrade.service",
-        ])
+    std::process::Command::new(systemctl)
+        .args(["is-active", "--quiet", unit])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -73,33 +95,42 @@ pub fn local_upgrade_capable() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-pub fn local_force_upgrade_capable() -> bool {
-    if std::env::var("WARNO_UPGRADE_TRIGGER_CMD")
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
-    {
+fn local_upgrade_capable_inner(force: bool) -> bool {
+    if trigger_cmd_configured() {
         return true;
     }
-    if !std::path::Path::new("/etc/systemd/system/warno-upgrade-force.service").is_file()
-        || !std::path::Path::new("/usr/local/sbin/warno-install.sh").is_file()
-    {
-        return false;
+    let trigger_dir_env = std::env::var("WARNO_UPGRADE_TRIGGER_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if trigger_dir_env.is_some() {
+        return is_trigger_dir_writable(&resolve_upgrade_trigger_dir());
     }
-    let systemctl = resolve_systemctl_bin();
-    std::process::Command::new("sudo")
-        .args([
-            "-n",
-            "-l",
-            systemctl,
-            "start",
-            "--no-block",
-            "warno-upgrade-force.service",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let (service_file, path_unit) = if force {
+        (
+            "/etc/systemd/system/warno-upgrade-force.service",
+            "warno-upgrade-force.path",
+        )
+    } else {
+        (
+            "/etc/systemd/system/warno-upgrade.service",
+            "warno-upgrade.path",
+        )
+    };
+    let path_file = format!("/etc/systemd/system/{path_unit}");
+    Path::new("/usr/local/sbin/warno-install.sh").is_file()
+        && Path::new(service_file).is_file()
+        && Path::new(&path_file).is_file()
+        && is_systemd_unit_active(path_unit)
+        && is_trigger_dir_writable(&resolve_upgrade_trigger_dir())
+}
+
+pub fn local_upgrade_capable() -> bool {
+    local_upgrade_capable_inner(false)
+}
+
+pub fn local_force_upgrade_capable() -> bool {
+    local_upgrade_capable_inner(true)
 }
 
 const UPGRADE_LOG_TAIL_BYTES: u64 = 128 * 1024;
@@ -117,18 +148,19 @@ pub fn read_local_upgrade_log(max_lines: usize) -> Value {
             "ok": true,
             "exists": false,
             "updated_at": Value::Null,
+            "byte_len": 0,
             "lines": [],
             "text": "尚无升级日志记录"
         });
     }
+    let byte_len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let updated_at = std::fs::metadata(p)
         .ok()
         .and_then(|m| m.modified().ok())
         .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
     let mut bytes = Vec::new();
     if let Ok(mut f) = File::open(p) {
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let start = len.saturating_sub(UPGRADE_LOG_TAIL_BYTES);
+        let start = byte_len.saturating_sub(UPGRADE_LOG_TAIL_BYTES);
         if f.seek(SeekFrom::Start(start)).is_ok() {
             let _ = f.read_to_end(&mut bytes);
         }
@@ -142,6 +174,7 @@ pub fn read_local_upgrade_log(max_lines: usize) -> Value {
         "ok": true,
         "exists": true,
         "updated_at": updated_at,
+        "byte_len": byte_len,
         "lines": lines,
         "text": text,
     })
@@ -164,6 +197,16 @@ pub struct AppUpdateNotice {
     pub checked_at: String,
     pub upgrade_command: String,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InstalledReleaseNotes {
+    pub version: String,
+    pub release_name: String,
+    pub release_notes: String,
+    pub release_url: String,
+    pub published_at: String,
+    pub fetched_at: String,
 }
 
 fn truncate_utf8(mut text: String, max_bytes: usize) -> String {
@@ -513,13 +556,15 @@ async fn fetch_release_json(release_url: &str, user_agent: &str) -> Result<Vec<u
 pub struct AppUpdateManager {
     current_version: String,
     release_url: String,
+    data_root: PathBuf,
     notice: Arc<StdMutex<Option<AppUpdateNotice>>>,
+    installed_release: Arc<StdMutex<Option<InstalledReleaseNotes>>>,
     refresh_lock: Arc<TokioMutex<()>>,
     last_upgrade_trigger: Arc<StdMutex<Option<Instant>>>,
 }
 
 impl AppUpdateManager {
-    pub fn new(current_version: &str, release_url: Option<String>) -> Self {
+    pub fn new(current_version: &str, data_root: PathBuf, release_url: Option<String>) -> Self {
         let env_url = std::env::var("WARNO_APP_RELEASE_URL")
             .ok()
             .map(|s| s.trim().to_string())
@@ -530,28 +575,76 @@ impl AppUpdateManager {
         let release_url = env_url
             .or(arg_url)
             .unwrap_or_else(|| DEFAULT_APP_RELEASE_URL.to_string());
+        let installed_release =
+            std::fs::read_to_string(data_root.join("data").join("app_release_cache.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<InstalledReleaseNotes>(&raw).ok())
+                .filter(|notes| {
+                    normalize_version(&notes.version) == normalize_version(current_version)
+                });
         Self {
             current_version: current_version.to_string(),
             release_url,
+            data_root,
             notice: Arc::new(StdMutex::new(None)),
+            installed_release: Arc::new(StdMutex::new(installed_release)),
             refresh_lock: Arc::new(TokioMutex::new(())),
             last_upgrade_trigger: Arc::new(StdMutex::new(None)),
         }
     }
 
+    fn release_cache_path(&self) -> PathBuf {
+        self.data_root.join("data").join("app_release_cache.json")
+    }
+
+    fn persist_installed_release(&self, notes: &InstalledReleaseNotes) {
+        let path = self.release_cache_path();
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec_pretty(notes) else {
+            return;
+        };
+        use rand::RngCore;
+        let mut rnd = [0u8; 6];
+        rand::rngs::OsRng.fill_bytes(&mut rnd);
+        let tmp = parent.join(format!(
+            "app_release_cache.tmp.{}.{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        if std::fs::write(&tmp, &bytes).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    pub fn installed_release_snapshot(&self) -> Option<InstalledReleaseNotes> {
+        let guard = self.installed_release.lock().ok()?;
+        guard
+            .clone()
+            .filter(|n| normalize_version(&n.version) == normalize_version(&self.current_version))
+    }
+
     pub async fn trigger_local_upgrade(&self, force: bool) -> Result<(), String> {
-        if force && !local_force_upgrade_capable() {
+        let capable = if force {
+            local_force_upgrade_capable()
+        } else {
+            local_upgrade_capable()
+        };
+        if !capable {
             return Err(
-                "本机尚未激活强制重装能力，请先安装并启用 warno-upgrade-force.service（sudo bash /usr/local/sbin/warno-install.sh upgrade）".to_string(),
+                "本机尚未激活新版一键升级触发器，请先在服务器终端执行一次: curl -fsSL https://raw.githubusercontent.com/themosthated258-cmyk/warno-server-console/main/install.sh | sudo bash -s -- upgrade --force".to_string(),
             );
         }
-        if !force && !local_upgrade_capable() {
-            return Err(
-                "本机尚未激活一键升级能力，请先在服务器终端执行一次升级脚本以安装升级服务（sudo bash /usr/local/sbin/warno-install.sh upgrade）".to_string(),
-            );
-        }
-        {
-            let guard = self
+        let prev_trigger = {
+            let mut guard = self
                 .last_upgrade_trigger
                 .lock()
                 .map_err(|_| "升级触发器状态锁异常".to_string())?;
@@ -563,58 +656,91 @@ impl AppUpdateManager {
                     UPGRADE_COOLDOWN_SECS
                 ));
             }
-        }
-        if std::env::var("WARNO_UPGRADE_TRIGGER_CMD")
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-        {
-            if let Ok(mut guard) = self.last_upgrade_trigger.lock() {
-                *guard = Some(Instant::now());
-            }
+            let prev = *guard;
+            *guard = Some(Instant::now());
+            prev
+        };
+        if trigger_cmd_configured() {
             return Ok(());
         }
-        let systemctl = resolve_systemctl_bin();
-        let unit = if force {
-            "warno-upgrade-force.service"
+        let marker = resolve_upgrade_trigger_dir().join(if force {
+            UPGRADE_FORCE_TRIGGER_FILE
         } else {
-            "warno-upgrade.service"
-        };
-        let output = tokio::process::Command::new("sudo")
-            .args(["-n", systemctl, "start", "--no-block", unit])
-            .output()
-            .await
-            .map_err(|e| format!("执行 sudo 拉起升级服务失败: {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let detail = if !stderr.trim().is_empty() {
-                stderr.trim().to_string()
-            } else {
-                stdout.trim().to_string()
-            };
-            return Err(format!(
-                "无法拉起本机{}（退出码 {:?}）：{}。请确认 sudoers 规则 /etc/sudoers.d/warno-web-upgrade 已生效，或在服务器终端手动执行 sudo bash /usr/local/sbin/warno-install.sh upgrade",
-                if force {
-                    "强制重装服务"
-                } else {
-                    "升级服务"
-                },
-                output.status.code(),
-                if detail.is_empty() {
-                    "无输出"
-                } else {
-                    &detail
-                }
-            ));
-        }
-        if let Ok(mut guard) = self.last_upgrade_trigger.lock() {
-            *guard = Some(Instant::now());
+            UPGRADE_TRIGGER_FILE
+        });
+        if let Err(e) = std::fs::write(&marker, b"") {
+            if let Ok(mut guard) = self.last_upgrade_trigger.lock() {
+                *guard = prev_trigger;
+            }
+            return Err(format!("写入升级触发标记失败 ({}): {e}", marker.display()));
         }
         Ok(())
     }
 
     pub fn notice_snapshot(&self) -> Option<AppUpdateNotice> {
         self.notice.lock().ok().and_then(|g| g.clone())
+    }
+
+    async fn sync_installed_release_after_success(&self, notice: &AppUpdateNotice) {
+        let now = Utc::now().to_rfc3339();
+        if normalize_version(&notice.latest_version) == normalize_version(&self.current_version) {
+            let notes = InstalledReleaseNotes {
+                version: self.current_version.clone(),
+                release_name: notice.release_name.clone(),
+                release_notes: notice.release_notes.clone(),
+                release_url: notice.release_url.clone(),
+                published_at: notice.published_at.clone(),
+                fetched_at: now,
+            };
+            if let Ok(mut guard) = self.installed_release.lock() {
+                *guard = Some(notes.clone());
+            }
+            self.persist_installed_release(&notes);
+            return;
+        }
+        let missing = self
+            .installed_release
+            .lock()
+            .map(|g| {
+                g.as_ref().is_none_or(|n| {
+                    n.release_notes.is_empty()
+                        && n.release_name.is_empty()
+                        && n.release_url.is_empty()
+                })
+            })
+            .unwrap_or(true);
+        if !missing || self.release_url != DEFAULT_APP_RELEASE_URL {
+            return;
+        }
+        let clean_version = normalize_version(&self.current_version);
+        let tag_url = format!(
+            "https://api.github.com/repos/themosthated258-cmyk/warno-server-console/releases/tags/v{clean_version}"
+        );
+        let user_agent = format!("warno-web/{}", self.current_version);
+        let Ok(raw) = fetch_release_json(&tag_url, &user_agent).await else {
+            return;
+        };
+        let Ok(tag_notice) = parse_github_release_json(&self.current_version, &raw) else {
+            return;
+        };
+        if tag_notice.release_notes.is_empty()
+            && tag_notice.release_name.is_empty()
+            && tag_notice.release_url.is_empty()
+        {
+            return;
+        }
+        let notes = InstalledReleaseNotes {
+            version: self.current_version.clone(),
+            release_name: tag_notice.release_name,
+            release_notes: tag_notice.release_notes,
+            release_url: tag_notice.release_url,
+            published_at: tag_notice.published_at,
+            fetched_at: now,
+        };
+        if let Ok(mut guard) = self.installed_release.lock() {
+            *guard = Some(notes.clone());
+        }
+        self.persist_installed_release(&notes);
     }
 
     pub async fn refresh_notice(&self) -> AppUpdateNotice {
@@ -624,7 +750,10 @@ impl AppUpdateManager {
             .await
             .and_then(|raw| parse_github_release_json(&self.current_version, &raw));
         let notice = match result {
-            Ok(notice) => notice,
+            Ok(notice) => {
+                self.sync_installed_release_after_success(&notice).await;
+                notice
+            }
             Err(err) => AppUpdateNotice {
                 current_version: self.current_version.clone(),
                 latest_version: String::new(),
@@ -647,11 +776,18 @@ impl AppUpdateManager {
     pub fn spawn_poller(&self) {
         let mgr = self.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(45)).await;
-            let _ = mgr.refresh_notice().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let mut failed_retries = 0u32;
             loop {
+                let notice = mgr.refresh_notice().await;
+                if notice.error.is_some() && failed_retries < 2 {
+                    let backoff = if failed_retries == 0 { 15 } else { 60 };
+                    failed_retries += 1;
+                    tokio::time::sleep(Duration::from_secs(backoff)).await;
+                    continue;
+                }
+                failed_retries = 0;
                 tokio::time::sleep(Duration::from_secs(APP_UPDATE_POLL_INTERVAL_SECS)).await;
-                let _ = mgr.refresh_notice().await;
             }
         });
     }
@@ -660,7 +796,8 @@ impl AppUpdateManager {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_UPGRADE_COMMAND, format_display_version, is_loopback_agent_url, is_newer_semver,
+        AppUpdateManager, DEFAULT_UPGRADE_COMMAND, InstalledReleaseNotes, format_display_version,
+        is_loopback_agent_url, is_newer_semver, local_force_upgrade_capable, local_upgrade_capable,
         parse_github_release_json, read_local_upgrade_log,
     };
     use serde_json::json;
@@ -724,6 +861,7 @@ mod tests {
         let v_missing = read_local_upgrade_log(80);
         assert_eq!(v_missing["ok"], true);
         assert_eq!(v_missing["exists"], false);
+        assert_eq!(v_missing["byte_len"], 0);
         assert_eq!(v_missing["lines"], json!([]));
         assert_eq!(v_missing["text"], "尚无升级日志记录");
 
@@ -731,7 +869,7 @@ mod tests {
         for i in 1..=120 {
             content.push_str(&format!("line-{i}\n"));
         }
-        std::fs::write(&existing, content).unwrap();
+        std::fs::write(&existing, &content).unwrap();
         // SAFETY: 同上，仅本测试使用该环境变量。
         unsafe {
             std::env::set_var("WARNO_UPGRADE_LOG_FILE", &existing);
@@ -739,6 +877,7 @@ mod tests {
         let v_existing = read_local_upgrade_log(20);
         assert_eq!(v_existing["ok"], true);
         assert_eq!(v_existing["exists"], true);
+        assert_eq!(v_existing["byte_len"], content.len() as u64);
         assert!(v_existing["updated_at"].as_str().is_some());
         let lines = v_existing["lines"].as_array().unwrap();
         assert_eq!(lines.len(), 20);
@@ -806,5 +945,113 @@ mod tests {
         }
         assert!(parse_github_release_json("2.2.0", b"not-json").is_err());
         assert!(parse_github_release_json("2.2.0", b"{}").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trigger_local_upgrade_writes_marker_and_enforces_cooldown_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let trigger_dir = dir.path().join("trigger");
+        std::fs::create_dir_all(&trigger_dir).unwrap();
+        // SAFETY: 这两个环境变量仅由本测试读写，并在测试结束前恢复。
+        unsafe {
+            std::env::set_var("WARNO_UPGRADE_TRIGGER_DIR", &trigger_dir);
+            std::env::remove_var("WARNO_UPGRADE_TRIGGER_CMD");
+        }
+        assert!(local_upgrade_capable());
+        assert!(local_force_upgrade_capable());
+
+        let mgr = AppUpdateManager::new(
+            "0.8.0-beta.1",
+            dir.path().join("root"),
+            Some("https://example.invalid/releases.json".to_string()),
+        );
+        let m1 = mgr.clone();
+        let m2 = mgr.clone();
+        let t1 = tokio::spawn(async move { m1.trigger_local_upgrade(false).await });
+        let t2 = tokio::spawn(async move { m2.trigger_local_upgrade(false).await });
+        let r1 = t1.await.unwrap();
+        let r2 = t2.await.unwrap();
+        assert_eq!(
+            usize::from(r1.is_ok()) + usize::from(r2.is_ok()),
+            1,
+            "并发触发必须恰好一个成功：{r1:?} / {r2:?}"
+        );
+        let marker = trigger_dir.join("trigger");
+        assert!(marker.is_file());
+        assert_eq!(std::fs::metadata(&marker).unwrap().len(), 0);
+
+        let force_mgr = AppUpdateManager::new(
+            "0.8.0-beta.1",
+            dir.path().join("root-force"),
+            Some("https://example.invalid/releases.json".to_string()),
+        );
+        force_mgr.trigger_local_upgrade(true).await.unwrap();
+        let force_marker = trigger_dir.join("trigger-force");
+        assert!(force_marker.is_file());
+        assert_eq!(std::fs::metadata(&force_marker).unwrap().len(), 0);
+
+        // SAFETY: 恢复环境变量，避免影响同进程其他测试。
+        unsafe {
+            std::env::remove_var("WARNO_UPGRADE_TRIGGER_DIR");
+        }
+    }
+
+    #[test]
+    fn release_cache_matches_current_version_exactly_without_crosstalk() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cache_path = data_dir.join("app_release_cache.json");
+        let cache_json = |version: &str| {
+            json!({
+                "version": version,
+                "release_name": format!("Release {version}"),
+                "release_notes": format!("Notes {version}"),
+                "release_url": format!("https://example.invalid/{version}"),
+                "published_at": "2026-01-01T00:00:00Z",
+                "fetched_at": "2026-01-02T00:00:00Z"
+            })
+            .to_string()
+        };
+        std::fs::write(&cache_path, cache_json("v0.8.0-beta.1")).unwrap();
+
+        let url = Some("https://example.invalid/releases.json".to_string());
+        let mgr = AppUpdateManager::new("0.8.0-beta.1", dir.path().to_path_buf(), url.clone());
+        let snap = mgr.installed_release_snapshot().unwrap();
+        assert_eq!(snap.version, "v0.8.0-beta.1");
+        assert_eq!(snap.release_name, "Release v0.8.0-beta.1");
+        assert_eq!(snap.release_notes, "Notes v0.8.0-beta.1");
+
+        let mgr_prefixed =
+            AppUpdateManager::new("v0.8.0-beta.1", dir.path().to_path_buf(), url.clone());
+        assert!(mgr_prefixed.installed_release_snapshot().is_some());
+
+        let mgr_other =
+            AppUpdateManager::new("0.8.0-beta.2", dir.path().to_path_buf(), url.clone());
+        assert!(mgr_other.installed_release_snapshot().is_none());
+
+        std::fs::write(&cache_path, cache_json("v0.8.0-beta.2")).unwrap();
+        let mgr_after_future_write =
+            AppUpdateManager::new("0.8.0-beta.1", dir.path().to_path_buf(), url);
+        assert!(
+            mgr_after_future_write
+                .installed_release_snapshot()
+                .is_none()
+        );
+
+        let notes = InstalledReleaseNotes {
+            version: "0.8.0-beta.1".to_string(),
+            release_name: "Persisted".to_string(),
+            release_notes: "Persisted notes".to_string(),
+            release_url: "https://example.invalid/persisted".to_string(),
+            published_at: "2026-01-03T00:00:00Z".to_string(),
+            fetched_at: "2026-01-03T00:00:00Z".to_string(),
+        };
+        mgr.persist_installed_release(&notes);
+        let expected = AppUpdateManager::new("0.8.0-beta.1", dir.path().to_path_buf(), None);
+        assert_eq!(
+            expected.installed_release_snapshot().unwrap().release_name,
+            "Persisted"
+        );
     }
 }

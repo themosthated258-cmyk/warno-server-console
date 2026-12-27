@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
 use std::time::{Duration, SystemTime};
+use tokio::sync::Mutex as TokioMutex;
 use warno_core::deck::DeckEngine;
 
 use crate::agent_client::{MAX_FEED_DOWNLOAD_BYTES, fetch_url_bytes};
@@ -106,6 +107,7 @@ pub struct DataSyncManager {
     pub ops: OpsBridge,
     pub pull_job: Arc<StdMutex<PullJobStatus>>,
     pub update_notice: Arc<StdMutex<DataUpdateNotice>>,
+    pub commit_lock: Arc<TokioMutex<()>>,
 }
 
 impl DataSyncManager {
@@ -126,7 +128,15 @@ impl DataSyncManager {
             ops,
             pull_job: Arc::new(StdMutex::new(PullJobStatus::default())),
             update_notice: Arc::new(StdMutex::new(DataUpdateNotice::default())),
+            commit_lock: Arc::new(TokioMutex::new(())),
         }
+    }
+
+    pub fn is_pull_running(&self) -> bool {
+        self.pull_job
+            .lock()
+            .map(|g| g.state == "running")
+            .unwrap_or(false)
     }
 
     fn staging_root(&self) -> PathBuf {
@@ -142,13 +152,16 @@ impl DataSyncManager {
     }
 
     fn cache_latest_changelog_bytes(&self, bytes: &[u8]) {
+        use rand::RngCore;
         let path = self.latest_changelog_path();
         if let Some(parent) = path.parent()
             && fs::create_dir_all(parent).is_err()
         {
             return;
         }
-        let tmp = path.with_file_name("latest_changelog.json.tmp");
+        let mut rnd = [0u8; 6];
+        rand::rngs::OsRng.fill_bytes(&mut rnd);
+        let tmp = path.with_file_name(format!("latest_changelog.json.tmp.{}", hex::encode(rnd)));
         if fs::write(&tmp, bytes).is_err() {
             let _ = fs::remove_file(&tmp);
             return;
@@ -271,6 +284,7 @@ impl DataSyncManager {
         full: bool,
         manifest: Option<&Value>,
     ) -> Result<Value, String> {
+        let _commit_guard = self.commit_lock.lock().await;
         Self::validate_tx_id(tx_id)?;
         let tx_dir = self.staging_root().join(tx_id);
         if !tx_dir.is_dir() {
@@ -279,7 +293,9 @@ impl DataSyncManager {
 
         // 1) 备份旧文件
         let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
-        let bak_dir = self.backups_root().join(format!("bak-{ts}"));
+        let tx_prefix = &tx_id[..8];
+        let bak_name = format!("bak-{ts}-{tx_prefix}");
+        let bak_dir = self.backups_root().join(&bak_name);
         let _ = fs::create_dir_all(&bak_dir);
         let mut staged_files = Vec::new();
         collect_rel_files(&tx_dir, &tx_dir, &mut staged_files);
@@ -302,7 +318,11 @@ impl DataSyncManager {
             if let Some(p) = dst.parent() {
                 fs::create_dir_all(p).map_err(|e| e.to_string())?;
             }
-            let tmp = dst.with_extension("tmp_sync");
+            let file_name = dst
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| format!("非法目标路径 ({rel})"))?;
+            let tmp = dst.with_file_name(format!("{file_name}.tmp_sync.{tx_id}"));
             let bytes = fs::read(&src).map_err(|e| e.to_string())?;
             fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
             fs::rename(&tmp, &dst).map_err(|e| {
@@ -402,7 +422,7 @@ impl DataSyncManager {
             "ok": true,
             "data_version": new_ver,
             "applied": applied,
-            "backup": format!("bak-{ts}"),
+            "backup": bak_name,
             "meta_push": meta_push,
         }))
     }
