@@ -119,11 +119,12 @@ try {
     $CurEmail = (& $GitExe -C $DataRepoDir config user.email 2>$null)
     if (-not $CurEmail) { & $GitExe -C $DataRepoDir config user.email "$Owner@users.noreply.github.com" }
 
-    # 4. 生成四合一自动更新日志（终端摘要 + CHANGELOG.md + latest_changelog.json + Release Notes）
-    Write-Host "[5/6] 正在比对新旧数据并生成 GitHub 更新日志..." -ForegroundColor Yellow
+    # 4. 生成四合一自动更新日志（终端摘要 + CHANGELOG.md + latest_changelog.json + Release Notes + 战术历史时间轴）
+    Write-Host "[5/6] 正在比对新旧数据、留存战术历史时间轴并生成 GitHub 更新日志..." -ForegroundColor Yellow
     $NotesMd = Join-Path $WorkTmp "release_notes.md"
     $LatestJson = Join-Path $WorkTmp "latest_changelog.json"
     $UpdatedChangelog = Join-Path $WorkTmp "CHANGELOG.md"
+    $TacticalHistoryOut = Join-Path $WorkTmp "tactical_history"
     if (Test-Path (Join-Path $DataRepoDir "CHANGELOG.md")) {
         Copy-Item (Join-Path $DataRepoDir "CHANGELOG.md") $UpdatedChangelog -Force
     }
@@ -133,8 +134,10 @@ try {
         --new-dir $StagingDir `
         --out-md $NotesMd `
         --out-json $LatestJson `
-        --update-changelog $UpdatedChangelog
-    if ($LASTEXITCODE -ne 0) { throw "生成更新日志失败" }
+        --update-changelog $UpdatedChangelog `
+        --out-tactical-history-dir $TacticalHistoryOut `
+        --out-tactical-diff (Join-Path $StagingDir "tactical\diff_summary.json")
+    if ($LASTEXITCODE -ne 0) { throw "生成更新日志与历史时间轴失败" }
 
     $Summary = $SummaryRaw | ConvertFrom-Json
     Write-Host ""
@@ -153,8 +156,14 @@ try {
         exit 0
     }
 
-    # 5. 镜像同步白名单内容到 warno-data 并严格防泄密校验
+    # 5. 镜像同步白名单内容到 warno-data（保留 tactical/history/ 历代差异档案）并严格防泄密校验
     Write-Host "[6/6] 正在推送变更至 GitHub $DataRepo 并发布 Release 公告..." -ForegroundColor Yellow
+    $PreservedHistoryDir = Join-Path $WorkTmp "preserved_old_history"
+    $OldHistoryPath = Join-Path $DataRepoDir "tactical\history"
+    if (Test-Path $OldHistoryPath) {
+        Copy-Item -LiteralPath $OldHistoryPath -Destination $PreservedHistoryDir -Recurse -Force
+    }
+
     foreach ($sub in @("meta", "data", "images", "tactical", "shared_export")) {
         $dstSub = Join-Path $DataRepoDir $sub
         if (Test-Path $dstSub) {
@@ -165,6 +174,18 @@ try {
             Copy-Item -LiteralPath $srcSub -Destination $dstSub -Recurse -Force
         }
     }
+
+    # 恢复原有历代历史并覆盖写入本次更新后的 tactical/history/（只增不删，严格零 cost）
+    $DstHistoryDir = Join-Path $DataRepoDir "tactical\history"
+    if (Test-Path $PreservedHistoryDir) {
+        New-Item -ItemType Directory -Path $DstHistoryDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $PreservedHistoryDir "*") -Destination $DstHistoryDir -Recurse -Force
+    }
+    if (Test-Path $TacticalHistoryOut) {
+        New-Item -ItemType Directory -Path $DstHistoryDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $TacticalHistoryOut "*") -Destination $DstHistoryDir -Recurse -Force
+    }
+
     foreach ($rootFile in @("manifest.json", "SHA256SUMS.txt", ".nojekyll")) {
         $sf = Join-Path $StagingDir $rootFile
         if (Test-Path $sf) {
@@ -185,6 +206,7 @@ try {
         "- **Console Hot-Update Feed**: ``$PagesBase/manifest.json``",
         "- **Console Image CDN Base**: ``$CdnBase``",
         "- **Tactical Toolbox Feed**: ``$PagesBase/tactical/manifest.json``",
+        "- **Tactical History Timeline**: ``$PagesBase/tactical/history/index.json``",
         "- **Latest Changelog JSON**: ``$PagesBase/latest_changelog.json``",
         "- **Full Changelog**: [CHANGELOG.md](./CHANGELOG.md)"
     )
