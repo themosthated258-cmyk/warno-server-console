@@ -172,27 +172,27 @@ jobs:
           chmod +x "${BUNDLE_DIR}/warno"
           cp install.sh README.md LICENSE "${BUNDLE_DIR}/"
           cp -R deploy "${BUNDLE_DIR}/"
-          cat > "${BUNDLE_DIR}/快速开始.txt" <<'EOF'
-WARNO Server Console 2.0 公开分发版 - Linux 离线整合包
-=====================================================
-1. 解压并进入目录：
-   tar -xzf warno-server-console-*.tar.gz
-   cd warno-server-console
-2. 已内置同目录 warno 二进制，无需联网下载二进制：
-   chmod +x warno install.sh
-   sudo bash install.sh fresh --bin ./warno
-   已有老服无损接入：
-   sudo bash install.sh attach --bin ./warno
-   仅安装远程从节点（agent + watchdog）：
-   sudo bash install.sh node --bin ./warno
-3. 所有升级 / 回滚 / 定时自动更新 / 体检：
-   sudo bash install.sh upgrade --bin ./warno
-   sudo bash install.sh rollback
-   sudo bash install.sh auto-upgrade enable
-   sudo bash install.sh doctor
-4. 详细文档见 deploy/部署教程.md、deploy/AI一键部署提示词.md 与 deploy/examples/。
-注意：教程中的 IP、域名、邮箱、密码等均为占位符，请替换为你自己的真实信息。
-EOF
+          printf '%s\n' \
+            'WARNO Server Console 2.0 公开分发版 - Linux 离线整合包' \
+            '=====================================================' \
+            '1. 解压并进入目录：' \
+            '   tar -xzf warno-server-console-*.tar.gz' \
+            '   cd warno-server-console' \
+            '2. 已内置同目录 warno 二进制，无需联网下载二进制：' \
+            '   chmod +x warno install.sh' \
+            '   sudo bash install.sh fresh --bin ./warno' \
+            '   已有老服无损接入：' \
+            '   sudo bash install.sh attach --bin ./warno' \
+            '   仅安装远程从节点（agent + watchdog）：' \
+            '   sudo bash install.sh node --bin ./warno' \
+            '3. 所有升级 / 回滚 / 定时自动更新 / 体检：' \
+            '   sudo bash install.sh upgrade --bin ./warno' \
+            '   sudo bash install.sh rollback' \
+            '   sudo bash install.sh auto-upgrade enable' \
+            '   sudo bash install.sh doctor' \
+            '4. 详细文档见 deploy/部署教程.md、deploy/AI一键部署提示词.md 与 deploy/examples/。' \
+            '注意：教程中的 IP、域名、邮箱、密码等均为占位符，请替换为你自己的真实信息。' \
+            > "${BUNDLE_DIR}/快速开始.txt"
           tar -czf "release-assets/warno-server-console-${TAG}-linux-x86_64.tar.gz" -C bundle warno-server-console
           ls -lh "release-assets/warno-server-console-${TAG}-linux-x86_64.tar.gz"
 
