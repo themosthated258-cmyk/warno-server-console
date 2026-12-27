@@ -214,6 +214,11 @@ def build_release_markdown(
         highlights.append("首次上线战术工具箱全套数值（tactical/ + shared_export/）")
     elif tactical["has_tactical_changes"]:
         highlights.append("战术工具箱数值已更新")
+    elif any(
+        p.startswith("tactical/")
+        for p in (file_diff["added"] + file_diff["modified"])
+    ):
+        highlights.append("战术工具箱数值已更新")
     if not highlights:
         highlights.append(f"数据文件同步（+{added_n} / 改 {mod_n} / 删 {rem_n}）")
 
@@ -262,6 +267,10 @@ def build_release_markdown(
         ]
         if "divisions" in cnts:
             cnt_parts.append(f"师团 `{cnts['divisions']}`")
+        if "arty_mobility_units" in cnts:
+            cnt_parts.append(f"火炮机动 `{cnts['arty_mobility_units']}`")
+        if "targets_count" in cnts:
+            cnt_parts.append(f"地面目标 `{cnts['targets_count']}`")
         cnt_text = " · ".join(cnt_parts)
         if tactical["first_publish"]:
             md.append("- **状态**：首次同步至 `warno-data` 仓库（`tactical/` 与 `shared_export/` 目录）")

@@ -26,6 +26,9 @@ const TACTICAL_EXPORT_FILES: &[&str] = &[
     "napalm_weapons.json",
     "damage_resistance.json",
     "terrains_and_constants.json",
+    "arty_mobility.json",
+    "targets.json",
+    "xp_meta.json",
     "diff_summary.json",
     "manifest.json",
 ];
@@ -275,6 +278,21 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            src.join("data/shared_export/tactical/arty_mobility.json"),
+            r#"{}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("data/shared_export/tactical/targets.json"),
+            r#"[]"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("data/shared_export/tactical/xp_meta.json"),
+            r#"{}"#,
+        )
+        .unwrap();
+        fs::write(
             src.join("data/shared_export/tactical/manifest.json"),
             r#"{"revision":217301,"source_zip":"C:\\Users\\alice\\secret\\base.zip"}"#,
         )
@@ -292,6 +310,9 @@ mod tests {
 
         assert!(out.join(".nojekyll").is_file());
         assert!(out.join("tactical/artillery.json").is_file());
+        assert!(out.join("tactical/arty_mobility.json").is_file());
+        assert!(out.join("tactical/targets.json").is_file());
+        assert!(out.join("tactical/xp_meta.json").is_file());
         assert!(out.join("tactical/manifest.json").is_file());
         let tac_man: Value =
             serde_json::from_str(&fs::read_to_string(out.join("tactical/manifest.json")).unwrap())

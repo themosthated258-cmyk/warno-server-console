@@ -55,7 +55,7 @@ Write-Host "  Steam 游戏  : $GameDir"
 Write-Host "  云端数据仓  : https://github.com/$DataRepo"
 Write-Host ""
 
-# 1. 解包本机 Steam WARNO + 导出战术工具箱 6 大数据集
+# 1. 解包本机 Steam WARNO + 导出战术工具箱 9 大数据集（含火炮机动/目标库/经验库）
 if (-not $SkipSync) {
     if (-not (Test-Path $GameDir)) {
         throw "未找到 WARNO 游戏目录: $GameDir（可用 -GameDir 指定路径，或传 -SkipSync 直接复用现有数据）"
@@ -73,7 +73,7 @@ if (-not $SkipSync) {
     if (-not $LatestZip) {
         $LatestZip = Join-Path $GameDir "Mods\ModData\base.zip"
     }
-    Write-Host "[2/6] 正在导出 WARNO 战术工具箱 6 大数据集（来源: $(Split-Path $LatestZip -Leaf)）..." -ForegroundColor Yellow
+    Write-Host "[2/6] 正在导出 WARNO 战术工具箱 9 大数据集（含火炮机动/目标库/经验库）（来源: $(Split-Path $LatestZip -Leaf)）..." -ForegroundColor Yellow
     & $WarnoTools export `
         --zip $LatestZip `
         --game-dir $GameDir `

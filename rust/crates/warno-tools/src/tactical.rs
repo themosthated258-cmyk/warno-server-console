@@ -4,7 +4,7 @@ use chrono::Utc;
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ const TACTICAL_NDF_FILES: &[&str] = &[
     "TerrainSpeedFactors.ndf",
     "GDConstants.ndf",
     "DamageModules.ndf",
+    "DamageLevels.ndf",
     "Deroute.ndf",
     "ExperienceLevels.ndf",
     "EffetsSurUnite.ndf",
@@ -83,6 +84,96 @@ fn text_val(block: &str, key: &str) -> Option<String> {
     let pat = format!(r"\b{key}\s*=\s*'([^']*)'");
     let re = Regex::new(&pat).ok()?;
     Some(re.captures(block)?.get(1)?.as_str().to_string())
+}
+
+fn res_code(family: &str, index: u32) -> Option<String> {
+    match (family, index) {
+        ("ResistanceFamily_vehicule", 1) => Some("v1".to_string()),
+        ("ResistanceFamily_vehicule", 2) => Some("v2".to_string()),
+        ("ResistanceFamily_infanterie", 1) => Some("i1".to_string()),
+        ("ResistanceFamily_helico", 1..=3) => Some(format!("h{index}")),
+        ("ResistanceFamily_blindage", 1..=21) => Some(format!("b{index}")),
+        _ => None,
+    }
+}
+
+fn parse_res_re(blk: &str, re: &Regex) -> Option<String> {
+    let caps = re.captures(blk)?;
+    let index = caps[2].parse::<u32>().ok()?;
+    res_code(&caps[1], index)
+}
+
+#[allow(dead_code)]
+fn parse_res_opt(blk: &str, field: &str) -> Option<String> {
+    let pat =
+        format!(r"{field}\s*=\s*TResistanceTypeRTTI\s*\(\s*Family\s*=\s*(\w+)\s+Index\s*=\s*(\d+)");
+    let re = Regex::new(&pat).ok()?;
+    parse_res_re(blk, &re)
+}
+
+fn line_num_with(re: &Regex, blk: &str) -> Option<f64> {
+    re.captures(blk)?.get(1)?.as_str().parse::<f64>().ok()
+}
+
+#[allow(dead_code)]
+fn line_num_re(blk: &str, field: &str) -> Option<f64> {
+    let pat = format!(r"(?m)^\s*{field}\s*=\s*([-\d.]+)");
+    let re = Regex::new(&pat).ok()?;
+    line_num_with(&re, blk)
+}
+
+fn parse_max_stun_map(dm_txt: &str) -> HashMap<String, i64> {
+    let re = Regex::new(r"(?m)^(\w+_MaxStunDamages)\s+is\s+(\d+)").expect("max stun re");
+    let mut out = HashMap::new();
+    for caps in re.captures_iter(dm_txt) {
+        if let Ok(v) = caps[2].parse::<i64>() {
+            out.insert(caps[1].to_string(), v);
+        }
+    }
+    out
+}
+
+fn parse_stun_pack_val(dl_txt: &str) -> HashMap<String, f64> {
+    let exp_re = Regex::new(
+        r"(?m)^(?:export\s+)?(DamageLevelsPackDescriptor_\w+)\s+is\s+TDamageLevelsPackDescriptor\s*\(",
+    )
+    .expect("stun pack re");
+    let val_re = Regex::new(r"Value\s*=\s*([\d.]+)").expect("stun val re");
+    let mut out = HashMap::new();
+    for caps in exp_re.captures_iter(dl_txt) {
+        let open_pos = caps.get(0).expect("0").end() - 1;
+        let Ok((body, _)) = balanced(dl_txt, open_pos) else {
+            continue;
+        };
+        for vc in val_re.captures_iter(body) {
+            if let Ok(v) = vc[1].parse::<f64>()
+                && v > 0.0
+            {
+                out.insert(caps[1].to_string(), v);
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn compute_stun_thr(
+    max_stun_ref: Option<&str>,
+    stun_pack_ref: Option<&str>,
+    max_stun_map: &HashMap<String, i64>,
+    stun_pack_val: &HashMap<String, f64>,
+) -> i64 {
+    let max_stun = max_stun_ref
+        .and_then(|k| max_stun_map.get(k).copied())
+        .unwrap_or(300);
+    let stun_val = stun_pack_ref
+        .and_then(|k| stun_pack_val.get(k).copied())
+        .unwrap_or(0.99);
+    if stun_val >= 0.99 {
+        max_stun
+    } else {
+        (max_stun as f64 * stun_val + 0.5).floor() as i64
+    }
 }
 
 fn is_bomb_ammo(ammo_name: &str, dmg_type: &str) -> bool {
@@ -295,6 +386,36 @@ struct UnitTacInfo {
     altitude_gru: Option<f64>,
     deploy_s: Option<f64>,
     is_reservist: bool,
+    travel_s: Option<f64>,
+    agility_r_m: Option<f64>,
+    is_plane: bool,
+    factory_type: String,
+    max_hp: Option<f64>,
+    res_top: Option<String>,
+    res_front: Option<String>,
+    res_side: Option<String>,
+    res_rear: Option<String>,
+    move_type_raw: String,
+    offroad_kmph: f64,
+    road_factor: f64,
+    display_road_kmph: Option<f64>,
+    has_tow_field: bool,
+    is_towable_true: bool,
+    pack_s: f64,
+    deploy_s_line: f64,
+    accel_gru: f64,
+    decel_gru: f64,
+    max_stun_ref: Option<String>,
+    stun_pack_ref: Option<String>,
+    traits: u8,
+}
+
+#[derive(Debug, Clone)]
+struct SharedUnitMeta {
+    id: String,
+    name: String,
+    country: String,
+    cost: i64,
 }
 
 fn parse_units(text: &str) -> IndexMap<String, UnitTacInfo> {
@@ -306,6 +427,47 @@ fn parse_units(text: &str) -> IndexMap<String, UnitTacInfo> {
         Regex::new(r"ExperienceLevelsPackDescriptor\s*=\s*[~/]*([A-Za-z0-9_]+)").expect("xp re");
     let tag_re = Regex::new(r#""([^"]+)""#).expect("tag re");
     let tags_block_re = Regex::new(r"TagSet\s*=\s*\[([^\]]*)\]").expect("tags blk re");
+    let travel_re = Regex::new(r"TravelDuration\s*=\s*([0-9.]+)").expect("travel re");
+    let agility_re = Regex::new(r"AgilityRadiusGRU\s*=\s*([0-9.]+)").expect("agility re");
+    let factory_re = Regex::new(r"FactoryType\s*=\s*Factory/(\w+)").expect("factory re");
+    let max_hp_re = Regex::new(r"MaxPhysicalDamages\s*=\s*([\d.]+)").expect("max hp re");
+    let res_top_re = Regex::new(
+        r"ResistanceTop\s*=\s*TResistanceTypeRTTI\s*\(\s*Family\s*=\s*(\w+)\s+Index\s*=\s*(\d+)",
+    )
+    .expect("res top re");
+    let res_front_re = Regex::new(
+        r"ResistanceFront\s*=\s*TResistanceTypeRTTI\s*\(\s*Family\s*=\s*(\w+)\s+Index\s*=\s*(\d+)",
+    )
+    .expect("res front re");
+    let res_side_re = Regex::new(
+        r"ResistanceSides\s*=\s*TResistanceTypeRTTI\s*\(\s*Family\s*=\s*(\w+)\s+Index\s*=\s*(\d+)",
+    )
+    .expect("res side re");
+    let res_rear_re = Regex::new(
+        r"ResistanceRear\s*=\s*TResistanceTypeRTTI\s*\(\s*Family\s*=\s*(\w+)\s+Index\s*=\s*(\d+)",
+    )
+    .expect("res rear re");
+    let move_type_re =
+        Regex::new(r"UnitMovingType\s*=\s*EUnitMovingType/(\w+)").expect("move type re");
+    let offroad_re = Regex::new(r"(?m)^\s*MaxSpeedInKmph\s*=\s*([-\d.]+)").expect("offroad re");
+    let road_factor_re =
+        Regex::new(r"(?m)^\s*SpeedBonusFactorOnRoad\s*=\s*([-\d.]+)").expect("road factor re");
+    let display_road_re =
+        Regex::new(r"(?m)^\s*DisplayRoadSpeedInKmph\s*=\s*([-\d.]+)").expect("display road re");
+    let has_tow_re = Regex::new(r"(?m)^\s*IsTowable\s*=").expect("has tow re");
+    let is_towable_true_re = Regex::new(r"IsTowable\s*=\s*True\b").expect("towable true re");
+    let pack_re = Regex::new(r"(?m)^\s*TimeForWeaponPacking\s*=\s*([-\d.]+)").expect("pack re");
+    let deploy_line_re =
+        Regex::new(r"(?m)^\s*TimeForWeaponDeployment\s*=\s*([-\d.]+)").expect("deploy line re");
+    let accel_re = Regex::new(r"(?m)^\s*MaxAccelerationGRU\s*=\s*([-\d.]+)").expect("accel re");
+    let decel_re = Regex::new(r"(?m)^\s*MaxDecelerationGRU\s*=\s*([-\d.]+)").expect("decel re");
+    let max_stun_ref_re = Regex::new(r"MaxStunDamages\s*=\s*~/(\w+)").expect("max stun ref re");
+    let stun_pack_ref_re =
+        Regex::new(r"StunDamageLevelsPack\s*=\s*~/(\w+)").expect("stun pack ref re");
+    let resolute_re = Regex::new(r"\bCapacite_resolute\b").expect("resolute re");
+    let reservist_re =
+        Regex::new(r"\b(?:Capacite_reserviste|Capacite_poorly_trained)\b").expect("reservist re");
+    let gunship_re = Regex::new(r"\bCapacite_gunship_plane\b").expect("gunship re");
 
     let mut out = IndexMap::new();
     for caps in exp_re.captures_iter(text) {
@@ -343,6 +505,49 @@ fn parse_units(text: &str) -> IndexMap<String, UnitTacInfo> {
         let altitude_gru = num_re(body, "AltitudeGRU").or_else(|| num_re(body, "Altitude"));
         let deploy_s = num_re(body, "TimeForWeaponDeployment");
         let is_reservist = body.to_ascii_lowercase().contains("reserviste");
+        let travel_s = travel_re
+            .captures(body)
+            .and_then(|c| c[1].parse::<f64>().ok());
+        let agility_r_m = agility_re
+            .captures(body)
+            .and_then(|c| c[1].parse::<f64>().ok());
+        let is_plane = body.contains("Factory/Planes") || body.contains("ResistanceFamily_avion");
+        let factory_type = factory_re
+            .captures(body)
+            .map(|c| c[1].to_string())
+            .unwrap_or_else(|| "Other".to_string());
+        let max_hp = max_hp_re
+            .captures(body)
+            .and_then(|c| c[1].parse::<f64>().ok());
+        let res_top = parse_res_re(body, &res_top_re);
+        let res_front = parse_res_re(body, &res_front_re);
+        let res_side = parse_res_re(body, &res_side_re);
+        let res_rear = parse_res_re(body, &res_rear_re);
+        let move_type_raw = move_type_re
+            .captures(body)
+            .map(|c| c[1].to_string())
+            .unwrap_or_else(|| "Other".to_string());
+        let offroad_kmph = line_num_with(&offroad_re, body).unwrap_or(0.0);
+        let road_factor = line_num_with(&road_factor_re, body).unwrap_or(1.0);
+        let display_road_kmph = line_num_with(&display_road_re, body);
+        let has_tow_field = has_tow_re.is_match(body);
+        let is_towable_true = is_towable_true_re.is_match(body);
+        let pack_s = line_num_with(&pack_re, body).unwrap_or(0.0);
+        let deploy_s_line = line_num_with(&deploy_line_re, body).unwrap_or(0.0);
+        let accel_gru = line_num_with(&accel_re, body).unwrap_or(8.0);
+        let decel_gru = line_num_with(&decel_re, body).unwrap_or(12.0);
+        let max_stun_ref = max_stun_ref_re.captures(body).map(|c| c[1].to_string());
+        let stun_pack_ref = stun_pack_ref_re.captures(body).map(|c| c[1].to_string());
+        let mut traits: u8 = 0;
+        if resolute_re.is_match(body) {
+            traits |= 1;
+        }
+        if reservist_re.is_match(body) {
+            traits |= 2;
+        }
+        if gunship_re.is_match(body) {
+            traits |= 4;
+        }
 
         out.insert(
             short,
@@ -356,6 +561,28 @@ fn parse_units(text: &str) -> IndexMap<String, UnitTacInfo> {
                 altitude_gru,
                 deploy_s,
                 is_reservist,
+                travel_s,
+                agility_r_m,
+                is_plane,
+                factory_type,
+                max_hp,
+                res_top,
+                res_front,
+                res_side,
+                res_rear,
+                move_type_raw,
+                offroad_kmph,
+                road_factor,
+                display_road_kmph,
+                has_tow_field,
+                is_towable_true,
+                pack_s,
+                deploy_s_line,
+                accel_gru,
+                decel_gru,
+                max_stun_ref,
+                stun_pack_ref,
+                traits,
             },
         );
     }
@@ -998,6 +1225,241 @@ fn parse_divisions(dr_text: &str, shared_dir: &Path) -> Vec<Value> {
     out
 }
 
+fn move_type_key(raw: &str) -> &'static str {
+    match raw {
+        "Track" | "TrackAmphibious" => "tracked",
+        "Wheel" | "WheelAmphibious" => "wheeled",
+        "Infantry" => "foot",
+        _ => "other",
+    }
+}
+
+fn build_arty_mobility(
+    arty_rows: &[Value],
+    units: &IndexMap<String, UnitTacInfo>,
+    max_stun_map: &HashMap<String, i64>,
+    stun_pack_val: &HashMap<String, f64>,
+) -> BTreeMap<String, Value> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for row in arty_rows {
+        let ammo = row.get("ammo").and_then(Value::as_str).unwrap_or("");
+        let splash = row.get("splash_r_m").and_then(Value::as_f64).unwrap_or(0.0);
+        if !ammo.to_ascii_uppercase().contains("SMOKE")
+            && splash >= 20.0
+            && let Some(unit) = row.get("unit").and_then(Value::as_str)
+        {
+            names.insert(unit.to_string());
+        }
+    }
+    let mut out = BTreeMap::new();
+    for unit_name in names {
+        let Some(u) = units.get(&unit_name) else {
+            continue;
+        };
+        let move_type = move_type_key(&u.move_type_raw);
+        let offroad = round_n(u.offroad_kmph, 2);
+        let road_factor = round_n(u.road_factor, 4);
+        let road_kmph = if let Some(dr) = u.display_road_kmph {
+            round_n(dr, 2)
+        } else if road_factor > 0.0 {
+            round_n(offroad * road_factor / 1.25, 1)
+        } else {
+            offroad
+        };
+        let is_towable = if !u.has_tow_field && move_type == "foot" && offroad <= 15.0 {
+            true
+        } else {
+            u.is_towable_true
+        };
+        let true_road_kmph = if u.display_road_kmph.is_some() && move_type != "foot" && !is_towable
+        {
+            round_n(offroad * road_factor, 2)
+        } else {
+            0.0
+        };
+        let hp = round_n(u.max_hp.unwrap_or(0.0), 1);
+        let arm_top = u.res_top.clone().unwrap_or_else(|| "v1".to_string());
+        let arm_front = u.res_front.clone().unwrap_or_else(|| arm_top.clone());
+        let arm_side = u.res_side.clone().unwrap_or_else(|| arm_top.clone());
+        let arm_rear = u.res_rear.clone().unwrap_or_else(|| arm_top.clone());
+        let stun_thr = compute_stun_thr(
+            u.max_stun_ref.as_deref(),
+            u.stun_pack_ref.as_deref(),
+            max_stun_map,
+            stun_pack_val,
+        );
+        out.insert(
+            unit_name,
+            json!({
+                "pack_s": round_n(u.pack_s, 2),
+                "deploy_s": round_n(u.deploy_s_line, 2),
+                "offroad_kmph": offroad,
+                "road_kmph": road_kmph,
+                "road_factor": road_factor,
+                "true_road_kmph": true_road_kmph,
+                "accel_gru": round_n(u.accel_gru, 2),
+                "decel_gru": round_n(u.decel_gru, 2),
+                "move_type": move_type,
+                "is_towable": is_towable,
+                "hp": hp,
+                "arm_top": arm_top,
+                "arm_front": arm_front,
+                "arm_side": arm_side,
+                "arm_rear": arm_rear,
+                "stun_thr": stun_thr,
+            }),
+        );
+    }
+    out
+}
+
+fn parse_base_vet_map(dr_text: &str, shared_dir: &Path) -> HashMap<String, i64> {
+    let mut playable_cfgs: HashSet<String> = HashSet::new();
+    if let Ok(raw) = fs::read_to_string(shared_dir.join("divisions.json"))
+        && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw)
+    {
+        for d in arr {
+            if d.get("playable").and_then(Value::as_bool) == Some(true)
+                && let Some(cfg) = d.get("cfg").and_then(Value::as_str)
+            {
+                playable_cfgs.insert(cfg.to_string());
+            }
+        }
+    }
+
+    let hdr_re = Regex::new(
+        r"(?m)^\s*(?:export\s+)?Descriptor_Deck_Division_(\w+)_Rule\s+is\s+TDeckDivisionRule\b",
+    )
+    .expect("base vet hdr");
+    let rule_re = Regex::new(r"TDeckUniteRule\s*\(").expect("base vet rule");
+    let u_re =
+        Regex::new(r"UnitDescriptor\s*=\s*\$/GFX/Unit/Descriptor_Unit_(\w+)").expect("base vet u");
+    let xp_re =
+        Regex::new(r"NumberOfUnitInPackXPMultiplier\s*=\s*\[([0-9.,\s]+)\]").expect("base vet xp");
+    let tr_list_re =
+        Regex::new(r"(?s)AvailableTransportList\s*=\s*\[(.*?)\]").expect("base vet tr list");
+    let tr_re = Regex::new(r"\$/GFX/Unit/Descriptor_Unit_(\w+)").expect("base vet tr");
+
+    let matches: Vec<_> = hdr_re.captures_iter(dr_text).collect();
+    let mut direct_votes: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut trans_votes: HashMap<String, Vec<i64>> = HashMap::new();
+    for i in 0..matches.len() {
+        let rkey = &matches[i][1];
+        let cfg = rkey.strip_suffix("_multi").unwrap_or(rkey);
+        if !playable_cfgs.is_empty() && !playable_cfgs.contains(cfg) {
+            continue;
+        }
+        let body_start = matches[i].get(0).expect("0").end();
+        let body_end = matches
+            .get(i + 1)
+            .map(|c| c.get(0).expect("0").start())
+            .unwrap_or(dr_text.len());
+        let body = &dr_text[body_start..body_end];
+        for um in rule_re.find_iter(body) {
+            let Ok((ub, _)) = balanced(body, um.end() - 1) else {
+                continue;
+            };
+            let Some(uc) = u_re.captures(ub) else {
+                continue;
+            };
+            let unit_short = uc[1].to_string();
+            let mult_list: Vec<f64> = xp_re
+                .captures(ub)
+                .map(|c| {
+                    c[1].split(',')
+                        .filter_map(|t| t.trim().parse::<f64>().ok())
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![1.0]);
+            let bv = mult_list.iter().position(|&v| v > 0.0).unwrap_or(0) as i64;
+            direct_votes.entry(unit_short).or_default().push(bv);
+            if let Some(tc) = tr_list_re.captures(ub) {
+                for trm in tr_re.captures_iter(&tc[1]) {
+                    trans_votes.entry(trm[1].to_string()).or_default().push(bv);
+                }
+            }
+        }
+    }
+
+    let mut all_units: HashSet<&String> = HashSet::new();
+    all_units.extend(direct_votes.keys());
+    all_units.extend(trans_votes.keys());
+    let mut out = HashMap::new();
+    for unit_short in all_units {
+        let votes = direct_votes
+            .get(unit_short)
+            .filter(|v| !v.is_empty())
+            .or_else(|| trans_votes.get(unit_short));
+        let Some(votes) = votes else {
+            continue;
+        };
+        let mut counts: HashMap<i64, usize> = HashMap::new();
+        for &bv in votes {
+            *counts.entry(bv).or_insert(0) += 1;
+        }
+        let best = counts
+            .iter()
+            .max_by_key(|&(&bv, &count)| (count, bv))
+            .map(|(&bv, _)| bv);
+        if let Some(bv) = best {
+            out.insert(unit_short.clone(), bv);
+        }
+    }
+    out
+}
+
+fn build_targets(
+    units: &IndexMap<String, UnitTacInfo>,
+    unit_meta: &HashMap<String, SharedUnitMeta>,
+    base_vet_map: &HashMap<String, i64>,
+    max_stun_map: &HashMap<String, i64>,
+    stun_pack_val: &HashMap<String, f64>,
+) -> Vec<Value> {
+    let mut rows: Vec<(String, Value)> = Vec::new();
+    for (nm, u) in units {
+        if u.is_plane {
+            continue;
+        }
+        let (Some(max_hp), Some(tk)) = (u.max_hp, u.res_top.clone()) else {
+            continue;
+        };
+        let hp = round_n(max_hp, 1);
+        let fk = u.res_front.clone().unwrap_or_else(|| tk.clone());
+        let sk = u.res_side.clone().unwrap_or_else(|| tk.clone());
+        let rk = u.res_rear.clone().unwrap_or_else(|| tk.clone());
+        let fac = u.factory_type.as_str();
+        let xp_pack = match u.xp_pack.as_deref() {
+            Some("ExperienceLevelsPackDescriptor_XP_pack_SF_v2") => "sf",
+            Some("ExperienceLevelsPackDescriptor_XP_pack_helico") => "helo",
+            Some("ExperienceLevelsPackDescriptor_XP_pack_artillery") => "arty",
+            _ => "std",
+        };
+        let stun_thr = compute_stun_thr(
+            u.max_stun_ref.as_deref(),
+            u.stun_pack_ref.as_deref(),
+            max_stun_map,
+            stun_pack_val,
+        );
+        let base_vet = base_vet_map.get(nm).copied().unwrap_or(0);
+        let (uid, dn_raw, nat) = unit_meta
+            .get(nm)
+            .map(|m| (m.id.clone(), m.name.clone(), m.country.clone()))
+            .unwrap_or_else(|| (String::new(), nm.clone(), String::new()));
+        let dn = if dn_raw.trim().is_empty() {
+            nm.clone()
+        } else {
+            dn_raw.trim().to_string()
+        };
+        let sort_key = dn.to_lowercase();
+        let row = json!([
+            nm, hp, tk, fac, dn, nat, uid, fk, sk, rk, base_vet, xp_pack, stun_thr, u.traits
+        ]);
+        rows.push((sort_key, row));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.into_iter().map(|(_, v)| v).collect()
+}
+
 pub fn run_export(args: ExportArgs) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let rev = if let Some(r) = args.revision {
@@ -1015,7 +1477,7 @@ pub fn run_export(args: ExportArgs) -> Result<(), String> {
         crate::sources::detect_revision_from_exe(&args.game_dir)?
     };
 
-    let mut wanted = TACTICAL_NDF_FILES.to_vec();
+    let wanted = TACTICAL_NDF_FILES.to_vec();
     let ndfs = read_ndfs_from_zip(&args.zip_path, &wanted)?;
     // 可选 AmmunitionMissiles.ndf
     let mut ammo_text = ndfs.get("Ammunition.ndf").cloned().unwrap_or_default();
@@ -1025,16 +1487,22 @@ pub fn run_export(args: ExportArgs) -> Result<(), String> {
         ammo_text.push('\n');
         ammo_text.push_str(m);
     }
-    let _ = wanted.pop();
-
     // 共享 units.json / divisions.json 名称索引
-    let mut unit_meta: HashMap<String, (String, String, i64)> = HashMap::new();
+    let mut unit_meta: HashMap<String, SharedUnitMeta> = HashMap::new();
     if let Ok(raw) = fs::read_to_string(args.shared_dir.join("units.json"))
         && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw)
     {
         for item in arr {
             if let Some(desc) = item.get("descriptorName").and_then(Value::as_str) {
                 let short = desc.strip_prefix("Descriptor_Unit_").unwrap_or(desc);
+                let id = item
+                    .get("id")
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        _ => String::new(),
+                    })
+                    .unwrap_or_default();
                 let name = item
                     .get("name")
                     .and_then(Value::as_str)
@@ -1049,7 +1517,14 @@ pub fn run_export(args: ExportArgs) -> Result<(), String> {
                     .get("commandPoints")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
-                unit_meta.insert(short.to_string(), (name, country, cost));
+                unit_meta
+                    .entry(short.to_string())
+                    .or_insert(SharedUnitMeta {
+                        id,
+                        name,
+                        country,
+                        cost,
+                    });
             }
         }
     }
@@ -1102,10 +1577,18 @@ pub fn run_export(args: ExportArgs) -> Result<(), String> {
             continue;
         }
         let v_mps = speed_kmph / 3.6;
-        let (uname, ucountry, ucost) = unit_meta
+        let meta = unit_meta
             .get(unit)
             .cloned()
-            .unwrap_or_else(|| (unit.clone(), u.country.clone(), 0));
+            .unwrap_or_else(|| SharedUnitMeta {
+                id: String::new(),
+                name: unit.clone(),
+                country: u.country.clone(),
+                cost: 0,
+            });
+        let uname = meta.name;
+        let ucountry = meta.country;
+        let ucost = meta.cost;
         for (aname, bay_n) in bays {
             let Some(a) = ammo.get(&aname) else { continue };
             if a.shots <= 0 {
@@ -1162,9 +1645,15 @@ pub fn run_export(args: ExportArgs) -> Result<(), String> {
                 "max_range_m": a.rng_m,
                 "method": method,
                 "strategies": u.strategies.join("|"),
+                "travel_s": u.travel_s.unwrap_or(11.0),
+                "agility_r_m": u.agility_r_m.unwrap_or(1100.0),
+                "ignore_cover": matches!(
+                    a.family.as_str(),
+                    "thermobarique" | "bombe" | "he_cluster" | "clu_sol_ap" | "cluster"
+                ),
                 "fire": a.fire,
                 "fire_prob": a.fire_prob,
-                "hit_prob": if method == "lgb" { a.hit_mod } else { 0.0 },
+                "hit_prob": if method == "lgb" { round_n(a.hit_mod, 2) } else { 0.0 },
                 "force_top": a.force_top,
                 "div_cap": div_caps.get(unit).copied(),
                 "cost": ucost,
@@ -1204,10 +1693,18 @@ pub fn run_export(args: ExportArgs) -> Result<(), String> {
             continue;
         }
         let mut seen_ammo = HashSet::new();
-        let (uname, ucountry, ucost) = unit_meta
+        let meta = unit_meta
             .get(unit)
             .cloned()
-            .unwrap_or_else(|| (unit.clone(), u.country.clone(), 0));
+            .unwrap_or_else(|| SharedUnitMeta {
+                id: String::new(),
+                name: unit.clone(),
+                country: u.country.clone(),
+                cost: 0,
+            });
+        let uname = meta.name;
+        let ucountry = meta.country;
+        let ucost = meta.cost;
         for wref in &u.weapons {
             let Some(w) = weapons.get(wref) else { continue };
             for m in &w.mounted {
@@ -1303,10 +1800,18 @@ pub fn run_export(args: ExportArgs) -> Result<(), String> {
     let mut burn_entries = Vec::new();
     for (unit, u) in &units {
         let mut seen = HashSet::new();
-        let (uname, ucountry, ucost) = unit_meta
+        let meta = unit_meta
             .get(unit)
             .cloned()
-            .unwrap_or_else(|| (unit.clone(), u.country.clone(), 0));
+            .unwrap_or_else(|| SharedUnitMeta {
+                id: String::new(),
+                name: unit.clone(),
+                country: u.country.clone(),
+                cost: 0,
+            });
+        let uname = meta.name;
+        let ucountry = meta.country;
+        let ucost = meta.cost;
         for wref in &u.weapons {
             let Some(w) = weapons.get(wref) else { continue };
             for m in &w.mounted {
@@ -1430,14 +1935,50 @@ pub fn run_export(args: ExportArgs) -> Result<(), String> {
             .unwrap_or(""),
         &args.shared_dir,
     );
+    let max_stun_map = parse_max_stun_map(
+        ndfs.get("DamageModules.ndf")
+            .map(String::as_str)
+            .unwrap_or(""),
+    );
+    let stun_pack_val = parse_stun_pack_val(
+        ndfs.get("DamageLevels.ndf")
+            .map(String::as_str)
+            .unwrap_or(""),
+    );
+    let base_vet_map = parse_base_vet_map(
+        ndfs.get("DivisionRules.ndf")
+            .map(String::as_str)
+            .unwrap_or(""),
+        &args.shared_dir,
+    );
+    let arty_mobility_map = build_arty_mobility(&arty_rows, &units, &max_stun_map, &stun_pack_val);
+    let arty_mobility_len = arty_mobility_map.len();
+    let mut arty_mobility_obj = Map::new();
+    for (k, v) in arty_mobility_map {
+        arty_mobility_obj.insert(k, v);
+    }
+    let targets_rows = build_targets(
+        &units,
+        &unit_meta,
+        &base_vet_map,
+        &max_stun_map,
+        &stun_pack_val,
+    );
+    let targets_len = targets_rows.len();
+    let xp_meta_standalone = json!({
+        "const": xp_meta["const"].clone(),
+        "packs": xp_meta["packs"].clone(),
+        "mp": xp_meta["mp"].clone(),
+        "resolute": xp_meta["resolute"].clone(),
+    });
     let mut unit_index = Map::new();
     for (k, v) in &units {
         let meta = unit_meta.get(k);
         unit_index.insert(
             k.clone(),
             json!({
-                "name": meta.map(|m| m.0.as_str()),
-                "country": meta.map(|m| m.1.as_str()),
+                "name": meta.map(|m| m.name.as_str()),
+                "country": meta.map(|m| m.country.as_str()),
                 "xp_pack": v.xp_pack,
                 "div_cap": div_caps.get(k).copied(),
             }),
@@ -1448,7 +1989,7 @@ pub fn run_export(args: ExportArgs) -> Result<(), String> {
         "terrains": terrains,
         "terrain_speed_factors": terrain_speed_factors,
         "constants": constants,
-        "xp_meta": xp_meta,
+        "xp_meta": xp_meta.clone(),
         "divisions": divisions,
         "unit_index": unit_index,
     });
@@ -1476,6 +2017,9 @@ pub fn run_export(args: ExportArgs) -> Result<(), String> {
         ("napalm_weapons.json", burn_val.clone()),
         ("damage_resistance.json", damage_res),
         ("terrains_and_constants.json", tc_val),
+        ("arty_mobility.json", Value::Object(arty_mobility_obj)),
+        ("targets.json", Value::Array(targets_rows)),
+        ("xp_meta.json", xp_meta_standalone),
     ];
     let mut files_meta = Map::new();
     for (name, val) in &outputs {
@@ -1502,6 +2046,9 @@ pub fn run_export(args: ExportArgs) -> Result<(), String> {
             "burn_rows": burn_val["entries"].as_array().map_or(0, Vec::len),
             "fire_descriptors": fire_specs["descriptors"].as_object().map_or(0, Map::len),
             "terrain": terrains.len(),
+            "arty_mobility_units": arty_mobility_len,
+            "targets_count": targets_len,
+            "xp_packs": xp_meta["packs"].as_object().map_or(0, Map::len),
         },
         "files": files_meta,
     });
@@ -1511,13 +2058,264 @@ pub fn run_export(args: ExportArgs) -> Result<(), String> {
     )?;
 
     println!(
-        "[export] 战术数值导出完成 (r{rev}, 耗时 {:.2}s)：火炮 {} 行，航弹 {} 行，火焰 {} 种，燃烧武器 {} 行，地形 {} 个",
+        "[export] 战术数值导出完成 (r{rev}, 耗时 {:.2}s)：火炮 {} 行，航弹 {} 行，火焰 {} 种，燃烧武器 {} 行，地形 {} 个，火炮机动 {} 个，地面目标 {} 个",
         t0.elapsed().as_secs_f64(),
         manifest["counts"]["artillery_rows"],
         manifest["counts"]["aircraft_rows"],
         manifest["counts"]["fire_descriptors"],
         manifest["counts"]["burn_rows"],
         manifest["counts"]["terrain"],
+        arty_mobility_len,
+        targets_len,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arty_mobility_extracts_tracked_and_towable_without_cost() {
+        let ndf = r#"
+Descriptor_Unit_TRACK_UNIT is TDescriptor_Unit(
+    MotherCountry = 'USSR'
+    UnitMovingType = EUnitMovingType/Track
+    MaxSpeedInKmph = 60
+    SpeedBonusFactorOnRoad = 1.5
+    DisplayRoadSpeedInKmph = 72
+    TimeForWeaponPacking = 2.5
+    TimeForWeaponDeployment = 3.0
+    MaxAccelerationGRU = 6
+    MaxDecelerationGRU = 10
+    MaxPhysicalDamages = 100
+    ResistanceTop = TResistanceTypeRTTI(Family = ResistanceFamily_vehicule Index = 1)
+    MaxStunDamages = ~/GroundUnit_MaxStunDamages
+    StunDamageLevelsPack = ~/DamageLevelsPackDescriptor_stun
+    IsTowable = False
+)
+Descriptor_Unit_FOOT_TOW is TDescriptor_Unit(
+    UnitMovingType = EUnitMovingType/Infantry
+    MaxSpeedInKmph = 10
+    SpeedBonusFactorOnRoad = 1.0
+)
+Descriptor_Unit_SMOKE_ONLY is TDescriptor_Unit(
+    UnitMovingType = EUnitMovingType/Track
+    MaxSpeedInKmph = 55
+)
+"#;
+        let units = parse_units(ndf);
+        let max_stun_map = parse_max_stun_map("GroundUnit_MaxStunDamages is 400\n");
+        let stun_pack_val = parse_stun_pack_val(
+            "export DamageLevelsPackDescriptor_stun is TDamageLevelsPackDescriptor(\n    Value = 0.0\n    Value = 0.6\n)\n",
+        );
+        let arty_rows = vec![
+            json!({"unit": "TRACK_UNIT", "ammo": "Ammo_Howz", "splash_r_m": 25.0}),
+            json!({"unit": "FOOT_TOW", "ammo": "Ammo_Mortar", "splash_r_m": 20.0}),
+            json!({"unit": "SMOKE_ONLY", "ammo": "Ammo_Smoke_Shell", "splash_r_m": 30.0}),
+            json!({"unit": "TRACK_UNIT", "ammo": "Ammo_Low", "splash_r_m": 19.9}),
+        ];
+        let mob = build_arty_mobility(&arty_rows, &units, &max_stun_map, &stun_pack_val);
+        let keys: Vec<&str> = mob.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["FOOT_TOW", "TRACK_UNIT"]);
+
+        let track = &mob["TRACK_UNIT"];
+        assert_eq!(track.as_object().unwrap().len(), 16);
+        assert_eq!(track["move_type"].as_str(), Some("tracked"));
+        assert_eq!(track["offroad_kmph"].as_f64(), Some(60.0));
+        assert_eq!(track["road_factor"].as_f64(), Some(1.5));
+        assert_eq!(track["road_kmph"].as_f64(), Some(72.0));
+        assert_eq!(track["true_road_kmph"].as_f64(), Some(90.0));
+        assert_eq!(track["pack_s"].as_f64(), Some(2.5));
+        assert_eq!(track["deploy_s"].as_f64(), Some(3.0));
+        assert_eq!(track["accel_gru"].as_f64(), Some(6.0));
+        assert_eq!(track["decel_gru"].as_f64(), Some(10.0));
+        assert_eq!(track["hp"].as_f64(), Some(100.0));
+        assert_eq!(track["arm_top"].as_str(), Some("v1"));
+        assert_eq!(track["arm_front"].as_str(), Some("v1"));
+        assert_eq!(track["is_towable"].as_bool(), Some(false));
+        assert_eq!(track["stun_thr"].as_i64(), Some(240));
+        assert!(!track.to_string().contains("\"cost\""));
+
+        let foot = &mob["FOOT_TOW"];
+        assert_eq!(foot.as_object().unwrap().len(), 16);
+        assert_eq!(foot["move_type"].as_str(), Some("foot"));
+        assert_eq!(foot["is_towable"].as_bool(), Some(true));
+        assert_eq!(foot["offroad_kmph"].as_f64(), Some(10.0));
+        assert_eq!(foot["road_kmph"].as_f64(), Some(8.0));
+        assert_eq!(foot["true_road_kmph"].as_f64(), Some(0.0));
+        assert_eq!(foot["stun_thr"].as_i64(), Some(300));
+        assert!(!foot.to_string().contains("\"cost\""));
+    }
+
+    #[test]
+    fn targets_builds_14_tuple_and_excludes_planes_without_cost() {
+        let ndf = r#"
+Descriptor_Unit_GROUND_TARGET is TDescriptor_Unit(
+    MotherCountry = 'USA'
+    FactoryType = Factory/Tank
+    MaxPhysicalDamages = 120
+    ResistanceTop = TResistanceTypeRTTI(Family = ResistanceFamily_vehicule Index = 1)
+    ResistanceFront = TResistanceTypeRTTI(Family = ResistanceFamily_blindage Index = 5)
+    ResistanceSides = TResistanceTypeRTTI(Family = ResistanceFamily_blindage Index = 3)
+    ResistanceRear = TResistanceTypeRTTI(Family = ResistanceFamily_vehicule Index = 2)
+    ExperienceLevelsPackDescriptor = ~/ExperienceLevelsPackDescriptor_XP_pack_artillery
+    Capacite_resolute = True
+)
+Descriptor_Unit_PLANE_TARGET is TDescriptor_Unit(
+    FactoryType = Factory/Planes
+    ResistanceFamily_avion = True
+    MaxPhysicalDamages = 80
+    ResistanceTop = TResistanceTypeRTTI(Family = ResistanceFamily_helico Index = 1)
+    Capacite_gunship_plane = True
+)
+Descriptor_Unit_NO_HP is TDescriptor_Unit(
+    ResistanceTop = TResistanceTypeRTTI(Family = ResistanceFamily_vehicule Index = 1)
+)
+"#;
+        let units = parse_units(ndf);
+        let mut unit_meta = HashMap::new();
+        unit_meta.insert(
+            "GROUND_TARGET".to_string(),
+            SharedUnitMeta {
+                id: "777".to_string(),
+                name: "Ground Display".to_string(),
+                country: "USA".to_string(),
+                cost: 0,
+            },
+        );
+        let mut base_vet_map = HashMap::new();
+        base_vet_map.insert("GROUND_TARGET".to_string(), 2);
+        let max_stun_map = HashMap::new();
+        let stun_pack_val = HashMap::new();
+        let targets = build_targets(
+            &units,
+            &unit_meta,
+            &base_vet_map,
+            &max_stun_map,
+            &stun_pack_val,
+        );
+        assert_eq!(targets.len(), 1);
+        let arr = targets[0].as_array().unwrap();
+        assert_eq!(arr.len(), 14);
+        assert_eq!(arr[0].as_str(), Some("GROUND_TARGET"));
+        assert_eq!(arr[1].as_f64(), Some(120.0));
+        assert_eq!(arr[2].as_str(), Some("v1"));
+        assert_eq!(arr[3].as_str(), Some("Tank"));
+        assert_eq!(arr[4].as_str(), Some("Ground Display"));
+        assert_eq!(arr[5].as_str(), Some("USA"));
+        assert_eq!(arr[6].as_str(), Some("777"));
+        assert_eq!(arr[7].as_str(), Some("b5"));
+        assert_eq!(arr[8].as_str(), Some("b3"));
+        assert_eq!(arr[9].as_str(), Some("v2"));
+        assert_eq!(arr[10].as_i64(), Some(2));
+        assert_eq!(arr[11].as_str(), Some("arty"));
+        assert_eq!(arr[12].as_i64(), Some(300));
+        assert_eq!(arr[13].as_i64(), Some(1));
+        let serialized = serde_json::to_string(&targets).unwrap();
+        assert!(!serialized.contains("\"cost\""));
+        assert!(!serialized.contains("PLANE_TARGET"));
+    }
+
+    #[test]
+    fn base_vet_prefers_direct_over_transport_and_tiebreaks_higher() {
+        let base = std::env::temp_dir().join(format!(
+            "warno_base_vet_test_{}_{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("divisions.json"),
+            r#"[{"cfg":"DIV1","playable":true},{"cfg":"DIV2","playable":false}]"#,
+        )
+        .unwrap();
+        let dr = r#"
+Descriptor_Deck_Division_DIV1_Rule is TDeckDivisionRule(
+    TDeckUniteRule(
+        UnitDescriptor = $/GFX/Unit/Descriptor_Unit_A
+        NumberOfUnitInPackXPMultiplier = [0.0, 2.0, 1.0]
+        AvailableTransportList = [$/GFX/Unit/Descriptor_Unit_T1, $/GFX/Unit/Descriptor_Unit_T2]
+    )
+    TDeckUniteRule(
+        UnitDescriptor = $/GFX/Unit/Descriptor_Unit_B
+        NumberOfUnitInPackXPMultiplier = [1.0, 1.0, 1.0]
+        AvailableTransportList = [$/GFX/Unit/Descriptor_Unit_T1, $/GFX/Unit/Descriptor_Unit_A]
+    )
+    TDeckUniteRule(
+        UnitDescriptor = $/GFX/Unit/Descriptor_Unit_C
+        NumberOfUnitInPackXPMultiplier = [1.0, 0.0, 0.0]
+    )
+    TDeckUniteRule(
+        UnitDescriptor = $/GFX/Unit/Descriptor_Unit_C
+        NumberOfUnitInPackXPMultiplier = [0.0, 0.0, 1.0]
+    )
+)
+Descriptor_Deck_Division_DIV2_Rule is TDeckDivisionRule(
+    TDeckUniteRule(
+        UnitDescriptor = $/GFX/Unit/Descriptor_Unit_SKIPPED
+        NumberOfUnitInPackXPMultiplier = [1.0]
+    )
+)
+"#;
+        let map = parse_base_vet_map(dr, &base);
+        assert_eq!(map.get("A"), Some(&1));
+        assert_eq!(map.get("B"), Some(&0));
+        assert_eq!(map.get("C"), Some(&2));
+        assert_eq!(map.get("T1"), Some(&1));
+        assert_eq!(map.get("T2"), Some(&1));
+        assert!(!map.contains_key("SKIPPED"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn xp_meta_standalone_and_aircraft_new_fields() {
+        let xp_meta = parse_xp_meta(&HashMap::new());
+        let standalone = json!({
+            "const": xp_meta["const"].clone(),
+            "packs": xp_meta["packs"].clone(),
+            "mp": xp_meta["mp"].clone(),
+            "resolute": xp_meta["resolute"].clone(),
+        });
+        let obj = standalone.as_object().unwrap();
+        assert_eq!(obj.len(), 4);
+        for key in ["const", "packs", "mp", "resolute"] {
+            assert!(obj.contains_key(key));
+        }
+        assert!(!standalone.to_string().contains("\"cost\""));
+
+        let ndf = r#"
+Descriptor_Unit_JET is TDescriptor_Unit(
+    MotherCountry = 'USA'
+    FactoryType = Factory/Planes
+    ResistanceFamily_avion = True
+    MaxSpeedInKmph = 900
+    AltitudeGRU = 500
+    TravelDuration = 12.5
+    AgilityRadiusGRU = 1500
+)
+"#;
+        let units = parse_units(ndf);
+        let jet = &units["JET"];
+        assert_eq!(jet.travel_s, Some(12.5));
+        assert_eq!(jet.agility_r_m, Some(1500.0));
+        assert!(jet.is_plane);
+        assert_eq!(
+            res_code("ResistanceFamily_helico", 2).as_deref(),
+            Some("h2")
+        );
+        assert_eq!(
+            parse_res_opt(
+                "ResistanceTop = TResistanceTypeRTTI(Family = ResistanceFamily_blindage Index = 7)",
+                "ResistanceTop"
+            )
+            .as_deref(),
+            Some("b7")
+        );
+        assert_eq!(
+            line_num_re("\n    MaxSpeedInKmph = 900\n", "MaxSpeedInKmph"),
+            Some(900.0)
+        );
+    }
 }
