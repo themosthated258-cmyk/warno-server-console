@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Check,
   ChevronDown,
+  CloudDownload,
   Contact,
   KeyRound,
   LayoutGrid,
@@ -24,8 +25,11 @@ import ConfirmModal from "./components/ConfirmModal.vue";
 import DeckDrawerModal from "./components/DeckDrawerModal.vue";
 import LoginView from "./components/LoginView.vue";
 import ToastStack from "./components/ToastStack.vue";
+import { api } from "./api";
 import { useAppState } from "./composables/useAppState";
 import type { Player } from "./types";
+import { formatUpdateNoticeHeadline } from "./utils/dataUpdateNotice";
+import { formatBytes } from "./model";
 import { matchesFuzzyQuery } from "./utils/playerSearch";
 import AdminView from "./views/AdminView.vue";
 import PlayerArchiveView from "./views/PlayerArchiveView.vue";
@@ -41,6 +45,11 @@ const {
   user,
   roleLabels,
   activeTab,
+  dataUpdateNotice,
+  dataSyncBannerJob,
+  hasVisibleDataUpdate,
+  dismissDataUpdate,
+  openDataSyncTab,
   state,
   rooms,
   currentRoom,
@@ -59,6 +68,7 @@ const {
   logout,
   toast,
   confirmDialog,
+  askConfirm,
 } = useAppState();
 
 const deckModal = ref<{ room: string; player: Player } | null>(null);
@@ -173,6 +183,31 @@ async function manualRefresh() {
   }
 }
 
+async function quickPullDataUpdate() {
+  const ver = dataUpdateNotice.value?.remote_version || "";
+  const ok = await askConfirm({
+    title: "一键热更游戏数据",
+    message: ver
+      ? `确认立即增量热更至新版 ${ver} 吗？将在后台仅下载有变化的元数据与图片，校验后原子切换并热推到所有在线节点，绝不重启游戏容器。`
+      : "确认立即在后台增量热更游戏数据吗？",
+    confirmText: "一键热更",
+  });
+  if (!ok) return;
+  try {
+    const res = await api.pullDataSync();
+    if (res.job) dataSyncBannerJob.value = res.job;
+    openDataSyncTab();
+    toast(
+      res.already_running
+        ? "后台已有热更任务正在进行，已为你同步实时进度"
+        : "已启动后台增量热更任务，请留意实时进度",
+      "info"
+    );
+  } catch (e: any) {
+    toast(e?.message || "启动增量热更失败", "error");
+  }
+}
+
 onMounted(() => {
   bootstrap();
   document.addEventListener("click", onDocClick);
@@ -280,12 +315,17 @@ onUnmounted(() => {
             <button
               v-if="isSuperAdmin"
               type="button"
-              class="segmented-item"
+              class="segmented-item relative"
               :class="!deckModal && activeTab === 'admin' ? 'segmented-item-active' : ''"
               @click="goGlobal('admin')"
             >
               <Shield class="w-3.5 h-3.5" />
               <span>系统管理</span>
+              <span
+                v-if="hasVisibleDataUpdate || dataSyncBannerJob?.state === 'running'"
+                class="absolute top-1 right-1 w-2 h-2 rounded-full bg-[var(--accent)]"
+                title="有可用数据更新或热更任务进行中"
+              />
             </button>
           </nav>
 
@@ -469,6 +509,70 @@ onUnmounted(() => {
             <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
             <span>{{ item.text }}</span>
           </div>
+        </div>
+      </div>
+
+      <!-- 游戏数据热更新自动提醒横幅（仅超级管理员可见，Apple HIG 风格） -->
+      <div
+        v-if="isSuperAdmin && (dataSyncBannerJob?.state === 'running' || hasVisibleDataUpdate)"
+        class="border-b border-[var(--border)] bg-[var(--accent-soft)] px-5 py-3"
+      >
+        <div class="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-3 text-xs">
+          <template v-if="dataSyncBannerJob?.state === 'running'">
+            <div class="flex items-center gap-2 min-w-0 text-[var(--ink)]">
+              <Loader2 class="w-4 h-4 animate-spin text-[var(--accent)] shrink-0" />
+              <span class="font-medium truncate">
+                {{ dataSyncBannerJob.message || "正在后台热更新游戏数据..." }}
+              </span>
+            </div>
+            <button
+              type="button"
+              class="btn btn-subtle btn-sm shrink-0"
+              @click="openDataSyncTab()"
+            >
+              查看进度
+            </button>
+          </template>
+          <template v-else-if="hasVisibleDataUpdate && dataUpdateNotice">
+            <div class="flex items-center gap-2.5 min-w-0 flex-1">
+              <CloudDownload class="w-4 h-4 text-[var(--accent)] shrink-0" />
+              <span class="font-semibold text-[var(--ink)] shrink-0">发现新版游戏数据</span>
+              <span
+                class="mono text-[11px] px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] text-[var(--ink)] shrink-0"
+              >
+                {{ dataUpdateNotice.remote_version }}
+              </span>
+              <span class="text-[var(--ink-2)] truncate">
+                {{ formatUpdateNoticeHeadline(dataUpdateNotice) }}
+                <template v-if="dataUpdateNotice.estimated_download_bytes">
+                  · {{ formatBytes(dataUpdateNotice.estimated_download_bytes) }}
+                </template>
+              </span>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="btn btn-sm bg-[var(--cta-bg)] text-[var(--cta-fg)]"
+                @click="quickPullDataUpdate"
+              >
+                一键热更
+              </button>
+              <button
+                type="button"
+                class="btn btn-subtle btn-sm"
+                @click="openDataSyncTab()"
+              >
+                查看详情
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                @click="dismissDataUpdate(dataUpdateNotice.remote_version); toast('已忽略此版本提醒，下次有更新版本时会自动提示', 'info')"
+              >
+                此版本暂不提醒
+              </button>
+            </div>
+          </template>
         </div>
       </div>
 

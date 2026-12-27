@@ -5,7 +5,13 @@ import {
   applyRoomPasswordUpdate,
   normalizeRoomPasswords,
 } from "../utils/roomPassword";
+import {
+  DISMISSED_DATA_VERSION_KEY,
+  shouldShowDataUpdateBanner,
+} from "../utils/dataUpdateNotice";
 import type {
+  DataSyncJobStatus,
+  DataUpdateNotice,
   DivisionSummary,
   Ev,
   MapItem,
@@ -52,6 +58,7 @@ export type LobbySideTab =
   | "bans";
 export type MobileLobbyPane = "lobby" | "panel";
 export type ThemeMode = "light" | "dark";
+export type AdminSubTab = "users" | "audit" | "snapshots" | "traffic" | "sync";
 
 const ROLE_LABELS_DEFAULT: Record<RoleKey, string> = {
   superadmin: "超级管理员",
@@ -88,6 +95,15 @@ function readInitialTheme(): ThemeMode {
   return "light";
 }
 
+function readDismissedVersion(): string {
+  try {
+    if (typeof localStorage === "undefined") return "";
+    return localStorage.getItem(DISMISSED_DATA_VERSION_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
 function applyThemeClass(mode: ThemeMode) {
   if (typeof document !== "undefined") {
     document.documentElement.classList.toggle("dark", mode === "dark");
@@ -113,6 +129,11 @@ const pendingPlayerFocus = ref<string>("");
 const textOnly = ref<boolean>(
   typeof localStorage !== "undefined" && localStorage.getItem("warno_text_only") === "1"
 );
+const adminSubTab = ref<AdminSubTab>("users");
+const dataUpdateNotice = ref<DataUpdateNotice | null>(null);
+const dataSyncBannerJob = ref<DataSyncJobStatus | null>(null);
+const dataUpdatePollSecs = ref<number>(86400);
+const dismissedDataVersion = ref<string>(readDismissedVersion());
 
 const connMode = ref<"sse" | "reconnecting" | "poll" | "offline">("offline");
 const serverVersion = ref("0.2.0");
@@ -222,6 +243,40 @@ function toggleTextOnly() {
   );
 }
 
+async function refreshDataUpdateNotice(refresh = false) {
+  if (!isSuperAdmin.value) return;
+  if (authEnabled.value && !user.value) return;
+  try {
+    const res = await api.getDataUpdateNotice({ refresh });
+    if (!res?.ok) return;
+    if (res.notice) dataUpdateNotice.value = res.notice;
+    if (res.job) dataSyncBannerJob.value = res.job;
+    if (typeof res.poll_interval_secs === "number" && res.poll_interval_secs > 0) {
+      dataUpdatePollSecs.value = res.poll_interval_secs;
+    }
+  } catch {
+    // 顶部提醒属于非阻塞增强能力，网络异常静默忽略
+  }
+}
+
+function dismissDataUpdate(version?: string) {
+  const v = String(version ?? dataUpdateNotice.value?.remote_version ?? "").trim();
+  if (!v) return;
+  dismissedDataVersion.value = v;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(DISMISSED_DATA_VERSION_KEY, v);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function openDataSyncTab() {
+  adminSubTab.value = "sync";
+  activeTab.value = "admin";
+}
+
 function can(perm: PermKey | "superadmin", room?: string): boolean {
   if (!authEnabled.value) {
     return perm === "view";
@@ -241,6 +296,13 @@ function can(perm: PermKey | "superadmin", room?: string): boolean {
 const isSuperAdmin = computed(() => !authEnabled.value || user.value?.role === "superadmin");
 const isAdminPlus = computed(
   () => !authEnabled.value || user.value?.role === "superadmin" || user.value?.role === "admin"
+);
+const hasVisibleDataUpdate = computed(() =>
+  shouldShowDataUpdateBanner(
+    isSuperAdmin.value,
+    dataUpdateNotice.value,
+    dismissedDataVersion.value
+  )
 );
 const rooms = computed<Room[]>(() => allRooms(state.value));
 const totalOnline = computed(() => onlineTotal(state.value));
@@ -370,6 +432,8 @@ function resetSessionState() {
   pendingPlayerFocus.value = "";
   roomPasswords.value = {};
   rconLogsByRoom.value = {};
+  dataUpdateNotice.value = null;
+  dataSyncBannerJob.value = null;
   state.value = {
     seq: 0,
     sites: {},
@@ -556,6 +620,9 @@ async function startSession() {
   await fetchSnapshot();
   connectSSE();
   loadMetaCaches();
+  if (isSuperAdmin.value) {
+    void refreshDataUpdateNotice(false);
+  }
 }
 
 async function bootstrap() {
@@ -612,6 +679,7 @@ export function useAppState() {
     permLabels,
     roleDefaults,
     activeTab,
+    adminSubTab,
     lobbySideTab,
     mobileLobbyPane,
     selectedRoomId,
@@ -621,6 +689,13 @@ export function useAppState() {
     rooms,
     totalOnline,
     textOnly,
+    dataUpdateNotice,
+    dataSyncBannerJob,
+    dataUpdatePollSecs,
+    hasVisibleDataUpdate,
+    refreshDataUpdateNotice,
+    dismissDataUpdate,
+    openDataSyncTab,
     connMode,
     serverVersion,
     lastHeartbeatAt,

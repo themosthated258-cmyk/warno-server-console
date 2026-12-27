@@ -604,6 +604,7 @@ export interface DataSyncCheckResponse {
   feed_url?: string;
   current_version: string;
   remote_version: string;
+  remote_revision?: number;
   up_to_date: boolean;
   total_files: number;
   changed_files: number;
@@ -612,6 +613,33 @@ export interface DataSyncCheckResponse {
   changed_images_count: number;
   estimated_download_bytes?: number;
   error?: string;
+}
+
+export interface DataUpdateNotice {
+  checked_at?: string | null;
+  has_update: boolean;
+  current_version: string;
+  remote_version: string;
+  remote_revision?: number;
+  total_files: number;
+  changed_files: number;
+  unchanged_files: number;
+  changed_meta: string[];
+  changed_images_count: number;
+  estimated_download_bytes?: number;
+  headline?: string;
+  changelog_generated_at?: string | null;
+  changelog_summary?: Record<string, any> | null;
+  changelog_markdown?: string;
+  error?: string | null;
+}
+
+export interface DataUpdateNoticeResponse {
+  ok: boolean;
+  poll_interval_secs: number;
+  feed_configured: boolean;
+  notice: DataUpdateNotice;
+  job: DataSyncJobStatus;
 }
 
 export interface DataSyncJobStatus {

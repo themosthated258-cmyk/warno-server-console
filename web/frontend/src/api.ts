@@ -9,6 +9,7 @@ import type {
   DataSyncCheckResponse,
   DataSyncPullAsyncResponse,
   DataSyncStatusResponse,
+  DataUpdateNoticeResponse,
   DecodedDeck,
   DivisionCatalog,
   DivisionSummary,
@@ -528,6 +529,14 @@ export const api = {
   },
 
   getDataSyncStatus: () => req<DataSyncStatusResponse>("/api/admin/data-sync/status"),
+
+  getDataUpdateNotice: (opts?: { refresh?: boolean; feedUrl?: string }) => {
+    const q = new URLSearchParams();
+    if (opts?.refresh) q.set("refresh", "1");
+    if (opts?.feedUrl) q.set("feed_url", opts.feedUrl);
+    const qs = q.toString();
+    return req<DataUpdateNoticeResponse>(`/api/admin/data-sync/update-notice${qs ? `?${qs}` : ""}`);
+  },
 
   pullDataSync: (feedUrl?: string) =>
     req<DataSyncPullAsyncResponse>("/api/admin/data-sync", {

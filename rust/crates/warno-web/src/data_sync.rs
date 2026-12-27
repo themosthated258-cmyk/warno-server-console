@@ -28,6 +28,10 @@ static SYNC_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
 const MAX_BACKUPS: usize = 3;
 const PULL_CONCURRENCY: usize = 16;
 const PULL_FILE_RETRIES: usize = 2;
+pub const UPDATE_POLL_INTERVAL_SECS: u64 = 24 * 60 * 60;
+const UPDATE_POLL_STARTUP_DELAY_SECS: u64 = 30;
+const MAX_CHANGELOG_FETCH_BYTES: usize = 512 * 1024;
+const MAX_CHANGELOG_MD_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PullJobStatus {
@@ -70,6 +74,26 @@ impl Default for PullJobStatus {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct DataUpdateNotice {
+    pub checked_at: Option<String>,
+    pub has_update: bool,
+    pub current_version: String,
+    pub remote_version: String,
+    pub remote_revision: u64,
+    pub total_files: usize,
+    pub changed_files: usize,
+    pub unchanged_files: usize,
+    pub changed_meta: Vec<String>,
+    pub changed_images_count: usize,
+    pub estimated_download_bytes: u64,
+    pub headline: String,
+    pub changelog_generated_at: Option<String>,
+    pub changelog_summary: Option<Value>,
+    pub changelog_markdown: String,
+    pub error: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct DataSyncManager {
     pub data_root: PathBuf,
@@ -79,6 +103,7 @@ pub struct DataSyncManager {
     pub deck_engine: Arc<RwLock<DeckEngine>>,
     pub ops: OpsBridge,
     pub pull_job: Arc<StdMutex<PullJobStatus>>,
+    pub update_notice: Arc<StdMutex<DataUpdateNotice>>,
 }
 
 impl DataSyncManager {
@@ -98,6 +123,7 @@ impl DataSyncManager {
             deck_engine,
             ops,
             pull_job: Arc::new(StdMutex::new(PullJobStatus::default())),
+            update_notice: Arc::new(StdMutex::new(DataUpdateNotice::default())),
         }
     }
 
@@ -305,6 +331,18 @@ impl DataSyncManager {
             })
             .unwrap_or_else(|| ts.clone());
         self.store.set_data_version(new_ver.clone());
+        if let Ok(mut g) = self.update_notice.lock() {
+            g.current_version = new_ver.clone();
+            if g.remote_version.is_empty() || g.remote_version == new_ver {
+                g.has_update = false;
+                g.changed_files = 0;
+                g.changed_meta.clear();
+                g.changed_images_count = 0;
+                g.estimated_download_bytes = 0;
+            }
+            g.checked_at = Some(Utc::now().to_rfc3339());
+            g.error = None;
+        }
 
         // 6) 自动把最新 divisions_meta.json 与 unit_names.json 热推给所有在线节点（POST /meta）
         let div_meta: Option<Value> =
@@ -390,6 +428,7 @@ impl DataSyncManager {
             "ok": true,
             "current_version": local_ver,
             "remote_version": remote_ver,
+            "remote_revision": manifest.get("revision").and_then(Value::as_u64).unwrap_or(0),
             "up_to_date": changed_count == 0 && (remote_ver.is_empty() || remote_ver == local_ver),
             "total_files": files.len(),
             "changed_files": changed_count,
@@ -402,6 +441,25 @@ impl DataSyncManager {
 
     /// 纯只读检查云端 `manifest.json`（GitHub / R2 / CF Pages），返回新增/变动补丁预览。
     pub async fn check_feed(&self, feed_url_override: Option<&str>) -> Result<Value, String> {
+        let trimmed_override = feed_url_override.map(str::trim).filter(|s| !s.is_empty());
+        let feed_url = trimmed_override.unwrap_or(self.default_feed_url.trim());
+        if feed_url.is_empty() {
+            return Err(
+                "未配置 DATA_FEED_URL（请传 feed_url 或启动参数 --data-feed-url）".to_string(),
+            );
+        }
+        let is_default = match trimmed_override {
+            None => true,
+            Some(url) => url == self.default_feed_url.trim(),
+        };
+        self.check_feed_inner(Some(feed_url), is_default).await
+    }
+
+    async fn check_feed_inner(
+        &self,
+        feed_url_override: Option<&str>,
+        sync_notice: bool,
+    ) -> Result<Value, String> {
         let feed_url = feed_url_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -414,7 +472,174 @@ impl DataSyncManager {
         let manifest_bytes = fetch_url_bytes(feed_url, 20, 4 * 1024 * 1024).await?;
         let manifest: Value = serde_json::from_slice(&manifest_bytes)
             .map_err(|e| format!("解析 manifest.json 失败: {e}"))?;
-        self.diff_manifest_against_local(&manifest)
+        let diff = self.diff_manifest_against_local(&manifest)?;
+        if sync_notice {
+            let _ = self.sync_notice_with_diff(feed_url, &diff, false).await;
+        }
+        Ok(diff)
+    }
+
+    async fn sync_notice_with_diff(
+        &self,
+        feed_url: &str,
+        diff: &Value,
+        force_changelog_fetch: bool,
+    ) -> DataUpdateNotice {
+        let prev = self
+            .update_notice
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let has_update = !diff
+            .get("up_to_date")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let remote_version = diff
+            .get("remote_version")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let should_fetch_changelog = force_changelog_fetch
+            || (has_update
+                && (prev.changelog_markdown.is_empty() || prev.remote_version != remote_version));
+        let (headline, changelog_generated_at, changelog_summary, changelog_markdown) =
+            if should_fetch_changelog {
+                if let Some(cl_url) = changelog_url_for_feed(feed_url) {
+                    match fetch_url_bytes(&cl_url, 10, MAX_CHANGELOG_FETCH_BYTES).await {
+                        Ok(bytes) => parse_changelog_fields(&bytes),
+                        Err(_) => (String::new(), None, None, String::new()),
+                    }
+                } else {
+                    (String::new(), None, None, String::new())
+                }
+            } else if has_update {
+                (
+                    prev.headline.clone(),
+                    prev.changelog_generated_at.clone(),
+                    prev.changelog_summary.clone(),
+                    prev.changelog_markdown.clone(),
+                )
+            } else {
+                (String::new(), None, None, String::new())
+            };
+        let changed_meta = diff
+            .get("changed_meta")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let notice = DataUpdateNotice {
+            checked_at: Some(Utc::now().to_rfc3339()),
+            has_update,
+            current_version: self.store.data_version(),
+            remote_version,
+            remote_revision: diff
+                .get("remote_revision")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            total_files: diff.get("total_files").and_then(Value::as_u64).unwrap_or(0) as usize,
+            changed_files: diff
+                .get("changed_files")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            unchanged_files: diff
+                .get("unchanged_files")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            changed_meta,
+            changed_images_count: diff
+                .get("changed_images_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            estimated_download_bytes: diff
+                .get("estimated_download_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            headline,
+            changelog_generated_at,
+            changelog_summary,
+            changelog_markdown,
+            error: None,
+        };
+        if let Ok(mut g) = self.update_notice.lock() {
+            *g = notice.clone();
+        }
+        notice
+    }
+
+    pub async fn refresh_update_notice(&self, feed_url_override: Option<&str>) -> DataUpdateNotice {
+        let feed_url = feed_url_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.default_feed_url.trim())
+            .to_string();
+        if feed_url.is_empty() {
+            let cur = self.store.data_version();
+            let mut g = self.update_notice.lock().unwrap_or_else(|e| e.into_inner());
+            g.checked_at = Some(Utc::now().to_rfc3339());
+            g.has_update = false;
+            g.current_version = cur;
+            g.error = None;
+            return g.clone();
+        }
+        match self.check_feed_inner(Some(&feed_url), false).await {
+            Ok(diff) => self.sync_notice_with_diff(&feed_url, &diff, true).await,
+            Err(e) => {
+                let cur = self.store.data_version();
+                let mut g = self
+                    .update_notice
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                g.checked_at = Some(Utc::now().to_rfc3339());
+                g.current_version = cur;
+                g.error = Some(e);
+                g.clone()
+            }
+        }
+    }
+
+    pub fn update_notice_snapshot(&self) -> Value {
+        let cur_ver = self.store.data_version();
+        let mut notice = self
+            .update_notice
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if notice.current_version.is_empty() {
+            notice.current_version = cur_ver.clone();
+        }
+        if !notice.remote_version.is_empty()
+            && notice.remote_version == cur_ver
+            && notice.changed_files == 0
+        {
+            notice.has_update = false;
+        }
+        let job = self.pull_job.lock().map(|g| g.clone()).unwrap_or_default();
+        json!({
+            "ok": true,
+            "poll_interval_secs": UPDATE_POLL_INTERVAL_SECS,
+            "feed_configured": !self.default_feed_url.trim().is_empty(),
+            "notice": notice,
+            "job": job,
+        })
+    }
+
+    pub fn spawn_update_poller(&self) {
+        if self.default_feed_url.trim().is_empty() {
+            return;
+        }
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(UPDATE_POLL_STARTUP_DELAY_SECS)).await;
+            loop {
+                let _ = mgr.refresh_update_notice(None).await;
+                tokio::time::sleep(Duration::from_secs(UPDATE_POLL_INTERVAL_SECS)).await;
+            }
+        });
     }
 
     fn stage_file_bytes(
@@ -741,6 +966,45 @@ impl DataSyncManager {
     }
 }
 
+pub fn changelog_url_for_feed(feed_url: &str) -> Option<String> {
+    let base = feed_url.split('?').next().unwrap_or("").trim();
+    if base.is_empty() {
+        return None;
+    }
+    let (dir, _) = base.rsplit_once('/')?;
+    Some(format!("{dir}/latest_changelog.json"))
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n...", &s[..end])
+}
+
+pub fn parse_changelog_fields(raw: &[u8]) -> (String, Option<String>, Option<Value>, String) {
+    let Ok(v) = serde_json::from_slice::<Value>(raw) else {
+        return (String::new(), None, None, String::new());
+    };
+    let headline = v
+        .get("headline")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let generated_at = v
+        .get("generated_at")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let console = v.get("console").cloned();
+    let markdown_raw = v.get("markdown").and_then(Value::as_str).unwrap_or("");
+    let markdown = truncate_utf8_bytes(markdown_raw, MAX_CHANGELOG_MD_BYTES);
+    (headline, generated_at, console, markdown)
+}
+
 fn collect_rel_files(root: &Path, cur: &Path, out: &mut Vec<String>) {
     let Ok(rd) = fs::read_dir(cur) else { return };
     for ent in rd.flatten() {
@@ -855,5 +1119,101 @@ mod tests {
         let st = mgr.pull_status();
         assert_eq!(st["ok"], true);
         assert_eq!(st["job"]["state"], "idle");
+    }
+
+    #[test]
+    fn changelog_url_for_feed_derives_sibling_json() {
+        assert_eq!(
+            changelog_url_for_feed("https://a.com/warno-data/manifest.json"),
+            Some("https://a.com/warno-data/latest_changelog.json".to_string())
+        );
+        assert_eq!(
+            changelog_url_for_feed("https://a.com/warno-data/manifest.json?t=123&v=2"),
+            Some("https://a.com/warno-data/latest_changelog.json".to_string())
+        );
+        assert_eq!(changelog_url_for_feed(""), None);
+        assert_eq!(changelog_url_for_feed("manifest.json"), None);
+    }
+
+    #[test]
+    fn parse_changelog_fields_extracts_summary_and_truncates_utf8() {
+        let long_md = "更新说明🎮".repeat(1000);
+        let raw = json!({
+            "headline": "新赛季平衡性调整",
+            "generated_at": "2026-12-27T00:00:00Z",
+            "console": { "added": 3, "removed": 1 },
+            "markdown": long_md
+        });
+        let (headline, generated_at, console, markdown) =
+            parse_changelog_fields(raw.to_string().as_bytes());
+        assert_eq!(headline, "新赛季平衡性调整");
+        assert_eq!(generated_at.as_deref(), Some("2026-12-27T00:00:00Z"));
+        assert_eq!(console, Some(json!({ "added": 3, "removed": 1 })));
+        assert!(markdown.ends_with("\n..."));
+        assert!(markdown.len() <= MAX_CHANGELOG_MD_BYTES + 4);
+        let body = markdown.strip_suffix("\n...").unwrap_or(&markdown);
+        assert!(body.len() <= MAX_CHANGELOG_MD_BYTES);
+        assert!(std::str::from_utf8(body.as_bytes()).is_ok());
+
+        let (h, g, c, m) = parse_changelog_fields(b"not-json");
+        assert!(h.is_empty());
+        assert!(g.is_none());
+        assert!(c.is_none());
+        assert!(m.is_empty());
+
+        assert_eq!(truncate_utf8_bytes("短文本", 100), "短文本");
+        let cut = truncate_utf8_bytes("中文字符", 4);
+        assert_eq!(cut, "中\n...");
+    }
+
+    #[tokio::test]
+    async fn commit_clears_update_notice_banner_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().to_path_buf();
+        let images_dir = data_root.join("web/images");
+        fs::create_dir_all(data_root.join("meta")).unwrap();
+        let store = Arc::new(Store::new(Vec::new(), "r217301".to_string()));
+        let eng = Arc::new(RwLock::new(DeckEngine::load_from_dir(
+            &data_root.join("meta"),
+        )));
+        let ops = OpsBridge::new(store.clone(), None, None, eng.clone());
+        let mgr = DataSyncManager::new(
+            data_root.clone(),
+            images_dir,
+            String::new(),
+            store.clone(),
+            eng,
+            ops,
+        );
+        {
+            let mut n = mgr.update_notice.lock().unwrap();
+            n.has_update = true;
+            n.current_version = "r217301".to_string();
+            n.remote_version = "r217302".to_string();
+            n.changed_files = 2;
+            n.changed_meta = vec!["meta/unit_names.json".to_string()];
+            n.changed_images_count = 1;
+            n.estimated_download_bytes = 4096;
+            n.error = Some("old error".to_string());
+        }
+        let tx_id = mgr.begin().unwrap()["tx_id"].as_str().unwrap().to_string();
+        let payload = b"{\"ok\":true}";
+        let sha = DataSyncManager::sha256_hex(payload);
+        mgr.stage_file_bytes(&tx_id, "data/maps_pool.json", &sha, payload)
+            .unwrap();
+        mgr.commit(&tx_id, Some("r217302"), false, None)
+            .await
+            .unwrap();
+
+        let notice = mgr.update_notice.lock().unwrap().clone();
+        assert_eq!(store.data_version(), "r217302");
+        assert_eq!(notice.current_version, "r217302");
+        assert!(!notice.has_update);
+        assert_eq!(notice.changed_files, 0);
+        assert!(notice.changed_meta.is_empty());
+        assert_eq!(notice.changed_images_count, 0);
+        assert_eq!(notice.estimated_download_bytes, 0);
+        assert!(notice.checked_at.is_some());
+        assert!(notice.error.is_none());
     }
 }

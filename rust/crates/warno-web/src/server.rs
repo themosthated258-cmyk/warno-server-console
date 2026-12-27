@@ -1492,6 +1492,20 @@ async fn handle_api_get(
                     &[],
                 );
             }
+            "/api/admin/data-sync/update-notice" => {
+                if query.get("refresh").map(String::as_str) == Some("1") {
+                    let feed_url = query.get("feed_url").map(String::as_str);
+                    let _ = ctx.sync.refresh_update_notice(feed_url).await;
+                }
+                return json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    200,
+                    ctx.sync.update_notice_snapshot(),
+                    &[],
+                );
+            }
             _ => {}
         }
     }
@@ -3499,6 +3513,7 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
     let avatars = SteamAvatarService::new(stats.clone(), avatar_cache_dir, steam_api_key, cfg.demo);
 
     if !cfg.demo {
+        sync.spawn_update_poller();
         spawn_site_pollers(
             store.clone(),
             cfg.interval,

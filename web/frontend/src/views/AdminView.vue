@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import {
   Activity,
   AlertTriangle,
@@ -20,6 +20,7 @@ import {
 import { api } from "../api";
 import { useAppState } from "../composables/useAppState";
 import { formatBytes } from "../model";
+import { formatPollIntervalLabel } from "../utils/dataUpdateNotice";
 import BackupManagerModal from "../components/BackupManagerModal.vue";
 import type {
   AuditLogItem,
@@ -33,9 +34,21 @@ import type {
   UserInfo,
 } from "../types";
 
-const { rooms, roomDisplayName, roleLabels, permLabels, roleDefaults, toast, confirmDialog, askConfirm } = useAppState();
-
-const subTab = ref<"users" | "audit" | "snapshots" | "traffic" | "sync">("users");
+const {
+  rooms,
+  roomDisplayName,
+  roleLabels,
+  permLabels,
+  roleDefaults,
+  toast,
+  confirmDialog,
+  askConfirm,
+  adminSubTab,
+  dataUpdateNotice,
+  dataSyncBannerJob,
+  dataUpdatePollSecs,
+  refreshDataUpdateNotice,
+} = useAppState();
 
 // 游戏数据增量热更（只读检查补丁差异 + 后台并发 SHA-256 增量拉取与实时进度续接）
 const syncFeedUrl = ref("");
@@ -45,6 +58,7 @@ const syncCheckResult = ref<DataSyncCheckResponse | null>(null);
 const syncPullResult = ref<string>("");
 const syncPullError = ref<string>("");
 const syncJob = ref<DataSyncJobStatus | null>(null);
+const syncNoticeExpanded = ref(false);
 let syncPollTimer: number | null = null;
 
 const syncProgressPct = computed(() => {
@@ -84,6 +98,12 @@ function formatSyncDoneText(j: DataSyncJobStatus): string {
   return `已切换至 ${ver} · 增量下载 ${dl} 项 · 跳过未变 ${skip} 项${pushTxt}`;
 }
 
+function fmtCheckedAt(v?: string | null) {
+  if (!v) return "尚未检查";
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? v : d.toLocaleString("zh-CN");
+}
+
 async function refreshSyncStatus(fromPoll = false) {
   try {
     const res = await api.getDataSyncStatus();
@@ -91,6 +111,7 @@ async function refreshSyncStatus(fromPoll = false) {
     const prevState = syncJob.value?.state;
     const job = res.job;
     syncJob.value = job;
+    dataSyncBannerJob.value = job;
 
     if (job.state === "running") {
       syncPulling.value = true;
@@ -109,6 +130,7 @@ async function refreshSyncStatus(fromPoll = false) {
         toast("游戏数据增量热更完成！", "success");
         await checkDataPatch();
       }
+      await refreshDataUpdateNotice(false);
     } else if (job.state === "error") {
       syncPullResult.value = "";
       syncPullError.value = job.error || job.message || "增量热更失败";
@@ -137,6 +159,7 @@ async function checkDataPatch() {
     toast(e?.message || "只读检查补丁失败", "error");
   } finally {
     syncChecking.value = false;
+    await refreshDataUpdateNotice(false);
   }
 }
 
@@ -157,6 +180,7 @@ async function pullDataPatch() {
     const res = await api.pullDataSync(syncFeedUrl.value.trim() || undefined);
     if (res.job) {
       syncJob.value = res.job;
+      dataSyncBannerJob.value = res.job;
     }
     toast(
       res.already_running ? "后台已有热更任务正在进行，已为你同步实时进度" : "已启动后台并发热更任务，请留意实时进度",
@@ -499,11 +523,30 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
+watch(adminSubTab, (tab) => {
+  if (tab === "sync") {
+    void refreshSyncStatus();
+    void refreshDataUpdateNotice(false);
+  }
+});
+
+watch(
+  () => dataSyncBannerJob.value?.job_id,
+  () => {
+    if (dataSyncBannerJob.value?.state === "running") {
+      syncJob.value = dataSyncBannerJob.value;
+      syncPulling.value = true;
+      startSyncPolling();
+    }
+  }
+);
+
 onMounted(() => {
   loadUsers();
   loadLogs();
   loadTraffic();
   refreshSyncStatus();
+  refreshDataUpdateNotice(false);
   document.addEventListener("keydown", onKeydown);
 });
 
@@ -520,40 +563,40 @@ onUnmounted(() => {
         <button
           type="button"
           class="segmented-item inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium cursor-pointer"
-          :class="subTab === 'users' ? 'segmented-item-active' : ''"
-          @click="subTab = 'users'; loadUsers()"
+          :class="adminSubTab === 'users' ? 'segmented-item-active' : ''"
+          @click="adminSubTab = 'users'; loadUsers()"
         >
           <Users class="w-3.5 h-3.5" />账号与细粒度权限
         </button>
         <button
           type="button"
           class="segmented-item inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium cursor-pointer"
-          :class="subTab === 'audit' ? 'segmented-item-active' : ''"
-          @click="subTab = 'audit'; loadLogs()"
+          :class="adminSubTab === 'audit' ? 'segmented-item-active' : ''"
+          @click="adminSubTab = 'audit'; loadLogs()"
         >
           <ScrollText class="w-3.5 h-3.5" />操作审计与 RCON 归属
         </button>
         <button
           type="button"
           class="segmented-item inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium cursor-pointer"
-          :class="subTab === 'snapshots' ? 'segmented-item-active' : ''"
-          @click="subTab = 'snapshots'; loadSnapshots()"
+          :class="adminSubTab === 'snapshots' ? 'segmented-item-active' : ''"
+          @click="adminSubTab = 'snapshots'; loadSnapshots()"
         >
           <History class="w-3.5 h-3.5" />配置快照与回滚
         </button>
         <button
           type="button"
           class="segmented-item inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium cursor-pointer"
-          :class="subTab === 'traffic' ? 'segmented-item-active' : ''"
-          @click="subTab = 'traffic'; loadTraffic()"
+          :class="adminSubTab === 'traffic' ? 'segmented-item-active' : ''"
+          @click="adminSubTab = 'traffic'; loadTraffic()"
         >
           <Activity class="w-3.5 h-3.5" />VPS1 出站流量监控
         </button>
         <button
           type="button"
           class="segmented-item inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium cursor-pointer"
-          :class="subTab === 'sync' ? 'segmented-item-active' : ''"
-          @click="subTab = 'sync'; refreshSyncStatus()"
+          :class="adminSubTab === 'sync' ? 'segmented-item-active' : ''"
+          @click="adminSubTab = 'sync'; refreshSyncStatus()"
         >
           <CloudDownload class="w-3.5 h-3.5" />游戏数据增量热更
         </button>
@@ -561,7 +604,7 @@ onUnmounted(() => {
     </div>
 
     <div
-      v-if="subTab === 'users'"
+      v-if="adminSubTab === 'users'"
       class="surface-card rounded-2xl overflow-hidden"
     >
       <div class="px-5 py-4 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
@@ -664,7 +707,7 @@ onUnmounted(() => {
     </div>
 
     <div
-      v-if="subTab === 'audit'"
+      v-if="adminSubTab === 'audit'"
       class="surface-card rounded-2xl p-5 space-y-4"
     >
       <div class="flex flex-wrap items-center justify-between gap-3">
@@ -781,7 +824,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div v-if="subTab === 'snapshots'" class="space-y-4">
+    <div v-if="adminSubTab === 'snapshots'" class="space-y-4">
       <!-- 手动拍快照栏 -->
       <div class="surface-card rounded-2xl p-4 sm:px-5 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -945,7 +988,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div v-if="subTab === 'traffic' && traffic" class="space-y-5">
+    <div v-if="adminSubTab === 'traffic' && traffic" class="space-y-5">
       <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div class="surface-card rounded-2xl p-5">
           <div class="text-xs text-[var(--ink-2)]">今日出站流量</div>
@@ -988,7 +1031,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div v-if="subTab === 'sync'" class="space-y-4">
+    <div v-if="adminSubTab === 'sync'" class="space-y-4">
       <div class="surface-card rounded-2xl p-5 space-y-4">
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -1024,6 +1067,58 @@ onUnmounted(() => {
             <CloudDownload class="w-3.5 h-3.5" />
             <span>{{ syncPulling ? "增量热更中..." : "一键 SHA-256 增量热更" }}</span>
           </button>
+        </div>
+
+        <div class="rounded-xl bg-[var(--accent-soft)] border border-[var(--border)] p-4 space-y-2.5 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 text-[var(--ink)]">
+              <CloudDownload class="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+              <span class="font-semibold">云端自动巡检</span>
+              <span class="text-[var(--ink-2)]">· {{ formatPollIntervalLabel(dataUpdatePollSecs) }}自动检查一次</span>
+              <span class="text-[var(--ink-3)]">· 上次检查：{{ fmtCheckedAt(dataUpdateNotice?.checked_at) }}</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <span v-if="dataUpdateNotice?.error" class="text-[var(--warn)] font-medium">
+                巡检异常：{{ dataUpdateNotice.error }}
+              </span>
+              <span
+                v-else-if="dataUpdateNotice?.has_update"
+                class="font-medium text-[var(--accent-text)]"
+              >
+                发现新版 {{ dataUpdateNotice.remote_version }}（{{ dataUpdateNotice.changed_files }} 项变动）
+              </span>
+              <span v-else-if="dataUpdateNotice" class="text-[var(--ok)] font-medium">
+                当前已是最新数据
+              </span>
+              <span v-else class="text-[var(--ink-3)]">等待首次巡检</span>
+              <button
+                v-if="dataUpdateNotice?.changelog_markdown"
+                type="button"
+                class="btn btn-subtle btn-sm"
+                @click="syncNoticeExpanded = !syncNoticeExpanded"
+              >
+                {{ syncNoticeExpanded ? "收起摘要" : "展开摘要" }}
+              </button>
+            </div>
+          </div>
+          <div
+            v-if="dataUpdateNotice?.headline || dataUpdateNotice?.changelog_markdown"
+            class="rounded-lg bg-[var(--bg-surface)] border border-[var(--border)] px-3 py-2.5 space-y-1.5"
+          >
+            <div v-if="dataUpdateNotice?.headline" class="font-semibold text-[var(--ink)]">
+              {{ dataUpdateNotice.headline }}
+            </div>
+            <div
+              v-if="dataUpdateNotice?.changelog_generated_at"
+              class="text-[11px] text-[var(--ink-3)]"
+            >
+              更新日志生成时间：{{ fmtCheckedAt(dataUpdateNotice.changelog_generated_at) }}
+            </div>
+            <pre
+              v-if="syncNoticeExpanded && dataUpdateNotice?.changelog_markdown"
+              class="whitespace-pre-wrap break-words font-sans text-[11px] leading-relaxed text-[var(--ink-2)] max-h-64 overflow-y-auto"
+            >{{ dataUpdateNotice.changelog_markdown }}</pre>
+          </div>
         </div>
 
         <div
