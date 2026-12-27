@@ -30,7 +30,9 @@ use warno_core::crypto::{
 use warno_core::deck::{DeckCard, DeckEngine, category_label, coalition_label};
 
 use crate::agent_client::AgentError;
-use crate::app_update::{APP_UPDATE_POLL_INTERVAL_SECS, AppUpdateManager};
+use crate::app_update::{
+    APP_UPDATE_POLL_INTERVAL_SECS, AppUpdateManager, is_loopback_agent_url, local_upgrade_capable,
+};
 use crate::avatars::SteamAvatarService;
 use crate::data_sync::DataSyncManager;
 use crate::db::{
@@ -46,7 +48,7 @@ include!(concat!(env!("OUT_DIR"), "/embedded_static.rs"));
 
 pub const WEB_VERSION: &str = match option_env!("WARNO_RELEASE_VERSION") {
     Some(v) => v,
-    None => "2.2.0",
+    None => "2.3.0",
 };
 pub const DEFAULT_DATA_FEED_URL: &str =
     "https://themosthated258-cmyk.github.io/warno-data/manifest.json";
@@ -1578,6 +1580,77 @@ async fn handle_api_get(
                         "ui_build_id": ctx.ui_build_id,
                         "poll_interval_secs": APP_UPDATE_POLL_INTERVAL_SECS,
                         "notice": notice,
+                        "self_upgrade_capable": local_upgrade_capable(),
+                    }),
+                    &[],
+                );
+            }
+            "/api/admin/app-update/nodes" => {
+                let sites = ctx.store.sites_list.clone();
+                let site_entries = futures_util::future::join_all(sites.into_iter().map(|site| {
+                    let client = site.client.clone();
+                    let site_id = site.site_id.clone();
+                    let base_url = site.client.base_url.clone();
+                    async move {
+                        let loopback = is_loopback_agent_url(&base_url);
+                        match client.health().await {
+                            Ok(h) => json!({
+                                "id": site_id,
+                                "name": site_id.clone(),
+                                "is_self": false,
+                                "shares_host_with_web": loopback,
+                                "online": true,
+                                "current_version": h.get("agent").and_then(Value::as_str).unwrap_or(""),
+                                "upgrade_capable": if loopback {
+                                    local_upgrade_capable()
+                                } else {
+                                    h.get("upgrade_capable").and_then(Value::as_bool).unwrap_or(false)
+                                },
+                                "error": Value::Null,
+                            }),
+                            Err(e) => json!({
+                                "id": site_id,
+                                "name": site_id.clone(),
+                                "is_self": false,
+                                "shares_host_with_web": loopback,
+                                "online": false,
+                                "current_version": "",
+                                "upgrade_capable": if loopback { local_upgrade_capable() } else { false },
+                                "error": e.to_string(),
+                            }),
+                        }
+                    }
+                }))
+                .await;
+                let mut nodes = vec![json!({
+                    "id": "__self__",
+                    "name": "本机主控面板（含同机采集器/看门狗）",
+                    "is_self": true,
+                    "shares_host_with_web": true,
+                    "online": true,
+                    "current_version": WEB_VERSION,
+                    "upgrade_capable": local_upgrade_capable(),
+                    "error": Value::Null,
+                })];
+                nodes.extend(site_entries);
+                let notice = ctx.app_update.notice_snapshot();
+                let latest_version = notice
+                    .as_ref()
+                    .map(|n| n.latest_version.clone())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| WEB_VERSION.to_string());
+                let has_update = notice.as_ref().is_some_and(|n| n.has_update);
+                return json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    200,
+                    json!({
+                        "ok": true,
+                        "current_version": WEB_VERSION,
+                        "latest_version": latest_version,
+                        "has_update": has_update,
+                        "nodes": nodes,
                     }),
                     &[],
                 );
@@ -2357,6 +2430,241 @@ async fn handle_api_post(
                         &[],
                     ),
                 };
+            }
+            "/api/admin/app-update/apply" => {
+                if user.as_ref().is_none_or(|u| u.role != "superadmin") {
+                    return json_resp(
+                        ctx,
+                        headers,
+                        user.as_ref(),
+                        403,
+                        json!({ "ok": false, "error": "仅超级管理员可访问" }),
+                        &[],
+                    );
+                }
+                struct NodeInfo {
+                    site_id: String,
+                    shares_host: bool,
+                    online: bool,
+                    upgrade_capable: bool,
+                }
+                let sites = ctx.store.sites_list.clone();
+                let healths = futures_util::future::join_all(sites.iter().map(|site| {
+                    let client = site.client.clone();
+                    async move { client.health().await.ok() }
+                }))
+                .await;
+                let infos: Vec<NodeInfo> = sites
+                    .iter()
+                    .zip(healths)
+                    .map(|(site, health)| {
+                        let loopback = is_loopback_agent_url(&site.client.base_url);
+                        let (online, upgrade_capable) = match health {
+                            Some(h) => (
+                                true,
+                                if loopback {
+                                    local_upgrade_capable()
+                                } else {
+                                    h.get("upgrade_capable")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false)
+                                },
+                            ),
+                            None => (
+                                false,
+                                if loopback {
+                                    local_upgrade_capable()
+                                } else {
+                                    false
+                                },
+                            ),
+                        };
+                        NodeInfo {
+                            site_id: site.site_id.clone(),
+                            shares_host: loopback,
+                            online,
+                            upgrade_capable,
+                        }
+                    })
+                    .collect();
+                let explicit: Vec<String> = body
+                    .get("targets")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut need_self = false;
+                let mut selected: Vec<usize> = Vec::new();
+                let mut results: Vec<Value> = Vec::new();
+                if explicit.is_empty() {
+                    if local_upgrade_capable() {
+                        need_self = true;
+                    }
+                    for (idx, info) in infos.iter().enumerate() {
+                        if info.online && info.upgrade_capable {
+                            if info.shares_host {
+                                need_self = true;
+                            } else {
+                                selected.push(idx);
+                            }
+                        }
+                    }
+                } else {
+                    for target in &explicit {
+                        if target == "__self__" {
+                            need_self = true;
+                            continue;
+                        }
+                        if let Some((idx, info)) =
+                            infos.iter().enumerate().find(|(_, i)| i.site_id == *target)
+                        {
+                            if info.shares_host {
+                                need_self = true;
+                            } else if !info.online {
+                                results.push(json!({
+                                    "id": info.site_id,
+                                    "name": info.site_id,
+                                    "is_self": false,
+                                    "ok": false,
+                                    "triggered": false,
+                                    "message": "节点离线，无法触发升级",
+                                }));
+                            } else if !info.upgrade_capable {
+                                results.push(json!({
+                                    "id": info.site_id,
+                                    "name": info.site_id,
+                                    "is_self": false,
+                                    "ok": false,
+                                    "triggered": false,
+                                    "message": "节点未激活一键升级服务",
+                                }));
+                            } else {
+                                selected.push(idx);
+                            }
+                        } else {
+                            results.push(json!({
+                                "id": target,
+                                "name": target,
+                                "is_self": false,
+                                "ok": false,
+                                "triggered": false,
+                                "message": "未知节点",
+                            }));
+                        }
+                    }
+                }
+                let remote_results =
+                    futures_util::future::join_all(selected.into_iter().map(|idx| {
+                        let site = sites[idx].clone();
+                        async move {
+                            let id = site.site_id.clone();
+                            match site.client.trigger_upgrade().await {
+                                Ok(v) => {
+                                    let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                                    let triggered =
+                                        v.get("triggered").and_then(Value::as_bool).unwrap_or(ok);
+                                    let message = v
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(if triggered {
+                                            "已触发升级"
+                                        } else {
+                                            "升级任务未触发"
+                                        })
+                                        .to_string();
+                                    json!({
+                                        "id": id,
+                                        "name": id,
+                                        "is_self": false,
+                                        "ok": ok,
+                                        "triggered": triggered,
+                                        "message": message,
+                                    })
+                                }
+                                Err(e) => json!({
+                                    "id": id,
+                                    "name": id,
+                                    "is_self": false,
+                                    "ok": false,
+                                    "triggered": false,
+                                    "message": e.to_string(),
+                                }),
+                            }
+                        }
+                    }))
+                    .await;
+                results.extend(remote_results);
+                let mut self_triggered = false;
+                if need_self {
+                    match ctx.app_update.trigger_local_upgrade().await {
+                        Ok(()) => {
+                            self_triggered = true;
+                            results.push(json!({
+                                "id": "__self__",
+                                "name": "本机主控面板",
+                                "is_self": true,
+                                "ok": true,
+                                "triggered": true,
+                                "message": "已触发本机安全升级任务",
+                            }));
+                        }
+                        Err(e) => {
+                            results.push(json!({
+                                "id": "__self__",
+                                "name": "本机主控面板",
+                                "is_self": true,
+                                "ok": false,
+                                "triggered": false,
+                                "message": e,
+                            }));
+                        }
+                    }
+                }
+                let any_triggered = self_triggered
+                    || results
+                        .iter()
+                        .any(|r| r.get("triggered").and_then(Value::as_bool).unwrap_or(false));
+                let error_msg = if results.is_empty() {
+                    "没有在线且支持一键升级的节点".to_string()
+                } else if !any_triggered {
+                    "升级任务未触发，请查看各节点返回信息".to_string()
+                } else {
+                    String::new()
+                };
+                db.log_audit(
+                    actor,
+                    "superadmin",
+                    ip,
+                    "app_upgrade_trigger",
+                    "",
+                    "app_update",
+                    &json!({
+                        "targets": explicit,
+                        "self_triggered": self_triggered,
+                        "any_triggered": any_triggered,
+                        "results": results,
+                    }),
+                    any_triggered,
+                    if any_triggered { "ok" } else { "error" },
+                );
+                let status = if any_triggered { 202 } else { 400 };
+                return json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    status,
+                    json!({
+                        "ok": any_triggered,
+                        "self_triggered": self_triggered,
+                        "results": results,
+                        "error": if error_msg.is_empty() { Value::Null } else { Value::String(error_msg) },
+                    }),
+                    &[],
+                );
             }
             "/api/admin/data-sync" => {
                 let action = body.get("action").and_then(Value::as_str).unwrap_or("");

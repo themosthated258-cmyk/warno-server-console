@@ -1,7 +1,7 @@
 # WARNO Server Console 2.0（WARNO 服务器控制台）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v2.2.1-blue.svg)](../../releases)
+[![Release](https://img.shields.io/badge/release-v2.3.0-blue.svg)](../../releases)
 
 面向多节点 / 多容器 **WARNO 专用服务器**的纯 Rust 单文件控制台、实时卡组保安与游戏数据一键解包套件。
 
@@ -82,10 +82,8 @@ curl -fsSL https://raw.githubusercontent.com/themosthated258-cmyk/warno-server-c
 
 ## 零打扰满血自动更新
 
-- **一键安全升级**：`sudo bash install.sh upgrade` 自动比对 GitHub Release 最新版本；版本已一致
-  时零写入零重启直接退出。有新版本则下载 `warno-linux-x86_64-musl` 与 `SHA256SUMS.txt` 强校验
-  SHA-256，验证新二进制 `--version` 可执行，备份旧二进制为 `/usr/local/bin/warno.bak-<时间戳>`，
-  用同分区临时文件 + `mv -f` **原子替换**（绝不直接覆盖运行中的文件）。
+- **网页端全集群傻瓜一键升级**：`warno-web` 后台每 24 小时巡检新版并在超管顶部弹出横幅；点击**【一键升级控制台】**即可勾选主控机与全部在线远程从节点一键安全升级（通过独立 `warno-upgrade.service` + 零参数窄权限白名单触发，脱离 Web 进程树绝不中断、先升从节点再升主控、升级完自动重连刷新界面）。
+- **命令行一键安全升级**：`sudo bash install.sh upgrade`（或 `curl ... | sudo bash -s -- upgrade`，已支持真实终端 `/dev/tty` 读随机 4 位确认码）自动比对 GitHub Release 最新版本；版本已一致时零写入零重启直接退出。有新版本则下载 `warno-linux-x86_64-musl` 与 `SHA256SUMS.txt` 强校验 SHA-256，验证新二进制 `--version` 可执行，备份旧二进制为 `/usr/local/bin/warno.bak-<时间戳>`，用同分区临时文件 + `mv -f` **原子替换**（绝不直接覆盖运行中的文件）。
 - **只重启控制台，不碰游戏房**：仅检测并重启处于 `active` 的 `warno-agent` / `warno-watchdog` /
   `warno-web`，随后最多等 10 秒逐个验证恢复 `active`，若 `warno-web` 在跑还验证
   `/api/health` 返回 200。**绝不重启任何 Docker 游戏容器**。

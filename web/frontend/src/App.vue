@@ -21,6 +21,7 @@ import {
   X,
 } from "lucide-vue-next";
 import ChangePasswordModal from "./components/ChangePasswordModal.vue";
+import AppUpgradeModal from "./components/AppUpgradeModal.vue";
 import ConfirmModal from "./components/ConfirmModal.vue";
 import DeckDrawerModal from "./components/DeckDrawerModal.vue";
 import LoginView from "./components/LoginView.vue";
@@ -55,6 +56,7 @@ const {
   appUpdateNotice,
   hasVisibleAppUpdate,
   dismissAppUpdate,
+  openAppUpgradeModal,
   state,
   rooms,
   currentRoom,
@@ -583,9 +585,9 @@ onUnmounted(() => {
             <button
               type="button"
               class="btn btn-sm bg-[var(--cta-bg)] text-[var(--cta-fg)]"
-              @click="copyAppUpdateCommand"
+              @click="openAppUpgradeModal()"
             >
-              复制升级命令
+              一键升级控制台
             </button>
             <button
               type="button"
@@ -593,6 +595,13 @@ onUnmounted(() => {
               @click="openDataSyncTab()"
             >
               查看详情
+            </button>
+            <button
+              type="button"
+              class="btn btn-subtle btn-sm"
+              @click="copyAppUpdateCommand"
+            >
+              复制命令
             </button>
             <button
               type="button"
@@ -692,6 +701,7 @@ onUnmounted(() => {
     </div>
 
     <ChangePasswordModal :open="pwModalOpen" @close="pwModalOpen = false" />
+    <AppUpgradeModal v-if="isSuperAdmin" />
     <ConfirmModal />
     <ToastStack />
   </div>

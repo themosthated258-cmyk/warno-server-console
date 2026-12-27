@@ -700,4 +700,40 @@ export interface AppUpdateNoticeResponse {
   ui_build_id: string;
   poll_interval_secs: number;
   notice: AppUpdateNotice | null;
+  self_upgrade_capable?: boolean;
+}
+
+export interface AppUpgradeNode {
+  id: string;
+  name: string;
+  is_self: boolean;
+  shares_host_with_web: boolean;
+  online: boolean;
+  current_version: string;
+  upgrade_capable: boolean;
+  error?: string | null;
+}
+
+export interface AppUpgradeNodesResponse {
+  ok: boolean;
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  nodes: AppUpgradeNode[];
+}
+
+export interface AppUpgradeNodeResult {
+  id: string;
+  name: string;
+  is_self: boolean;
+  ok: boolean;
+  triggered: boolean;
+  message: string;
+}
+
+export interface AppUpgradeApplyResponse {
+  ok: boolean;
+  self_triggered: boolean;
+  results: AppUpgradeNodeResult[];
+  error?: string | null;
 }

@@ -11,8 +11,14 @@ use tokio::sync::{Mutex, RwLock};
 use warno_core::models::GuardEntry;
 use warno_core::rcon::RconClient;
 
-pub const AGENT_VERSION: &str = "0.2.7";
-pub const AGENT_BUILD: &str = "rust-0.2.7";
+pub const AGENT_VERSION: &str = match option_env!("WARNO_RELEASE_VERSION") {
+    Some(v) => v,
+    None => "2.3.0",
+};
+pub const AGENT_BUILD: &str = match option_env!("WARNO_RELEASE_VERSION") {
+    Some(v) => v,
+    None => "rust-2.3.0",
+};
 pub const MAX_EVENTS: usize = 800;
 pub const MAX_RAW_LINES: usize = 2000;
 pub const MAX_BANS: usize = 200;

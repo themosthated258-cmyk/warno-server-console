@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # WARNO Server Console 2.0 公开分发版 - 纯 Rust 2.0 统一安装/升级/回滚/体检脚本
-# 版本: 2.2.1
+# 版本: 2.3.0
 #
 # 使用方式（请使用 root 或 sudo）:
 #   sudo bash install.sh inspect      # 纯只读全盘体检（系统/房间/封禁差异与隐患，零写入）
@@ -35,7 +35,7 @@
 
 set -uo pipefail
 
-VERSION="2.2.1"
+VERSION="2.3.0"
 REPO="themosthated258-cmyk/warno-server-console"
 GITHUB_BASE="https://github.com/${REPO}"
 LATEST_API="https://api.github.com/repos/${REPO}/releases/latest"
@@ -561,6 +561,54 @@ sync_installer_self() {
   fi
 }
 
+install_web_upgrade_trigger() {
+  if [[ $DRY_RUN -eq 1 ]]; then
+    info "[dry-run] 将写入一次性升级服务 /etc/systemd/system/warno-upgrade.service（ExecStart=${INSTALLER_SELF} upgrade --auto）"
+    if command -v systemctl >/dev/null 2>&1 && id -u warno-web >/dev/null 2>&1 && [[ -d /etc/sudoers.d ]]; then
+      info "[dry-run] 将写入最小 sudoers 规则 /etc/sudoers.d/warno-web-upgrade（仅允许 warno-web 无密码执行 systemctl start --no-block warno-upgrade.service）"
+    fi
+    return 0
+  fi
+  if ! command -v systemctl >/dev/null 2>&1; then
+    warn "未找到 systemctl，跳过网页端一键升级触发器安装"
+    return 0
+  fi
+  cat > /etc/systemd/system/warno-upgrade.service <<'EOF'
+[Unit]
+Description=WARNO Server Console One-Click Safe Upgrade
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/warno-install.sh upgrade --auto
+EOF
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  if id -u warno-web >/dev/null 2>&1 && [[ -d /etc/sudoers.d ]]; then
+    local systemctl_bin tmp_sudoers
+    if [[ -x /usr/bin/systemctl ]]; then
+      systemctl_bin="/usr/bin/systemctl"
+    elif [[ -x /bin/systemctl ]]; then
+      systemctl_bin="/bin/systemctl"
+    else
+      systemctl_bin="$(command -v systemctl)"
+    fi
+    tmp_sudoers="$(mktemp "${TMPDIR:-/tmp}/.warno-sudoers.XXXXXX")"
+    printf 'warno-web ALL=(root) NOPASSWD: %s start --no-block warno-upgrade.service\n' "$systemctl_bin" > "$tmp_sudoers"
+    if command -v visudo >/dev/null 2>&1; then
+      if visudo -cf "$tmp_sudoers" >/dev/null 2>&1; then
+        install -m 0440 "$tmp_sudoers" /etc/sudoers.d/warno-web-upgrade || warn "写入 /etc/sudoers.d/warno-web-upgrade 失败"
+      else
+        warn "sudoers 规则校验失败，跳过写入 /etc/sudoers.d/warno-web-upgrade"
+      fi
+    else
+      install -m 0440 "$tmp_sudoers" /etc/sudoers.d/warno-web-upgrade || warn "写入 /etc/sudoers.d/warno-web-upgrade 失败"
+    fi
+    rm -f -- "$tmp_sudoers" 2>/dev/null || true
+  fi
+  ok "已激活网页端超管一键安全升级触发器（仅放行零参数 warno-upgrade.service）"
+}
+
 ensure_warno_binary() {
   if [[ $DRY_RUN -eq 1 ]]; then
     info "[dry-run] ensure_warno_binary: 获取/校验二进制后原子安装到 ${BIN_PATH} 并同步 install.sh"
@@ -942,6 +990,7 @@ setup_local_console() {
   ensure_superadmin
   start_web_and_watchdog
   sync_installer_self
+  install_web_upgrade_trigger
   print_hot_update_tip
 }
 
@@ -1152,6 +1201,7 @@ setup_node_console() {
   systemctl restart warno-watchdog.service || die "启动 warno-watchdog.service 失败"
   ok "warno-watchdog 已启动"
   sync_installer_self
+  install_web_upgrade_trigger
   print_node_integration_template
 }
 
@@ -1759,6 +1809,7 @@ cmd_upgrade() {
     rerror "升级中止：未找到本次升级生成的旧二进制备份，无法保证自动回滚；当前二进制可能已被替换，请立即检查 ${BIN_PATH}"
     exit 1
   fi
+  install_web_upgrade_trigger
 
   detect_active_console_services
   local -a svcs=("${CONSOLE_SERVICES[@]}")

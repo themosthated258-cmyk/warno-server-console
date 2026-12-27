@@ -53,6 +53,7 @@ const {
   appUpdateNotice,
   appUpdatePollSecs,
   refreshAppUpdateNotice,
+  openAppUpgradeModal,
 } = useAppState();
 
 // 游戏数据增量热更（只读检查补丁差异 + 后台并发 SHA-256 增量拉取与实时进度续接）
@@ -1317,6 +1318,14 @@ onUnmounted(() => {
           </div>
 
           <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn-tactile inline-flex items-center gap-1.5 rounded-xl bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] px-3.5 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer"
+              @click="openAppUpgradeModal()"
+            >
+              <CloudDownload class="w-3.5 h-3.5" />
+              <span>一键升级 / 节点版本管理</span>
+            </button>
             <button
               type="button"
               :disabled="appUpdating"

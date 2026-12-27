@@ -68,6 +68,7 @@ pub struct AppCtx {
     pub telemetry: Arc<StdMutex<TelemetrySnapshot>>,
     pub rev_tx: Arc<watch::Sender<u64>>,
     pub log_wakes: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
+    pub last_upgrade_trigger: Arc<StdMutex<Option<Instant>>>,
 }
 
 impl AppCtx {
@@ -97,6 +98,7 @@ impl AppCtx {
             telemetry: Arc::new(StdMutex::new(TelemetrySnapshot::default())),
             rev_tx: Arc::new(rev_tx),
             log_wakes: Arc::new(StdMutex::new(HashMap::new())),
+            last_upgrade_trigger: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -235,6 +237,57 @@ fn read_vm_rss_mb() -> f64 {
     }
 }
 
+pub fn agent_upgrade_capable() -> bool {
+    if std::env::var("WARNO_UPGRADE_TRIGGER_CMD")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    Path::new("/etc/systemd/system/warno-upgrade.service").is_file()
+        && Path::new("/usr/local/sbin/warno-install.sh").is_file()
+}
+
+async fn spawn_agent_upgrade_unit() -> Result<(), String> {
+    let cmd_override = std::env::var("WARNO_UPGRADE_TRIGGER_CMD")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let output = if let Some(cmd) = cmd_override {
+        tokio::process::Command::new("sh")
+            .args(["-c", &cmd])
+            .output()
+            .await
+            .map_err(|e| format!("执行升级触发命令失败: {e}"))?
+    } else {
+        tokio::process::Command::new("systemctl")
+            .args(["start", "--no-block", "warno-upgrade.service"])
+            .output()
+            .await
+            .map_err(|e| format!("执行 systemctl 失败: {e}"))?
+    };
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else {
+            stdout.trim().to_string()
+        };
+        Err(format!(
+            "拉起升级服务失败（退出码 {:?}）：{}",
+            output.status.code(),
+            if detail.is_empty() {
+                "无输出"
+            } else {
+                &detail
+            }
+        ))
+    }
+}
+
 pub fn build_router(ctx: AppCtx) -> Router {
     Router::new()
         .route("/", any(dispatch))
@@ -368,6 +421,7 @@ async fn handle_health(ctx: &AppCtx) -> Response<Body> {
             "selfprobe_fails": sp_fails,
             "roster_mismatches": total_mismatches,
             "telemetry_alerts": alerts_count,
+            "upgrade_capable": agent_upgrade_capable(),
             "containers": containers,
         }),
     )
@@ -722,7 +776,7 @@ async fn handle_get(
                     "POST /maps", "POST /vars (410)", "POST /variables", "POST /rcon",
                     "POST /bans", "POST /restart", "POST /audit", "POST /deckguard",
                     "POST /emptyrestart", "POST /meta", "POST /backups/restore",
-                    "POST /backups/delete"
+                    "POST /backups/delete", "POST /upgrade"
                 ]
             }),
         ),
@@ -773,6 +827,56 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
         .filter(|s| !s.is_empty())
         .unwrap_or("system");
     match path {
+        "/upgrade" => {
+            if !agent_upgrade_capable() {
+                return json_resp(
+                    400,
+                    json!({
+                        "ok": false,
+                        "error": "本节点尚未激活一键升级服务，请先在终端执行一次: sudo bash /usr/local/sbin/warno-install.sh upgrade"
+                    }),
+                );
+            }
+            {
+                let guard = ctx
+                    .last_upgrade_trigger
+                    .lock()
+                    .expect("upgrade trigger lock");
+                if let Some(last) = *guard
+                    && last.elapsed().as_secs() < 60
+                {
+                    return json_resp(
+                        409,
+                        json!({
+                            "ok": false,
+                            "error": "本节点升级任务刚触发不久，请等待 60 秒后再试"
+                        }),
+                    );
+                }
+            }
+            if let Ok(mut guard) = ctx.last_upgrade_trigger.lock() {
+                *guard = Some(Instant::now());
+            }
+            ctx.audit
+                .record("upgrade", json!({ "from_version": AGENT_VERSION }));
+            match spawn_agent_upgrade_unit().await {
+                Ok(()) => json_resp(
+                    202,
+                    json!({
+                        "ok": true,
+                        "triggered": true,
+                        "current_version": AGENT_VERSION,
+                        "message": "已拉起独立升级服务，约 10 秒内完成（绝不重启游戏容器）"
+                    }),
+                ),
+                Err(e) => {
+                    if let Ok(mut guard) = ctx.last_upgrade_trigger.lock() {
+                        *guard = None;
+                    }
+                    json_resp(500, json!({ "ok": false, "error": e }))
+                }
+            }
+        }
         // BUG-022：永久禁用 /vars
         "/vars" => json_resp(
             410,
@@ -2080,5 +2184,28 @@ mod tests {
             .parse()
             .unwrap();
         assert!(rev3 > rev1);
+    }
+
+    #[tokio::test]
+    async fn health_exposes_upgrade_capable_and_upgrade_requires_auth() {
+        let (ctx, _dir) = test_ctx(true, "tok123");
+        let router = build_router(ctx);
+
+        let (s, v) = call(
+            &router,
+            HttpRequest::get("/health").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert!(v.get("upgrade_capable").is_some_and(Value::is_boolean));
+
+        let (s, _) = call(
+            &router,
+            HttpRequest::post("/upgrade")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, 401);
     }
 }

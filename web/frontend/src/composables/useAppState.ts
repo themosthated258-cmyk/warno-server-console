@@ -174,6 +174,7 @@ const uiUpdatePending = ref<boolean>(false);
 const appUpdateNotice = ref<AppUpdateNotice | null>(null);
 const appUpdatePollSecs = ref<number>(86400);
 const dismissedAppVersion = ref<string>(readStoredDismissed(DISMISSED_APP_VERSION_KEY));
+const appUpgradeModalOpen = ref<boolean>(false);
 
 const connMode = ref<"sse" | "reconnecting" | "poll" | "offline">("offline");
 const serverVersion = ref("0.2.0");
@@ -381,6 +382,14 @@ function dismissAppUpdate(version?: string) {
   }
 }
 
+function openAppUpgradeModal() {
+  appUpgradeModalOpen.value = true;
+}
+
+function closeAppUpgradeModal() {
+  appUpgradeModalOpen.value = false;
+}
+
 function can(perm: PermKey | "superadmin", room?: string): boolean {
   if (!authEnabled.value) {
     return perm === "view";
@@ -547,6 +556,7 @@ function resetSessionState() {
   dataUpdateNotice.value = null;
   dataSyncBannerJob.value = null;
   appUpdateNotice.value = null;
+  appUpgradeModalOpen.value = false;
   state.value = {
     seq: 0,
     sites: {},
@@ -886,6 +896,9 @@ export function useAppState() {
     hasVisibleAppUpdate,
     refreshAppUpdateNotice,
     dismissAppUpdate,
+    appUpgradeModalOpen,
+    openAppUpgradeModal,
+    closeAppUpgradeModal,
     connMode,
     serverVersion,
     lastHeartbeatAt,

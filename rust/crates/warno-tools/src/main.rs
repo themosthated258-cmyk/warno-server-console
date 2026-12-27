@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 const TOOLS_VERSION: &str = match option_env!("WARNO_RELEASE_VERSION") {
     Some(v) => v,
-    None => "2.2.0",
+    None => "2.3.0",
 };
 
 #[derive(Parser)]

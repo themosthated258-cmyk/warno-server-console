@@ -11,7 +11,7 @@ use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex as TokioMutex;
 use tokio_rustls::TlsConnector;
@@ -21,6 +21,34 @@ pub const DEFAULT_APP_RELEASE_URL: &str =
     "https://api.github.com/repos/themosthated258-cmyk/warno-server-console/releases/latest";
 pub const DEFAULT_UPGRADE_COMMAND: &str = "curl -fsSL https://raw.githubusercontent.com/themosthated258-cmyk/warno-server-console/main/install.sh | sudo bash -s -- upgrade";
 pub const APP_UPDATE_POLL_INTERVAL_SECS: u64 = 86_400;
+pub const UPGRADE_COOLDOWN_SECS: u64 = 60;
+
+pub fn is_loopback_agent_url(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+pub fn local_upgrade_capable() -> bool {
+    if std::env::var("WARNO_UPGRADE_TRIGGER_CMD")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    [
+        "/etc/systemd/system/warno-upgrade.service",
+        "/usr/local/sbin/warno-install.sh",
+        "/etc/sudoers.d/warno-web-upgrade",
+    ]
+    .iter()
+    .all(|p| std::path::Path::new(p).is_file())
+}
 
 const APP_UPDATE_REQUEST_TIMEOUT_SECS: u64 = 15;
 const APP_UPDATE_MAX_BYTES: usize = 1024 * 1024;
@@ -288,6 +316,7 @@ pub struct AppUpdateManager {
     release_url: String,
     notice: Arc<StdMutex<Option<AppUpdateNotice>>>,
     refresh_lock: Arc<TokioMutex<()>>,
+    last_upgrade_trigger: Arc<StdMutex<Option<Instant>>>,
 }
 
 impl AppUpdateManager {
@@ -307,7 +336,76 @@ impl AppUpdateManager {
             release_url,
             notice: Arc::new(StdMutex::new(None)),
             refresh_lock: Arc::new(TokioMutex::new(())),
+            last_upgrade_trigger: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    pub async fn trigger_local_upgrade(&self) -> Result<(), String> {
+        if !local_upgrade_capable() {
+            return Err(
+                "本机尚未激活一键升级能力，请先在服务器终端执行一次升级脚本以安装升级服务（sudo bash /usr/local/sbin/warno-install.sh upgrade）".to_string(),
+            );
+        }
+        {
+            let guard = self
+                .last_upgrade_trigger
+                .lock()
+                .map_err(|_| "升级触发器状态锁异常".to_string())?;
+            if let Some(last) = *guard
+                && last.elapsed().as_secs() < UPGRADE_COOLDOWN_SECS
+            {
+                return Err(format!(
+                    "本机升级任务刚触发不久，请等待 {} 秒后再试",
+                    UPGRADE_COOLDOWN_SECS
+                ));
+            }
+        }
+        if std::env::var("WARNO_UPGRADE_TRIGGER_CMD")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            if let Ok(mut guard) = self.last_upgrade_trigger.lock() {
+                *guard = Some(Instant::now());
+            }
+            return Ok(());
+        }
+        let systemctl = ["/usr/bin/systemctl", "/bin/systemctl"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).is_file())
+            .unwrap_or("systemctl");
+        let output = tokio::process::Command::new("sudo")
+            .args([
+                "-n",
+                systemctl,
+                "start",
+                "--no-block",
+                "warno-upgrade.service",
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("执行 sudo 拉起升级服务失败: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                stdout.trim().to_string()
+            };
+            return Err(format!(
+                "无法拉起本机升级服务（退出码 {:?}）：{}。请确认 sudoers 规则 /etc/sudoers.d/warno-web-upgrade 已生效，或在服务器终端手动执行 sudo bash /usr/local/sbin/warno-install.sh upgrade",
+                output.status.code(),
+                if detail.is_empty() {
+                    "无输出"
+                } else {
+                    &detail
+                }
+            ));
+        }
+        if let Ok(mut guard) = self.last_upgrade_trigger.lock() {
+            *guard = Some(Instant::now());
+        }
+        Ok(())
     }
 
     pub fn notice_snapshot(&self) -> Option<AppUpdateNotice> {
@@ -356,8 +454,18 @@ impl AppUpdateManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_UPGRADE_COMMAND, is_newer_semver, parse_github_release_json};
+    use super::{
+        DEFAULT_UPGRADE_COMMAND, is_loopback_agent_url, is_newer_semver, parse_github_release_json,
+    };
     use serde_json::json;
+
+    #[test]
+    fn loopback_agent_url_detection() {
+        assert!(is_loopback_agent_url("https://127.0.0.1:27960"));
+        assert!(is_loopback_agent_url("http://localhost:27960"));
+        assert!(is_loopback_agent_url("https://[::1]:27960"));
+        assert!(!is_loopback_agent_url("https://203.0.113.10:27960"));
+    }
 
     #[test]
     fn semver_compare_handles_prefixes_and_patch_bumps() {

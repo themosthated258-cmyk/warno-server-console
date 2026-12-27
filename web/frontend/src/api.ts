@@ -1,4 +1,6 @@
 import type {
+  AppUpgradeApplyResponse,
+  AppUpgradeNodesResponse,
   AppUpdateNoticeResponse,
   AuditLogItem,
   AuthMeResponse,
@@ -560,4 +562,12 @@ export const api = {
     const q = opts?.refresh ? "?refresh=1" : "";
     return req<AppUpdateNoticeResponse>(`/api/admin/app-update/notice${q}`);
   },
+
+  getAppUpgradeNodes: () => req<AppUpgradeNodesResponse>("/api/admin/app-update/nodes"),
+
+  applyAppUpgrade: (targets: string[]) =>
+    req<AppUpgradeApplyResponse>("/api/admin/app-update/apply", {
+      method: "POST",
+      body: JSON.stringify({ targets }),
+    }),
 };
