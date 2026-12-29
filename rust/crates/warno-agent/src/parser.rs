@@ -1,6 +1,5 @@
 //! WARNO 日志解析器（完整对齐 `agent/warno_agent.py` 20 条 RULES 与卡组保安联动）。
 
-use regex::Regex;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -8,6 +7,7 @@ use std::sync::{Arc, LazyLock};
 use warno_core::deck::{DivisionMeta, GuardDecision, guard_decision, guard_filter, parse_deck};
 use warno_core::models::BannedUnit;
 use warno_core::rcon::RconClient;
+use warno_core::sync_util::StaticRegex;
 
 use crate::ops::{AuditLogger, MetaStore, apply_maps_ini_to_state, apply_settings_ini_to_state};
 use crate::state::{
@@ -31,166 +31,158 @@ const PLAYER_KEYS: &[&str] = &[
 
 struct Rule {
     kind: &'static str,
-    regex: Regex,
+    regex: StaticRegex,
 }
 
 static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     vec![
         Rule {
             kind: "player_join",
-            regex: Regex::new(
+            regex: StaticRegex::new(
                 r"Client added in session \(EugNetId : (?P<id>\d+),.*?IP : (?P<ip>[\d.]+):(?P<port>\d+)\)",
-            )
-            .unwrap(),
+            ),
         },
         Rule {
             kind: "player_prop",
-            regex: Regex::new(
+            regex: StaticRegex::new(
                 r"Setting initial player property (?P<key>\w+) with value (?P<val>.*?) \(mms id (?P<id>\d+)\)",
-            )
-            .unwrap(),
+            ),
         },
         Rule {
             kind: "client_var",
-            regex: Regex::new(
+            regex: StaticRegex::new(
                 r#"Client (?P<id>\d+) variable (?P<key>\w+) set to "?(?P<val>.*?)"?$"#,
-            )
-            .unwrap(),
+            ),
         },
         Rule {
             kind: "client_req",
-            regex: Regex::new(r"Client (?P<id>\d+) request command : (?P<cmd>.+)$").unwrap(),
+            regex: StaticRegex::new(r"Client (?P<id>\d+) request command : (?P<cmd>.+)$"),
         },
         Rule {
             kind: "player_leave",
-            regex: Regex::new(
+            regex: StaticRegex::new(
                 r"Disconnecting client (?P<id>\d+) with IP (?P<ip>[\d.]+):(?P<port>\d+) \(reason : (?P<reason>\d+)\)",
-            )
-            .unwrap(),
+            ),
         },
         Rule {
             kind: "player_neterr",
-            regex: Regex::new(r"Network error with player (?P<id>\d+) at IP").unwrap(),
+            regex: StaticRegex::new(r"Network error with player (?P<id>\d+) at IP"),
         },
         Rule {
             kind: "pending_reject",
-            regex: Regex::new(
+            regex: StaticRegex::new(
                 r"Rejecting pending client with IP (?P<ip>[\d.]+):(?P<port>\d+) \(reason : (?P<reason>\d+)\)",
-            )
-            .unwrap(),
+            ),
         },
         Rule {
             kind: "new_client",
-            regex: Regex::new(
+            regex: StaticRegex::new(
                 r"New client trying to connect from IP (?P<ip>[\d.]+):(?P<port>\d+)",
-            )
-            .unwrap(),
+            ),
         },
         Rule {
             kind: "banned",
-            regex: Regex::new(r"Client (?P<id>\d+) has been banned during (?P<hours>\d+) hours?")
-                .unwrap(),
+            regex: StaticRegex::new(
+                r"Client (?P<id>\d+) has been banned during (?P<hours>\d+) hours?",
+            ),
         },
         Rule {
             kind: "unbanned",
-            regex: Regex::new(r"Client (?P<id>\d+) has been unbanned").unwrap(),
+            regex: StaticRegex::new(r"Client (?P<id>\d+) has been unbanned"),
         },
         Rule {
             kind: "server_var",
-            regex: Regex::new(r#"^Variable (?P<key>\w+) set to "?(?P<val>.*?)"?$"#).unwrap(),
+            regex: StaticRegex::new(r#"^Variable (?P<key>\w+) set to "?(?P<val>.*?)"?$"#),
         },
         Rule {
             kind: "server_var_rejected",
-            regex: Regex::new(
+            regex: StaticRegex::new(
                 r#"^Variable (?P<key>\w+) not set to "?(?P<val>.*?)"? \(reason : (?P<reason>.+)\)$"#,
-            )
-            .unwrap(),
+            ),
         },
         Rule {
             kind: "map_added",
-            regex: Regex::new(r"^Adding map : (?P<code>.+)$").unwrap(),
+            regex: StaticRegex::new(r"^Adding map : (?P<code>.+)$"),
         },
         Rule {
             kind: "map_reading",
-            regex: Regex::new(r"^Reading Map list from (?P<file>.+)$").unwrap(),
+            regex: StaticRegex::new(r"^Reading Map list from (?P<file>.+)$"),
         },
         Rule {
             kind: "server_boot",
-            regex: Regex::new(r"^Initializing Server Properties").unwrap(),
+            regex: StaticRegex::new(r"^Initializing Server Properties"),
         },
         Rule {
             kind: "server_matchmaking",
-            regex: Regex::new(r"^Entering in matchmaking state").unwrap(),
+            regex: StaticRegex::new(r"^Entering in matchmaking state"),
         },
         Rule {
             kind: "phase_line",
-            regex: Regex::new(r"^Entering in (?P<name>\w+) phase state").unwrap(),
+            regex: StaticRegex::new(r"^Entering in (?P<name>\w+) phase state"),
         },
         Rule {
             kind: "rcon_cmd",
-            regex: Regex::new(r"^RCon request command : (?P<cmd>.+)$").unwrap(),
+            regex: StaticRegex::new(r"^RCon request command : (?P<cmd>.+)$"),
         },
         Rule {
             kind: "rcon_auth",
-            regex: Regex::new(r"New rcon connection validated -> (?P<ip>\S+) : (?P<port>\d+)")
-                .unwrap(),
+            regex: StaticRegex::new(
+                r"New rcon connection validated -> (?P<ip>\S+) : (?P<port>\d+)",
+            ),
         },
         Rule {
             kind: "rcon_new",
-            regex: Regex::new(r"^New Rcon connection in progress").unwrap(),
+            regex: StaticRegex::new(r"^New Rcon connection in progress"),
         },
         Rule {
             kind: "public_addr",
-            regex: Regex::new(
+            regex: StaticRegex::new(
                 r"dedicated server can be used by clients on IP (?P<ip>[\d.]+):(?P<port>\d+)",
-            )
-            .unwrap(),
+            ),
         },
         Rule {
             kind: "steam64",
-            regex: Regex::new(r"VirtualData/SteamGamerPicture/(?P<steam64>\d{17})").unwrap(),
+            regex: StaticRegex::new(r"VirtualData/SteamGamerPicture/(?P<steam64>\d{17})"),
         },
         Rule {
             kind: "obs_join",
-            regex: Regex::new(
+            regex: StaticRegex::new(
                 r"Obs added in session \(EugNetId : (?P<id>\d+),.*?IP : (?P<ip>[\d.]+):(?P<port>\d+)\)",
-            )
-            .unwrap(),
+            ),
         },
         Rule {
             kind: "obs_neterr",
-            regex: Regex::new(r"Network error with obs (?P<id>\d+)").unwrap(),
+            regex: StaticRegex::new(r"Network error with obs (?P<id>\d+)"),
         },
         Rule {
             kind: "launch_game",
-            regex: Regex::new(r"^Launch game$").unwrap(),
+            regex: StaticRegex::new(r"^Launch game$"),
         },
         Rule {
             kind: "cancel_launch",
-            regex: Regex::new(r"^Canceling launch game$").unwrap(),
+            regex: StaticRegex::new(r"^Canceling launch game$"),
         },
         Rule {
             kind: "db_write_timeout",
-            regex: Regex::new(r"TWriteGameResultInDatabase::VirtualOnOperationTimeout").unwrap(),
+            regex: StaticRegex::new(r"TWriteGameResultInDatabase::VirtualOnOperationTimeout"),
         },
         Rule {
             kind: "banlist_reloaded",
-            regex: Regex::new(r"^Updating clients banned list$").unwrap(),
+            regex: StaticRegex::new(r"^Updating clients banned list$"),
         },
         Rule {
             kind: "conn_anomaly",
-            regex: Regex::new(
+            regex: StaticRegex::new(
                 r"(?:Pending client connection failed|Failed to receive a packet from pending client|has taken too much time to login|Drop packet from pending client)",
-            )
-            .unwrap(),
+            ),
         },
     ]
 });
 
-static STEAM_AVATAR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"SteamGamerPicture/(\d{17})").unwrap());
-static DECK_SETPVAR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^setpvar\s+(\d+)\s+PlayerDeckContent\s+(\S.*)$").unwrap());
+static STEAM_AVATAR_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"SteamGamerPicture/(\d{17})"));
+static DECK_SETPVAR_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"(?i)^setpvar\s+(\d+)\s+PlayerDeckContent\s+(\S.*)$"));
 
 pub fn normalize_password_plain(value: &str, strip_brackets: bool) -> String {
     let mut s = value.trim();
@@ -1032,6 +1024,16 @@ mod tests {
         assert_eq!(p.name, "Tester");
         assert_eq!(p.steam64, "76561198000000001");
         assert_eq!(p.division, Some(422));
+    }
+
+    #[test]
+    fn all_parser_static_regexes_compile_validly() {
+        assert!(!RULES.is_empty());
+        for r in RULES.iter() {
+            assert!(r.regex.is_valid(), "规则正则编译失败: {}", r.kind);
+        }
+        assert!(STEAM_AVATAR_RE.is_valid());
+        assert!(DECK_SETPVAR_RE.is_valid());
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! `warno-agent` 库入口：供独立程序与统一单文件 `warno`（`warno-cli`）复用。
 
+#![deny(unsafe_code)]
+
 pub mod docker;
 pub mod ops;
 pub mod parser;

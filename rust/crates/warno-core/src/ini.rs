@@ -2,7 +2,6 @@
 
 use chrono::Local;
 use indexmap::IndexMap;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -14,18 +13,19 @@ use std::sync::LazyLock;
 use crate::eugen::{
     MAX_BAN_TS, check_eugen_hard_limit, check_variable_conflicts, is_known_server_var,
 };
+use crate::sync_util::StaticRegex;
 use crate::{CoreError, CoreResult};
 
-pub static VALID_ROOM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").expect("valid room regex"));
-pub static VALID_MAP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^_[A-Za-z0-9_]{3,80}$").expect("valid map regex"));
-pub static VALID_ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9]{1,12}$").expect("valid id regex"));
-pub static VALID_RIGHTS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[spkbu]{1,5}$").expect("valid rights regex"));
-pub static VALID_VARIABLE_KEY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_]{0,63}$").expect("valid var key regex"));
+pub static VALID_ROOM_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"));
+pub static VALID_MAP_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"^_[A-Za-z0-9_]{3,80}$"));
+pub static VALID_ID_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"^[0-9]{1,12}$"));
+pub static VALID_RIGHTS_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"^[spkbu]{1,5}$"));
+pub static VALID_VARIABLE_KEY_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"^[A-Za-z][A-Za-z0-9_]{0,63}$"));
 
 /// 剥离 UTF-8 BOM（`\u{feff}`）。
 pub fn strip_bom(text: &str) -> &str {

@@ -4,7 +4,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt};
-use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,16 +13,21 @@ use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Mutex as TokioMutex;
 use warno_core::deck::DeckEngine;
+use warno_core::sync_util::{
+    DEFAULT_BLOCKING_EXEC_TIMEOUT, HEAVY_BLOCKING_EXEC_TIMEOUT, StaticRegex, lock_unpoisoned,
+    run_blocking_bounded, write_unpoisoned,
+};
 
 use crate::agent_client::{MAX_FEED_DOWNLOAD_BYTES, fetch_url_bytes};
 use crate::ops::OpsBridge;
 use crate::store::Store;
 
-static TX_ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{8,64}$").expect("tx id regex"));
-static SYNC_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:meta/[A-Za-z0-9_.-]+\.json|data/maps_pool\.json|images/(?:units|divisions)/[A-Za-z0-9_.-]+\.webp)$")
-        .expect("sync path regex")
+static TX_ID_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"^[A-Za-z0-9_-]{8,64}$"));
+static SYNC_PATH_RE: LazyLock<StaticRegex> = LazyLock::new(|| {
+    StaticRegex::new(
+        r"^(?:meta/[A-Za-z0-9_.-]+\.json|data/maps_pool\.json|images/(?:units|divisions)/[A-Za-z0-9_.-]+\.webp)$",
+    )
 });
 
 pub const BACKUP_MAX_AGE_SECS: u64 = 7 * 86_400;
@@ -265,7 +269,7 @@ impl DataSyncManager {
             }
             let canon_parent = dest
                 .parent()
-                .expect("parent")
+                .ok_or_else(|| format!("路径无效: {rel}"))?
                 .canonicalize()
                 .map_err(|e| e.to_string())?;
             if !canon_parent.starts_with(&canon_tx) {
@@ -286,128 +290,145 @@ impl DataSyncManager {
     ) -> Result<Value, String> {
         let _commit_guard = self.commit_lock.lock().await;
         Self::validate_tx_id(tx_id)?;
-        let tx_dir = self.staging_root().join(tx_id);
-        if !tx_dir.is_dir() {
-            return Err("同步事务不存在或已过期".to_string());
-        }
+        let mgr = self.clone();
+        let tx_id_owned = tx_id.to_string();
+        let data_version_owned = data_version.map(String::from);
+        let manifest_owned = manifest.cloned();
 
-        // 1) 备份旧文件
-        let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
-        let tx_prefix = &tx_id[..8];
-        let bak_name = format!("bak-{ts}-{tx_prefix}");
-        let bak_dir = self.backups_root().join(&bak_name);
-        let _ = fs::create_dir_all(&bak_dir);
-        let mut staged_files = Vec::new();
-        collect_rel_files(&tx_dir, &tx_dir, &mut staged_files);
-
-        for rel in &staged_files {
-            let live = self.target_path_for_rel(rel);
-            if live.is_file() {
-                let bak_dest = bak_dir.join(rel);
-                if let Some(p) = bak_dest.parent() {
-                    let _ = fs::create_dir_all(p);
+        let (new_ver, applied, bak_name, div_meta, unit_names) = run_blocking_bounded(
+            "提交游戏数据更新",
+            HEAVY_BLOCKING_EXEC_TIMEOUT,
+            move || -> Result<_, String> {
+                let tx_dir = mgr.staging_root().join(&tx_id_owned);
+                if !tx_dir.is_dir() {
+                    return Err("同步事务不存在或已过期".to_string());
                 }
-                let _ = fs::copy(&live, &bak_dest);
-            }
-        }
-        // 2) 原子替换落盘
-        let mut applied = 0usize;
-        for rel in &staged_files {
-            let src = tx_dir.join(rel);
-            let dst = self.target_path_for_rel(rel);
-            if let Some(p) = dst.parent() {
-                fs::create_dir_all(p).map_err(|e| e.to_string())?;
-            }
-            let file_name = dst
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| format!("非法目标路径 ({rel})"))?;
-            let tmp = dst.with_file_name(format!("{file_name}.tmp_sync.{tx_id}"));
-            let bytes = fs::read(&src).map_err(|e| e.to_string())?;
-            fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-            fs::rename(&tmp, &dst).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!("原子替换失败 ({rel}): {e}")
-            })?;
-            applied += 1;
-        }
 
-        // 3) 若 full && manifest.files 存在，清理 images/{units,divisions}/ 下过期图片
-        if full
-            && let Some(mfiles) = manifest
-                .and_then(|m| m.get("files"))
-                .and_then(Value::as_array)
-        {
-            let keep: std::collections::HashSet<String> = mfiles
-                .iter()
-                .filter_map(|x| x.get("path").and_then(Value::as_str).map(String::from))
-                .collect();
-            for sub in ["units", "divisions"] {
-                let dir = self.images_dir.join(sub);
-                if let Ok(rd) = fs::read_dir(&dir) {
-                    for ent in rd.flatten() {
-                        let p = ent.path();
-                        if p.is_file()
-                            && let Some(name) = p.file_name().and_then(|s| s.to_str())
-                        {
-                            let rel = format!("images/{sub}/{name}");
-                            if !keep.contains(&rel) {
-                                let _ = fs::remove_file(&p);
+                // 1) 备份旧文件
+                let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+                let tx_prefix = &tx_id_owned[..8];
+                let bak_name = format!("bak-{ts}-{tx_prefix}");
+                let bak_dir = mgr.backups_root().join(&bak_name);
+                let _ = fs::create_dir_all(&bak_dir);
+                let mut staged_files = Vec::new();
+                collect_rel_files(&tx_dir, &tx_dir, &mut staged_files);
+
+                for rel in &staged_files {
+                    let live = mgr.target_path_for_rel(rel);
+                    if live.is_file() {
+                        let bak_dest = bak_dir.join(rel);
+                        if let Some(p) = bak_dest.parent() {
+                            let _ = fs::create_dir_all(p);
+                        }
+                        let _ = fs::copy(&live, &bak_dest);
+                    }
+                }
+                // 2) 原子替换落盘
+                let mut applied = 0usize;
+                for rel in &staged_files {
+                    let src = tx_dir.join(rel);
+                    let dst = mgr.target_path_for_rel(rel);
+                    if let Some(p) = dst.parent() {
+                        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                    }
+                    let file_name = dst
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .ok_or_else(|| format!("非法目标路径 ({rel})"))?;
+                    let tmp = dst.with_file_name(format!("{file_name}.tmp_sync.{tx_id_owned}"));
+                    let bytes = fs::read(&src).map_err(|e| e.to_string())?;
+                    fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+                    fs::rename(&tmp, &dst).map_err(|e| {
+                        let _ = fs::remove_file(&tmp);
+                        format!("原子替换失败 ({rel}): {e}")
+                    })?;
+                    applied += 1;
+                }
+
+                // 3) 若 full && manifest.files 存在，清理 images/{units,divisions}/ 下过期图片
+                if full
+                    && let Some(mfiles) = manifest_owned
+                        .as_ref()
+                        .and_then(|m| m.get("files"))
+                        .and_then(Value::as_array)
+                {
+                    let keep: std::collections::HashSet<String> = mfiles
+                        .iter()
+                        .filter_map(|x| x.get("path").and_then(Value::as_str).map(String::from))
+                        .collect();
+                    for sub in ["units", "divisions"] {
+                        let dir = mgr.images_dir.join(sub);
+                        if let Ok(rd) = fs::read_dir(&dir) {
+                            for ent in rd.flatten() {
+                                let p = ent.path();
+                                if p.is_file()
+                                    && let Some(name) = p.file_name().and_then(|s| s.to_str())
+                                {
+                                    let rel = format!("images/{sub}/{name}");
+                                    if !keep.contains(&rel) {
+                                        let _ = fs::remove_file(&p);
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
-        }
 
-        // 4) 清理暂存目录
-        let _ = fs::remove_dir_all(&tx_dir);
+                // 4) 清理暂存目录
+                let _ = fs::remove_dir_all(&tx_dir);
 
-        // 5) 写入 manifest 并热重载 DeckEngine
-        if let Some(m) = manifest {
-            let mp = self.data_root.join("meta").join("data_manifest.json");
-            if let Some(p) = mp.parent() {
-                let _ = fs::create_dir_all(p);
-            }
-            let _ = fs::write(&mp, serde_json::to_string_pretty(m).unwrap_or_default());
-        }
-        {
-            let new_eng = DeckEngine::load_from_dir(&self.data_root.join("meta"));
-            *self.deck_engine.write().expect("eng write") = new_eng;
-        }
+                // 5) 写入 manifest 并热重载 DeckEngine
+                if let Some(m) = manifest_owned.as_ref() {
+                    let mp = mgr.data_root.join("meta").join("data_manifest.json");
+                    if let Some(p) = mp.parent() {
+                        let _ = fs::create_dir_all(p);
+                    }
+                    let _ = fs::write(&mp, serde_json::to_string_pretty(m).unwrap_or_default());
+                }
+                {
+                    let new_eng = DeckEngine::load_from_dir(&mgr.data_root.join("meta"));
+                    *write_unpoisoned(&mgr.deck_engine) = new_eng;
+                }
 
-        let new_ver = data_version
-            .map(String::from)
-            .or_else(|| {
-                manifest
-                    .and_then(|m| m.get("data_version"))
-                    .and_then(Value::as_str)
-                    .map(String::from)
-            })
-            .unwrap_or_else(|| ts.clone());
-        self.store.set_data_version(new_ver.clone());
-        if let Ok(mut g) = self.update_notice.lock() {
-            g.current_version = new_ver.clone();
-            if g.remote_version.is_empty() || g.remote_version == new_ver {
-                g.has_update = false;
-                g.changed_files = 0;
-                g.changed_meta.clear();
-                g.changed_images_count = 0;
-                g.estimated_download_bytes = 0;
-            }
-            g.checked_at = Some(Utc::now().to_rfc3339());
-            g.error = None;
-        }
+                let new_ver = data_version_owned
+                    .or_else(|| {
+                        manifest_owned
+                            .as_ref()
+                            .and_then(|m| m.get("data_version"))
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                    })
+                    .unwrap_or_else(|| ts.clone());
+                mgr.store.set_data_version(new_ver.clone());
+                if let Ok(mut g) = mgr.update_notice.lock() {
+                    g.current_version = new_ver.clone();
+                    if g.remote_version.is_empty() || g.remote_version == new_ver {
+                        g.has_update = false;
+                        g.changed_files = 0;
+                        g.changed_meta.clear();
+                        g.changed_images_count = 0;
+                        g.estimated_download_bytes = 0;
+                    }
+                    g.checked_at = Some(Utc::now().to_rfc3339());
+                    g.error = None;
+                }
+
+                let div_meta: Option<Value> =
+                    fs::read_to_string(mgr.data_root.join("meta").join("divisions_meta.json"))
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok());
+                let unit_names: Option<Value> =
+                    fs::read_to_string(mgr.data_root.join("meta").join("unit_names.json"))
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok());
+
+                mgr.prune_expired_backups_and_staging();
+                Ok((new_ver, applied, bak_name, div_meta, unit_names))
+            },
+        )
+        .await??;
 
         // 6) 自动把最新 divisions_meta.json 与 unit_names.json 热推给所有在线节点（POST /meta）
-        let div_meta: Option<Value> =
-            fs::read_to_string(self.data_root.join("meta").join("divisions_meta.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok());
-        let unit_names: Option<Value> =
-            fs::read_to_string(self.data_root.join("meta").join("unit_names.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok());
         let meta_push = if div_meta.is_some() || unit_names.is_some() {
             self.ops
                 .broadcast_meta_to_all_nodes(div_meta.as_ref(), unit_names.as_ref())
@@ -415,8 +436,6 @@ impl DataSyncManager {
         } else {
             json!({ "ok_count": 0, "fail_count": 0, "sites": {} })
         };
-
-        self.prune_expired_backups_and_staging();
 
         Ok(json!({
             "ok": true,
@@ -529,7 +548,13 @@ impl DataSyncManager {
         let manifest_bytes = fetch_url_bytes(feed_url, 20, 4 * 1024 * 1024).await?;
         let manifest: Value = serde_json::from_slice(&manifest_bytes)
             .map_err(|e| format!("解析 manifest.json 失败: {e}"))?;
-        let diff = self.diff_manifest_against_local(&manifest)?;
+        let mgr = self.clone();
+        let diff = run_blocking_bounded(
+            "比对本地数据清单",
+            HEAVY_BLOCKING_EXEC_TIMEOUT,
+            move || mgr.diff_manifest_against_local(&manifest),
+        )
+        .await??;
         if sync_notice {
             let _ = self.sync_notice_with_diff(feed_url, &diff, false).await;
         }
@@ -564,7 +589,16 @@ impl DataSyncManager {
                 match fetch_url_bytes(&cl_url, 10, MAX_CHANGELOG_FETCH_BYTES).await {
                     Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                         Ok(v) => {
-                            self.cache_latest_changelog_bytes(&bytes);
+                            let mgr = self.clone();
+                            let bytes_c = bytes;
+                            let _ = run_blocking_bounded(
+                                "缓存数据变更日志",
+                                DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                                move || {
+                                    mgr.cache_latest_changelog_bytes(&bytes_c);
+                                },
+                            )
+                            .await;
                             Some(parse_changelog_value(&v))
                         }
                         Err(_) => None,
@@ -809,7 +843,7 @@ impl DataSyncManager {
         }
         let canon_parent = dest
             .parent()
-            .expect("parent")
+            .ok_or_else(|| format!("路径无效: {rel}"))?
             .canonicalize()
             .map_err(|e| e.to_string())?;
         if !canon_parent.starts_with(&canon_tx) {
@@ -842,7 +876,7 @@ impl DataSyncManager {
             .to_string();
 
         let job_snapshot = {
-            let mut g = self.pull_job.lock().expect("pull_job lock");
+            let mut g = lock_unpoisoned(&self.pull_job);
             if g.state == "running" {
                 return json!({
                     "ok": true,
@@ -953,51 +987,78 @@ impl DataSyncManager {
         let manifest_bytes = fetch_url_bytes(feed_url, 20, 4 * 1024 * 1024).await?;
         let manifest: Value = serde_json::from_slice(&manifest_bytes)
             .map_err(|e| format!("解析 manifest.json 失败: {e}"))?;
-        let files = manifest
-            .get("files")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "manifest.json 缺少 files 数组".to_string())?;
-        let base_url = manifest
-            .get("base_url")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .unwrap_or_else(|| {
-                feed_url
-                    .rsplit_once('/')
-                    .map(|(dir, _)| dir.to_string())
-                    .unwrap_or_else(|| feed_url.to_string())
-            });
-        let remote_ver = manifest
-            .get("data_version")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let mgr_scan = self.clone();
+        let manifest_scan = manifest.clone();
+        let feed_url_owned = feed_url.to_string();
+        let (remote_ver, total_files, skipped_unchanged, to_download, tx_id, tx_dir) =
+            run_blocking_bounded(
+                "扫描本地数据差异",
+                HEAVY_BLOCKING_EXEC_TIMEOUT,
+                move || -> Result<_, String> {
+                    let files = manifest_scan
+                        .get("files")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| "manifest.json 缺少 files 数组".to_string())?;
+                    let base_url = manifest_scan
+                        .get("base_url")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .unwrap_or_else(|| {
+                            feed_url_owned
+                                .rsplit_once('/')
+                                .map(|(dir, _)| dir.to_string())
+                                .unwrap_or_else(|| feed_url_owned.clone())
+                        });
+                    let remote_ver = manifest_scan
+                        .get("data_version")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
 
-        let mut to_download: Vec<(String, String, String)> = Vec::new();
-        let mut skipped_unchanged = 0usize;
-        for f in files {
-            let rel = f
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "manifest 文件项缺少 path".to_string())?;
-            Self::validate_rel_path(rel)?;
-            let sha = f
-                .get("sha256")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("manifest 文件项 {rel} 缺少 sha256"))?;
-            if self.file_matches_local_sha256(rel, sha) {
-                skipped_unchanged += 1;
-                continue;
-            }
-            let dl_url = f
-                .get("url")
-                .and_then(Value::as_str)
-                .map(String::from)
-                .unwrap_or_else(|| format!("{}/{}", base_url.trim_end_matches('/'), rel));
-            to_download.push((rel.to_string(), sha.to_string(), dl_url));
-        }
+                    let mut to_download: Vec<(String, String, String)> = Vec::new();
+                    let mut skipped_unchanged = 0usize;
+                    for f in files {
+                        let rel = f
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "manifest 文件项缺少 path".to_string())?;
+                        Self::validate_rel_path(rel)?;
+                        let sha = f
+                            .get("sha256")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| format!("manifest 文件项 {rel} 缺少 sha256"))?;
+                        if mgr_scan.file_matches_local_sha256(rel, sha) {
+                            skipped_unchanged += 1;
+                            continue;
+                        }
+                        let dl_url = f
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| {
+                                format!("{}/{}", base_url.trim_end_matches('/'), rel)
+                            });
+                        to_download.push((rel.to_string(), sha.to_string(), dl_url));
+                    }
+                    let total_files = files.len();
+                    let beg = mgr_scan.begin()?;
+                    let tx_id = beg["tx_id"]
+                        .as_str()
+                        .ok_or_else(|| "数据更新事务缺少 tx_id".to_string())?
+                        .to_string();
+                    let tx_dir = mgr_scan.staging_root().join(&tx_id);
+                    Ok((
+                        remote_ver,
+                        total_files,
+                        skipped_unchanged,
+                        to_download,
+                        tx_id,
+                        tx_dir,
+                    ))
+                },
+            )
+            .await??;
 
-        let total_files = files.len();
         let total_dl = to_download.len();
         if track_job {
             self.update_job(|g| {
@@ -1020,10 +1081,6 @@ impl DataSyncManager {
             });
         }
 
-        let beg = self.begin()?;
-        let tx_id = beg["tx_id"].as_str().expect("tx_id").to_string();
-        let tx_dir = self.staging_root().join(&tx_id);
-
         // 16 并发 Keep-Alive 流式下载 + SHA-256 校验直写暂存盘（零全量内存囤积）
         let mut dl_stream = stream::iter(to_download.into_iter().map(|(rel, sha, dl_url)| {
             let mgr = self.clone();
@@ -1034,7 +1091,18 @@ impl DataSyncManager {
                     match fetch_url_bytes(&dl_url, 30, MAX_FEED_DOWNLOAD_BYTES).await {
                         Ok(bytes) => {
                             let sz = bytes.len() as u64;
-                            match mgr.stage_file_bytes(&tx, &rel, &sha, &bytes) {
+                            let mgr_w = mgr.clone();
+                            let tx_w = tx.clone();
+                            let rel_w = rel.clone();
+                            let sha_w = sha.clone();
+                            let stage_res = run_blocking_bounded(
+                                "暂存补丁文件落盘",
+                                DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                                move || mgr_w.stage_file_bytes(&tx_w, &rel_w, &sha_w, &bytes),
+                            )
+                            .await
+                            .and_then(|r| r);
+                            match stage_res {
                                 Ok(()) => return Ok((rel, sz)),
                                 Err(e) => last_err = e,
                             }
@@ -1069,7 +1137,7 @@ impl DataSyncManager {
                     }
                 }
                 Err(e) => {
-                    let _ = fs::remove_dir_all(&tx_dir);
+                    let _ = tokio::fs::remove_dir_all(&tx_dir).await;
                     return Err(format!(
                         "增量拉取中断（已完成 {downloaded}/{total_dl}）：{e}"
                     ));

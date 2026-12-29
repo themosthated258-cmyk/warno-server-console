@@ -2,6 +2,8 @@
 //! 子命令：`web` / `agent` (`serve`) / `watchdog` / `probe` / `init-admin` / `doctor` / `install-service` / `setup` / `run`。
 //! 支持 BusyBox `argv[0]` 自动识别（软链/改名为 `warno-agent` 或 `warno-web`）。
 
+#![deny(unsafe_code)]
+
 mod setup;
 
 // Linux musl 纯静态发行版替换默认 mallocng，避免多线程高频 JSON 分配产生碎片化高水位。
@@ -196,7 +198,10 @@ fn normalize_cli_args(mut args: Vec<String>) -> Vec<String> {
 /// Linux 仅对本进程禁用 2MB 透明大页（THP），避免内核 `always` 策略把 4KB 稀疏堆页折成 2MB 虚胖；
 /// 绝不改动宿主机内核配置，也不影响任何其他进程或游戏容器。
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 fn disable_process_thp() {
+    // SAFETY: `PR_SET_THP_DISABLE` 仅作用于当前进程自身虚拟内存标志，不解引用任何指针；
+    // 已由用户在生产验收规则中明确书面豁免此单行 Linux 系统调用。
     unsafe {
         let _ = libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
     }
@@ -217,7 +222,7 @@ fn resolve_worker_threads(is_server: bool, env_override: Option<&str>, cpus: usi
     if is_server { cpus.clamp(1, 2) } else { 1 }
 }
 
-fn build_tokio_runtime(workers: usize) -> tokio::runtime::Runtime {
+fn build_tokio_runtime(workers: usize) -> std::io::Result<tokio::runtime::Runtime> {
     let mut builder = if workers <= 1 {
         tokio::runtime::Builder::new_current_thread()
     } else {
@@ -225,7 +230,20 @@ fn build_tokio_runtime(workers: usize) -> tokio::runtime::Runtime {
         b.worker_threads(workers);
         b
     };
-    builder.enable_all().build().expect("tokio runtime")
+    builder.enable_all().build()
+}
+
+fn run_with_runtime<F>(workers: usize, fut: F) -> i32
+where
+    F: std::future::Future<Output = i32>,
+{
+    match build_tokio_runtime(workers) {
+        Ok(rt) => rt.block_on(fut),
+        Err(e) => {
+            eprintln!("[warno] 创建异步运行时失败: {e}");
+            1
+        }
+    }
 }
 
 fn main() {
@@ -247,54 +265,58 @@ fn main() {
         Commands::InstallService(a) => run_install_service(*a),
         Commands::Web(a) => {
             let workers = resolve_worker_threads(true, env_workers.as_deref(), cpus);
-            build_tokio_runtime(workers).block_on(run_web(WebConfig {
-                config_path: a.config,
-                bind: a.bind,
-                port: a.port,
-                interval: a.interval,
-                demo: a.demo,
-                db_path: a.db,
-                secure_cookie: a.secure_cookie,
-                trust_proxy: a.trust_proxy,
-                image_base_url: a.image_base_url,
-                data_root: a.data_root,
-                static_dir: a.static_dir,
-                images_dir: a.images_dir,
-                data_feed_url: a.data_feed_url,
-                cert: a.cert,
-                key: a.key,
-                auto_cert: a.auto_cert,
-            }))
+            run_with_runtime(
+                workers,
+                run_web(WebConfig {
+                    config_path: a.config,
+                    bind: a.bind,
+                    port: a.port,
+                    interval: a.interval,
+                    demo: a.demo,
+                    db_path: a.db,
+                    secure_cookie: a.secure_cookie,
+                    trust_proxy: a.trust_proxy,
+                    image_base_url: a.image_base_url,
+                    data_root: a.data_root,
+                    static_dir: a.static_dir,
+                    images_dir: a.images_dir,
+                    data_feed_url: a.data_feed_url,
+                    app_release_url: None,
+                    cert: a.cert,
+                    key: a.key,
+                    auto_cert: a.auto_cert,
+                }),
+            )
         }
         Commands::Agent(a) => {
             let workers = resolve_worker_threads(true, env_workers.as_deref(), cpus);
-            build_tokio_runtime(workers).block_on(warno_agent::run_serve(a))
+            run_with_runtime(workers, warno_agent::run_serve(a))
         }
         Commands::Watchdog(a) => {
             let workers = resolve_worker_threads(false, env_workers.as_deref(), cpus);
-            build_tokio_runtime(workers).block_on(async move {
+            run_with_runtime(workers, async move {
                 warno_agent::run_watchdog(a).await;
                 0
             })
         }
         Commands::Probe(a) => {
             let workers = resolve_worker_threads(false, env_workers.as_deref(), cpus);
-            build_tokio_runtime(workers).block_on(async move {
+            run_with_runtime(workers, async move {
                 warno_agent::run_probe(a).await;
                 0
             })
         }
         Commands::Doctor(a) => {
             let workers = resolve_worker_threads(false, env_workers.as_deref(), cpus);
-            build_tokio_runtime(workers).block_on(run_doctor(a))
+            run_with_runtime(workers, run_doctor(a))
         }
         Commands::Setup(a) => {
             let workers = resolve_worker_threads(false, env_workers.as_deref(), cpus);
-            build_tokio_runtime(workers).block_on(run_setup(a))
+            run_with_runtime(workers, run_setup(a))
         }
         Commands::Run(a) => {
             let workers = resolve_worker_threads(false, env_workers.as_deref(), cpus);
-            build_tokio_runtime(workers).block_on(run_supervisor(a))
+            run_with_runtime(workers, run_supervisor(a))
         }
     };
     if code != 0 {
@@ -510,10 +532,16 @@ async fn run_supervisor(args: RunArgs) -> i32 {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).expect("sigterm");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
     }
     #[cfg(not(unix))]
@@ -565,5 +593,11 @@ mod tests {
             !missing_root.exists(),
             "doctor 绝不能在纯从节点创建 /opt/warno-web 父目录"
         );
+    }
+
+    #[test]
+    fn build_tokio_runtime_succeeds_for_single_and_multi_worker() {
+        assert!(build_tokio_runtime(1).is_ok());
+        assert!(build_tokio_runtime(2).is_ok());
     }
 }

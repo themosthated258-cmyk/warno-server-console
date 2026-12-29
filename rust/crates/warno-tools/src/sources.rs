@@ -201,8 +201,10 @@ pub fn read_ndfs_from_zip(
     let mut z = ZipArchive::new(f).map_err(|e| format!("解析 base.zip 失败: {e}"))?;
     let mut map_idx: HashMap<String, (usize, usize)> = HashMap::new();
     for i in 0..z.len() {
-        if let Ok(file) = z.by_index(i) {
-            let name = file.name().replace('\\', "/");
+        if let Ok(file) = z.by_index(i)
+            && let Ok(raw_name) = file.name()
+        {
+            let name = raw_name.replace('\\', "/");
             if let Some(base) = name.rsplit('/').next() {
                 let len = name.len();
                 match map_idx.get(base) {
@@ -316,4 +318,30 @@ pub fn extract_maps(game_dir: &Path, packages: &PackageSet) -> Result<Vec<MapEnt
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zip_9_extracts_real_r217301_base_zip_sample() {
+        let zip_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../data/game_archives/r217301/base.zip");
+        if !zip_path.is_file() {
+            // CI 环境不含 9MB 本地游戏存档时平滑跳过，本机含存档时必须真跑
+            return;
+        }
+        let extracted =
+            read_ndfs_from_zip(&zip_path, BASE_NDF_FILES).expect("读取真实 base.zip 失败");
+        assert_eq!(extracted.len(), BASE_NDF_FILES.len());
+        assert!(
+            extracted["TacticalUnits.ndf"].len() > 100_000,
+            "TacticalUnits.ndf 内容过短"
+        );
+        assert!(
+            extracted["Divisions.ndf"].len() > 10_000,
+            "Divisions.ndf 内容过短"
+        );
+    }
 }

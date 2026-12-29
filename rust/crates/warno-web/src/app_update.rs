@@ -20,6 +20,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex as TokioMutex;
 use tokio_rustls::TlsConnector;
 use url::Url;
+use warno_core::sync_util::{DEFAULT_BLOCKING_EXEC_TIMEOUT, run_blocking_bounded};
 
 pub const DEFAULT_APP_RELEASE_URL: &str =
     "https://api.github.com/repos/themosthated258-cmyk/warno-server-console/releases/latest";
@@ -136,13 +137,16 @@ pub fn local_force_upgrade_capable() -> bool {
 const UPGRADE_LOG_TAIL_BYTES: u64 = 128 * 1024;
 
 pub fn read_local_upgrade_log(max_lines: usize) -> Value {
-    let max_lines = max_lines.clamp(20, 200);
     let path = std::env::var("WARNO_UPGRADE_LOG_FILE")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/var/log/warno-upgrade.log".to_string());
-    let p = std::path::Path::new(&path);
+    read_local_upgrade_log_from_path(Path::new(&path), max_lines)
+}
+
+pub fn read_local_upgrade_log_from_path(p: &Path, max_lines: usize) -> Value {
+    let max_lines = max_lines.clamp(20, 200);
     if !p.is_file() {
         return serde_json::json!({
             "ok": true,
@@ -557,6 +561,7 @@ pub struct AppUpdateManager {
     current_version: String,
     release_url: String,
     data_root: PathBuf,
+    trigger_dir_override: Option<PathBuf>,
     notice: Arc<StdMutex<Option<AppUpdateNotice>>>,
     installed_release: Arc<StdMutex<Option<InstalledReleaseNotes>>>,
     refresh_lock: Arc<TokioMutex<()>>,
@@ -586,11 +591,18 @@ impl AppUpdateManager {
             current_version: current_version.to_string(),
             release_url,
             data_root,
+            trigger_dir_override: None,
             notice: Arc::new(StdMutex::new(None)),
             installed_release: Arc::new(StdMutex::new(installed_release)),
             refresh_lock: Arc::new(TokioMutex::new(())),
             last_upgrade_trigger: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    fn with_trigger_dir(mut self, dir: PathBuf) -> Self {
+        self.trigger_dir_override = Some(dir);
+        self
     }
 
     fn release_cache_path(&self) -> PathBuf {
@@ -633,11 +645,21 @@ impl AppUpdateManager {
     }
 
     pub async fn trigger_local_upgrade(&self, force: bool) -> Result<(), String> {
-        let capable = if force {
-            local_force_upgrade_capable()
-        } else {
-            local_upgrade_capable()
-        };
+        let dir_override = self.trigger_dir_override.clone();
+        let capable = run_blocking_bounded(
+            "检查本机升级触发器",
+            DEFAULT_BLOCKING_EXEC_TIMEOUT,
+            move || {
+                if let Some(ref dir) = dir_override {
+                    is_trigger_dir_writable(dir)
+                } else if force {
+                    local_force_upgrade_capable()
+                } else {
+                    local_upgrade_capable()
+                }
+            },
+        )
+        .await?;
         if !capable {
             return Err(
                 "本机尚未激活新版一键升级触发器，请先在服务器终端执行一次: curl -fsSL https://raw.githubusercontent.com/themosthated258-cmyk/warno-server-console/main/install.sh | sudo bash -s -- upgrade --force".to_string(),
@@ -660,15 +682,19 @@ impl AppUpdateManager {
             *guard = Some(Instant::now());
             prev
         };
-        if trigger_cmd_configured() {
+        if self.trigger_dir_override.is_none() && trigger_cmd_configured() {
             return Ok(());
         }
-        let marker = resolve_upgrade_trigger_dir().join(if force {
+        let trigger_dir = self
+            .trigger_dir_override
+            .clone()
+            .unwrap_or_else(resolve_upgrade_trigger_dir);
+        let marker = trigger_dir.join(if force {
             UPGRADE_FORCE_TRIGGER_FILE
         } else {
             UPGRADE_TRIGGER_FILE
         });
-        if let Err(e) = std::fs::write(&marker, b"") {
+        if let Err(e) = tokio::fs::write(&marker, b"").await {
             if let Ok(mut guard) = self.last_upgrade_trigger.lock() {
                 *guard = prev_trigger;
             }
@@ -695,7 +721,14 @@ impl AppUpdateManager {
             if let Ok(mut guard) = self.installed_release.lock() {
                 *guard = Some(notes.clone());
             }
-            self.persist_installed_release(&notes);
+            let mgr = self.clone();
+            let notes_c = notes;
+            let _ = run_blocking_bounded(
+                "写入版本更新日志缓存",
+                DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                move || mgr.persist_installed_release(&notes_c),
+            )
+            .await;
             return;
         }
         let missing = self
@@ -797,8 +830,8 @@ impl AppUpdateManager {
 mod tests {
     use super::{
         AppUpdateManager, DEFAULT_UPGRADE_COMMAND, InstalledReleaseNotes, format_display_version,
-        is_loopback_agent_url, is_newer_semver, local_force_upgrade_capable, local_upgrade_capable,
-        parse_github_release_json, read_local_upgrade_log,
+        is_loopback_agent_url, is_newer_semver, is_trigger_dir_writable, parse_github_release_json,
+        read_local_upgrade_log_from_path,
     };
     use serde_json::json;
 
@@ -854,11 +887,7 @@ mod tests {
         let missing = dir.path().join("missing-upgrade.log");
         let existing = dir.path().join("warno-upgrade.log");
 
-        // SAFETY: 该环境变量仅由本测试读写，并在测试结束前恢复。
-        unsafe {
-            std::env::set_var("WARNO_UPGRADE_LOG_FILE", &missing);
-        }
-        let v_missing = read_local_upgrade_log(80);
+        let v_missing = read_local_upgrade_log_from_path(&missing, 80);
         assert_eq!(v_missing["ok"], true);
         assert_eq!(v_missing["exists"], false);
         assert_eq!(v_missing["byte_len"], 0);
@@ -870,11 +899,7 @@ mod tests {
             content.push_str(&format!("line-{i}\n"));
         }
         std::fs::write(&existing, &content).unwrap();
-        // SAFETY: 同上，仅本测试使用该环境变量。
-        unsafe {
-            std::env::set_var("WARNO_UPGRADE_LOG_FILE", &existing);
-        }
-        let v_existing = read_local_upgrade_log(20);
+        let v_existing = read_local_upgrade_log_from_path(&existing, 20);
         assert_eq!(v_existing["ok"], true);
         assert_eq!(v_existing["exists"], true);
         assert_eq!(v_existing["byte_len"], content.len() as u64);
@@ -891,11 +916,6 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-
-        // SAFETY: 恢复环境变量，避免影响同进程其他测试。
-        unsafe {
-            std::env::remove_var("WARNO_UPGRADE_LOG_FILE");
-        }
     }
 
     #[test]
@@ -952,19 +972,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let trigger_dir = dir.path().join("trigger");
         std::fs::create_dir_all(&trigger_dir).unwrap();
-        // SAFETY: 这两个环境变量仅由本测试读写，并在测试结束前恢复。
-        unsafe {
-            std::env::set_var("WARNO_UPGRADE_TRIGGER_DIR", &trigger_dir);
-            std::env::remove_var("WARNO_UPGRADE_TRIGGER_CMD");
-        }
-        assert!(local_upgrade_capable());
-        assert!(local_force_upgrade_capable());
+        assert!(is_trigger_dir_writable(&trigger_dir));
 
         let mgr = AppUpdateManager::new(
             "0.8.0-beta.1",
             dir.path().join("root"),
             Some("https://example.invalid/releases.json".to_string()),
-        );
+        )
+        .with_trigger_dir(trigger_dir.clone());
         let m1 = mgr.clone();
         let m2 = mgr.clone();
         let t1 = tokio::spawn(async move { m1.trigger_local_upgrade(false).await });
@@ -984,16 +999,12 @@ mod tests {
             "0.8.0-beta.1",
             dir.path().join("root-force"),
             Some("https://example.invalid/releases.json".to_string()),
-        );
+        )
+        .with_trigger_dir(trigger_dir.clone());
         force_mgr.trigger_local_upgrade(true).await.unwrap();
         let force_marker = trigger_dir.join("trigger-force");
         assert!(force_marker.is_file());
         assert_eq!(std::fs::metadata(&force_marker).unwrap().len(), 0);
-
-        // SAFETY: 恢复环境变量，避免影响同进程其他测试。
-        unsafe {
-            std::env::remove_var("WARNO_UPGRADE_TRIGGER_DIR");
-        }
     }
 
     #[test]

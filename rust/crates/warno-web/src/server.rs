@@ -7,19 +7,20 @@ use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, 
 use axum::routing::any;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as HyperBuilder;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
@@ -28,6 +29,9 @@ use warno_core::crypto::{
     redact_rcon_password_command,
 };
 use warno_core::deck::{DeckCard, DeckEngine, category_label, coalition_label};
+use warno_core::sync_util::{
+    DEFAULT_BLOCKING_EXEC_TIMEOUT, lock_unpoisoned, read_unpoisoned, run_blocking_bounded,
+};
 
 use crate::agent_client::AgentError;
 use crate::app_update::{
@@ -69,6 +73,11 @@ pub const MAX_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_SYNC_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SSE_TOTAL: usize = 128;
 pub const MAX_SSE_PER_USER: usize = 8;
+pub const GRACEFUL_SHUTDOWN_TIMEOUT_S: u64 = 10;
+/// 普通接口请求体整体读取超时（秒），防止公网慢速 POST 长期占用连接任务。
+pub const BODY_READ_TIMEOUT_S: u64 = 15;
+/// 16MB 上传接口（`/api/admin/data-sync`，含 action=upload）请求体整体读取超时（秒）。
+pub const UPLOAD_BODY_READ_TIMEOUT_S: u64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct WebConfig {
@@ -85,6 +94,7 @@ pub struct WebConfig {
     pub static_dir: Option<PathBuf>,
     pub images_dir: Option<PathBuf>,
     pub data_feed_url: String,
+    pub app_release_url: Option<String>,
     pub cert: Option<PathBuf>,
     pub key: Option<PathBuf>,
     pub auto_cert: Option<PathBuf>,
@@ -111,6 +121,12 @@ pub struct WebCtx {
     pub images_dir: PathBuf,
     pub ui_build_id: String,
     pub app_update: AppUpdateManager,
+    /// 优雅退出信号：收到停止信号后置 true，SSE 长连接据此主动结束。
+    pub shutdown: watch::Receiver<bool>,
+    /// 普通接口请求体整体读取超时。
+    pub body_read_timeout: Duration,
+    /// 16MB 上传接口请求体整体读取超时。
+    pub upload_body_read_timeout: Duration,
 }
 
 struct SseGuard {
@@ -120,7 +136,7 @@ struct SseGuard {
 
 impl Drop for SseGuard {
     fn drop(&mut self) {
-        let mut g = self.counts.lock().expect("sse lock");
+        let mut g = lock_unpoisoned(&self.counts);
         g.0 = g.0.saturating_sub(1);
         if let Some(c) = g.1.get_mut(&self.user_key) {
             *c = c.saturating_sub(1);
@@ -135,7 +151,7 @@ fn try_acquire_sse(
     counts: &Arc<StdMutex<(usize, HashMap<String, usize>)>>,
     user_key: &str,
 ) -> Option<SseGuard> {
-    let mut g = counts.lock().expect("sse lock");
+    let mut g = lock_unpoisoned(counts);
     let cur_user = g.1.get(user_key).copied().unwrap_or(0);
     if g.0 >= MAX_SSE_TOTAL || cur_user >= MAX_SSE_PER_USER {
         return None;
@@ -389,7 +405,13 @@ fn agent_err_resp(
     user: Option<&AuthUser>,
     err: AgentError,
 ) -> Response<Body> {
-    let status = err.status.unwrap_or(502);
+    // 下游节点 5xx 统一映射为 502 Bad Gateway：保留节点返回的错误详情，便于与主控自身 500 区分。
+    let upstream_5xx = matches!(err.status, Some(s) if (500..600).contains(&s));
+    let status = if upstream_5xx {
+        502
+    } else {
+        err.status.unwrap_or(502)
+    };
     let body = err
         .data
         .unwrap_or_else(|| json!({ "ok": false, "error": err.message }));
@@ -476,12 +498,12 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
             );
         }
         if let Some(rel) = raw_path.strip_prefix("/images/") {
-            return serve_disk_file(&ctx, &ctx.images_dir, rel, true, &headers);
+            return serve_disk_file(&ctx, &ctx.images_dir, rel, true, &headers).await;
         }
         let rel = raw_path.trim_start_matches('/');
         let target = if rel.is_empty() { "index.html" } else { rel };
         if let Some(ref ext_dir) = ctx.static_dir {
-            return serve_disk_file(&ctx, ext_dir, target, false, &headers);
+            return serve_disk_file(&ctx, ext_dir, target, false, &headers).await;
         }
         return serve_embedded_static(&ctx, target, &headers);
     }
@@ -545,16 +567,26 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
     }
 
     // 读取 JSON 请求体（data-sync 允许 16MB，其它 256KB）
-    let max_bytes = if path == "/api/admin/data-sync" {
+    let is_sync_path = path == "/api/admin/data-sync";
+    let max_bytes = if is_sync_path {
         MAX_SYNC_BODY_BYTES
     } else {
         MAX_BODY_BYTES
+    };
+    // 整体读超时：普通接口 15s，16MB 上传（data-sync 的 upload action 走该路由）60s；
+    // 防止公网慢速 POST 只发半个 body 长期占坑。
+    let body_read_timeout = if is_sync_path {
+        ctx.upload_body_read_timeout
+    } else {
+        ctx.body_read_timeout
     };
     if let Some(cl_val) = headers.get(header::CONTENT_LENGTH)
         && let Ok(cl_str) = cl_val.to_str()
         && let Ok(cl) = cl_str.trim().parse::<i64>()
         && (cl < 0 || (cl as usize) > max_bytes)
     {
+        // 先有限排空请求体（≤1MB、≤500ms），避免带着未读数据关闭连接触发 RST，导致客户端收不到 413。
+        drain_before_413(req.into_body()).await;
         return json_resp(
             &ctx,
             &headers,
@@ -564,9 +596,36 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
             &[],
         );
     }
-    let body_bytes: Bytes = match req.into_body().collect().await {
-        Ok(c) => c.to_bytes(),
+    // 流式限量读取：即使不带 Content-Length（chunked）也会在超过 max_bytes 的瞬间中止，不会无限缓冲。
+    // 外层再包整体读超时：超时返回 408，丢弃读流（连接随后由 hyper 关闭）。
+    let body_bytes: Bytes = match tokio::time::timeout(
+        body_read_timeout,
+        Limited::new(req.into_body(), max_bytes).collect(),
+    )
+    .await
+    {
         Err(_) => {
+            return json_resp(
+                &ctx,
+                &headers,
+                None,
+                408,
+                json!({ "ok": false, "error": "请求体读取超时" }),
+                &[],
+            );
+        }
+        Ok(Ok(c)) => c.to_bytes(),
+        Ok(Err(e)) if e.is::<LengthLimitError>() => {
+            return json_resp(
+                &ctx,
+                &headers,
+                None,
+                413,
+                json!({ "ok": false, "error": "请求体超过大小上限" }),
+                &[],
+            );
+        }
+        Ok(Err(_)) => {
             return json_resp(
                 &ctx,
                 &headers,
@@ -678,7 +737,7 @@ fn build_embedded_static_response(
     (resp, sent)
 }
 
-fn serve_disk_file(
+async fn serve_disk_file(
     ctx: &WebCtx,
     root: &Path,
     rel: &str,
@@ -690,26 +749,39 @@ fn serve_disk_file(
     if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\0') {
         return plain_404();
     }
-    let Ok(canon_root) = root.canonicalize() else {
+    let root_owned = root.to_path_buf();
+    let trimmed_owned = trimmed.to_string();
+    let Ok(Some((canon_file, len, mtime_ns))) = run_blocking_bounded(
+        "检查静态文件路径与元数据",
+        DEFAULT_BLOCKING_EXEC_TIMEOUT,
+        move || {
+            let Ok(canon_root) = root_owned.canonicalize() else {
+                return None;
+            };
+            let full = root_owned.join(&trimmed_owned);
+            let Ok(canon_file) = full.canonicalize() else {
+                return None;
+            };
+            if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+                return None;
+            }
+            let Ok(meta) = fs::metadata(&canon_file) else {
+                return None;
+            };
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            Some((canon_file, meta.len(), mtime_ns))
+        },
+    )
+    .await
+    else {
         return plain_404();
     };
-    let full = root.join(trimmed);
-    let Ok(canon_file) = full.canonicalize() else {
-        return plain_404();
-    };
-    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
-        return plain_404();
-    }
-    let Ok(meta) = fs::metadata(&canon_file) else {
-        return plain_404();
-    };
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let etag = format!("\"{:x}-{:x}\"", meta.len(), mtime_ns);
+    let etag = format!("\"{:x}-{:x}\"", len, mtime_ns);
     let ext = canon_file
         .extension()
         .and_then(|e| e.to_str())
@@ -729,7 +801,7 @@ fn serve_disk_file(
     if !is_html && if_none_match_hit(headers, &etag) {
         return not_modified(&etag, cache, is_img);
     }
-    let Ok(bytes) = fs::read(&canon_file) else {
+    let Ok(bytes) = tokio::fs::read(&canon_file).await else {
         return plain_404();
     };
     let mime = mime_for_path(trimmed);
@@ -843,6 +915,7 @@ fn handle_sse(
 
     tokio::spawn(async move {
         let _guard = guard;
+        let mut sd = ctx_c.shutdown.clone();
         let mut cursor = start_cursor;
         let init = Bytes::from_static(b": connected\n\n");
         ctx_c
@@ -853,6 +926,10 @@ fn handle_sse(
         }
 
         loop {
+            // 服务端优雅退出：主动结束 SSE 流，避免长连接拖住进程退出
+            if *sd.borrow() {
+                return;
+            }
             // 每轮检查会话是否被吊销/禁用（touch=false 零写放大）
             let (allowed_opt, can_rcon, is_authed) = if let Some(ref db) = ctx_c.db {
                 match db.verify_session(&raw_tok, false) {
@@ -943,6 +1020,9 @@ fn handle_sse(
                     if tx.send(Ok(b)).await.is_err() {
                         return;
                     }
+                }
+                _ = wait_shutdown_flag(&mut sd) => {
+                    return;
                 }
             }
         }
@@ -1076,7 +1156,7 @@ async fn handle_api_get(
                 Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
             };
             let units: Vec<Value> = {
-                let eng = ctx.deck_engine.read().expect("eng read");
+                let eng = read_unpoisoned(&ctx.deck_engine);
                 let mut ids: Vec<u32> = eng.unit_names.keys().copied().collect();
                 ids.sort_unstable();
                 ids.into_iter()
@@ -1110,7 +1190,7 @@ async fn handle_api_get(
                 Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
             };
             let divs: Vec<Value> = {
-                let eng = ctx.deck_engine.read().expect("eng read");
+                let eng = read_unpoisoned(&ctx.deck_engine);
                 let mut ids: Vec<u32> = eng.div_meta.keys().copied().collect();
                 ids.sort_unstable();
                 ids.into_iter()
@@ -1160,7 +1240,7 @@ async fn handle_api_get(
             );
         };
         let detail = {
-            let eng = ctx.deck_engine.read().expect("eng read");
+            let eng = read_unpoisoned(&ctx.deck_engine);
             eng.division_catalog(div_id)
                 .and_then(|cat| serde_json::to_value(cat).ok())
         };
@@ -1790,7 +1870,13 @@ async fn handle_api_get(
                     .unwrap_or(80)
                     .clamp(20, 200);
                 if node == "__self__" {
-                    let mut v = read_local_upgrade_log(lines);
+                    let mut v = run_blocking_bounded(
+                        "读取本机升级日志",
+                        DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                        move || read_local_upgrade_log(lines),
+                    )
+                    .await
+                    .unwrap_or_else(|e| json!({ "ok": false, "error": e }));
                     v["node"] = json!(node);
                     return json_resp(ctx, headers, user.as_ref(), 200, v, &[]);
                 }
@@ -1811,7 +1897,13 @@ async fn handle_api_get(
                     );
                 };
                 if is_loopback_agent_url(&site.client.base_url) {
-                    let mut v = read_local_upgrade_log(lines);
+                    let mut v = run_blocking_bounded(
+                        "读取本机升级日志",
+                        DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                        move || read_local_upgrade_log(lines),
+                    )
+                    .await
+                    .unwrap_or_else(|e| json!({ "ok": false, "error": e }));
                     v["node"] = json!(node);
                     return json_resp(ctx, headers, user.as_ref(), 200, v, &[]);
                 }
@@ -1938,12 +2030,14 @@ async fn handle_api_get(
                                 let exp_map: HashMap<String, String> =
                                     ban_pairs.into_iter().collect();
                                 let profiles = st_db.lookup_profiles_by_eugnet(&eids);
-                                let details_map = v
+                                if let Some(dmap) = v
                                     .as_object_mut()
-                                    .expect("bans object")
-                                    .entry("details".to_string())
-                                    .or_insert_with(|| Value::Object(Map::new()));
-                                if let Some(dmap) = details_map.as_object_mut() {
+                                    .map(|obj| {
+                                        obj.entry("details".to_string())
+                                            .or_insert_with(|| Value::Object(Map::new()))
+                                    })
+                                    .and_then(Value::as_object_mut)
+                                {
                                     for (eid, prof) in profiles {
                                         let p_s64 = prof
                                             .get("steam_id")
@@ -2270,7 +2364,16 @@ async fn handle_api_post(
                     &[],
                 );
             };
-            let db = ctx.db.as_ref().expect("db enabled");
+            let Some(db) = ctx.db.as_ref() else {
+                return json_resp(
+                    ctx,
+                    headers,
+                    Some(&user),
+                    503,
+                    json!({ "ok": false, "error": "认证数据库未启用" }),
+                    &[],
+                );
+            };
             if let Some(wait_s) = ctx.cp_limiter.check_blocked(ip, &user.username) {
                 let ra = wait_s.to_string();
                 return json_resp(
@@ -2343,7 +2446,7 @@ async fn handle_api_post(
                 })
                 .unwrap_or_default();
             let res = {
-                let eng = ctx.deck_engine.read().expect("eng read");
+                let eng = read_unpoisoned(&ctx.deck_engine);
                 eng.decode_deck(code, &banned_ids)
             };
             return match res {
@@ -2379,7 +2482,7 @@ async fn handle_api_post(
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
             let res = {
-                let eng = ctx.deck_engine.read().expect("eng read");
+                let eng = read_unpoisoned(&ctx.deck_engine);
                 eng.validate_and_encode(division, &cards, version, modded, tail)
             };
             let status = if res.ok { 200 } else { 400 };
@@ -3238,7 +3341,7 @@ async fn handle_api_post(
                 perms.insert(p);
             }
             let req_perm = if perms.len() == 1 {
-                *perms.iter().next().unwrap()
+                perms.iter().next().copied().unwrap_or("config_edit")
             } else {
                 "config_edit"
             };
@@ -3924,13 +4027,13 @@ fn load_optional_tls(
     let der = pem_cert_to_der(&cert_pem).map_err(|e| e.to_string())?;
     let fp = cert_der_sha256_fingerprint(&der);
 
-    let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_pem.as_bytes()))
+    use rustls::pki_types::pem::PemObject;
+    let certs = rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let key_bytes = fs::read(&key_path).map_err(|e| e.to_string())?;
-    let priv_key = rustls_pemfile::private_key(&mut BufReader::new(key_bytes.as_slice()))
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "未在私钥文件中找到私钥".to_string())?;
+    let priv_key =
+        rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|e| e.to_string())?;
 
     let cfg = rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -4050,6 +4153,34 @@ fn seed_demo_stats(stats: &StatsDB) {
 }
 
 pub async fn run_web(cfg: WebConfig) -> i32 {
+    run_web_with_shutdown(cfg, wait_shutdown()).await
+}
+
+/// 与 `run_web` 相同，但由调用方注入停止信号 future（供故障注入 / 优雅退出集成测试使用）。
+pub async fn run_web_with_shutdown<F>(cfg: WebConfig, shutdown: F) -> i32
+where
+    F: std::future::Future<Output = ()>,
+{
+    run_web_with_shutdown_and_body_timeouts(
+        cfg,
+        shutdown,
+        Duration::from_secs(BODY_READ_TIMEOUT_S),
+        Duration::from_secs(UPLOAD_BODY_READ_TIMEOUT_S),
+    )
+    .await
+}
+
+/// 与 `run_web_with_shutdown` 相同，但允许注入请求体整体读超时（供 408 慢速请求回归测试缩短等待；
+/// 生产入口 `run_web` / `run_web_with_shutdown` 固定使用 `BODY_READ_TIMEOUT_S` 与 `UPLOAD_BODY_READ_TIMEOUT_S`）。
+pub async fn run_web_with_shutdown_and_body_timeouts<F>(
+    cfg: WebConfig,
+    shutdown: F,
+    body_read_timeout: Duration,
+    upload_body_read_timeout: Duration,
+) -> i32
+where
+    F: std::future::Future<Output = ()>,
+{
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -4065,10 +4196,10 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
         }
     } else {
         eprintln!(
-            "[web] 提示：未找到 {}，将以空节点模式启动",
+            "[web] 启动失败：未找到配置文件 {}（非 --demo 模式拒绝以空节点启动；如需空节点演示请显式加 --demo）",
             cfg.config_path.display()
         );
-        Vec::new()
+        return 2;
     };
 
     let data_ver = fs::read_to_string(cfg.data_root.join("meta").join("data_manifest.json"))
@@ -4181,7 +4312,11 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
     let avatars = SteamAvatarService::new(stats.clone(), avatar_cache_dir, steam_api_key, cfg.demo);
 
     let ui_build_id = compute_ui_build_id(cfg.static_dir.as_deref());
-    let app_update = AppUpdateManager::new(WEB_VERSION, cfg.data_root.clone(), None);
+    let app_update = AppUpdateManager::new(
+        WEB_VERSION,
+        cfg.data_root.clone(),
+        cfg.app_release_url.clone(),
+    );
     if !cfg.demo {
         sync.spawn_update_poller();
         app_update.spawn_poller();
@@ -4197,6 +4332,7 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
         }
     }
 
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let ctx = WebCtx {
         store,
         db,
@@ -4217,6 +4353,9 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
         images_dir,
         ui_build_id,
         app_update,
+        shutdown: shutdown_rx.clone(),
+        body_read_timeout,
+        upload_body_read_timeout,
     };
 
     let tls = match load_optional_tls(
@@ -4251,11 +4390,13 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
     );
 
     let router = build_router(ctx);
-    let mut shutdown = std::pin::pin!(wait_shutdown());
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let drain_notify = Arc::new(Notify::new());
+    let mut shutdown = std::pin::pin!(shutdown);
     loop {
         tokio::select! {
             _ = &mut shutdown => {
-                println!("[web] 收到停止信号，优雅退出。");
+                println!("[web] 收到停止信号：停止接收新连接，等待在途请求与 SSE 连接退出…");
                 break;
             }
             accepted = listener.accept() => {
@@ -4263,7 +4404,10 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
                 let _ = tcp.set_nodelay(true);
                 let svc = router.clone();
                 let acc = acceptor.clone();
+                let conn_guard = ConnGuard::new(active_conns.clone(), drain_notify.clone());
+                let mut conn_sd = shutdown_rx.clone();
                 tokio::spawn(async move {
+                    let _conn_guard = conn_guard;
                     let hyper_svc = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
                         let router = svc.clone();
                         req.extensions_mut().insert(peer);
@@ -4277,31 +4421,80 @@ pub async fn run_web(cfg: WebConfig) -> i32 {
                         }
                     });
                     if let Some(tls_acc) = acc {
-                        let Ok(Ok(tls_stream)) = tokio::time::timeout(
-                            Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_S),
-                            tls_acc.accept(tcp),
-                        ).await else { return };
+                        let handshake = tokio::select! {
+                            r = tokio::time::timeout(
+                                Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_S),
+                                tls_acc.accept(tcp),
+                            ) => r,
+                            _ = wait_shutdown_flag(&mut conn_sd) => return,
+                        };
+                        let Ok(Ok(tls_stream)) = handshake else { return };
                         let mut builder = HyperBuilder::new(TokioExecutor::new());
                         builder
                             .http1()
                             .timer(TokioTimer::new())
                             .header_read_timeout(Duration::from_secs(HTTP_IDLE_TIMEOUT_S));
-                        let _ = builder
-                            .serve_connection(TokioIo::new(tls_stream), hyper_svc)
-                            .await;
+                        let conn = builder.serve_connection(TokioIo::new(tls_stream), hyper_svc);
+                        tokio::pin!(conn);
+                        tokio::select! {
+                            _ = conn.as_mut() => {}
+                            _ = wait_shutdown_flag(&mut conn_sd) => {
+                                // 不再接受该连接上的新请求：已开始的请求写完响应后连接正常关闭
+                                conn.as_mut().graceful_shutdown();
+                                // 与 Agent 一致：限时排空该连接上的在途请求，超时直接放弃，避免单个慢连接拖死整体退出。
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_S),
+                                    conn.as_mut(),
+                                )
+                                .await;
+                            }
+                        }
                     } else {
                         let mut builder = HyperBuilder::new(TokioExecutor::new());
                         builder
                             .http1()
                             .timer(TokioTimer::new())
                             .header_read_timeout(Duration::from_secs(HTTP_IDLE_TIMEOUT_S));
-                        let _ = builder
-                            .serve_connection(TokioIo::new(tcp), hyper_svc)
-                            .await;
+                        let conn = builder.serve_connection(TokioIo::new(tcp), hyper_svc);
+                        tokio::pin!(conn);
+                        tokio::select! {
+                            _ = conn.as_mut() => {}
+                            _ = wait_shutdown_flag(&mut conn_sd) => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_S),
+                                    conn.as_mut(),
+                                )
+                                .await;
+                            }
+                        }
                     }
                 });
             }
         }
+    }
+    // 1) 通知 SSE 长连接与在途 keep-alive 连接退出；2) 已跳出 accept 循环，不再接收新连接
+    let _ = shutdown_tx.send(true);
+    drop(listener);
+    // 3) 限时排空在途连接：已开始的请求写完响应才退出；超时则告警并强制返回
+    let drain = async {
+        loop {
+            let notified = drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if active_conns.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_S), drain).await {
+        Ok(()) => println!("[web] 在途连接已全部排空，安全退出。"),
+        Err(_) => eprintln!(
+            "[web] 等待在途连接超时（{}s），仍有 {} 个连接未结束，强制退出。",
+            GRACEFUL_SHUTDOWN_TIMEOUT_S,
+            active_conns.load(Ordering::SeqCst)
+        ),
     }
     0
 }
@@ -4310,15 +4503,65 @@ async fn wait_shutdown() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).expect("sigterm");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
     }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// 拒绝超大请求体前有限排空（最多 1MB、最多 500ms），让 413 响应能干净送达而不是被 RST 吞掉。
+/// 丢弃量与时延均有硬上限，不会为攻击者无限缓冲或无限等待。
+async fn drain_before_413(body: Body) {
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        Limited::new(body, 1024 * 1024).collect(),
+    )
+    .await;
+}
+
+/// 等待 watch 停止标志变为 true（发送端被丢弃也视为停止）。
+/// 返回类型固定为 `()`，避免 `watch::Ref`（内含非 Send 的读锁守卫）跨 await 存活导致 spawned 任务不 Send。
+async fn wait_shutdown_flag(sd: &mut watch::Receiver<bool>) {
+    loop {
+        if *sd.borrow() {
+            return;
+        }
+        if sd.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// 在途连接计数守卫：连接任务结束时递减，并在归零时唤醒优雅退出等待者。
+struct ConnGuard {
+    active: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl ConnGuard {
+    fn new(active: Arc<AtomicUsize>, notify: Arc<Notify>) -> Self {
+        active.fetch_add(1, Ordering::SeqCst);
+        Self { active, notify }
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.notify.notify_waiters();
+        }
     }
 }
 

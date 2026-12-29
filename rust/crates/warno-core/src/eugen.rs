@@ -1,7 +1,7 @@
 //! Eugen / WARNO 服务端硬校验规则、RCON 白名单与安全指令构造器。
 
+use crate::sync_util::StaticRegex;
 use indexmap::IndexMap;
-use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -140,16 +140,14 @@ pub const EUGEN_HARD_LIMITS: &[EugenHardLimit] = &[
     },
 ];
 
-static STRICT_INT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[+-]?\d+$").expect("valid int regex"));
-static VALID_SVAR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_]{1,40}$").expect("valid svar regex"));
-static VALID_PID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9]{1,20}$").expect("valid pid regex"));
-static VALID_POLICY_MAP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]{3,120}$").expect("valid policy map regex"));
-static VALID_DECK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9+/=]{8,4096}$").expect("valid deck regex"));
+static STRICT_INT_RE: LazyLock<StaticRegex> = LazyLock::new(|| StaticRegex::new(r"^[+-]?\d+$"));
+static VALID_SVAR_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"^[A-Za-z][A-Za-z0-9_]{1,40}$"));
+static VALID_PID_RE: LazyLock<StaticRegex> = LazyLock::new(|| StaticRegex::new(r"^[0-9]{1,20}$"));
+static VALID_POLICY_MAP_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"^[A-Za-z0-9_.-]{3,120}$"));
+static VALID_DECK_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"^[A-Za-z0-9+/=]{8,4096}$"));
 
 pub fn is_known_server_var(key: &str) -> bool {
     static SET: LazyLock<HashSet<&'static str>> =

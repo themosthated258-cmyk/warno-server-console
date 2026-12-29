@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use warno_core::sync_util::lock_unpoisoned;
 
 const DEFAULT_MONTHLY_BUDGET_GB: f64 = 1024.0;
 const MAX_DAYS: usize = 31;
@@ -17,8 +18,11 @@ fn now_epoch() -> f64 {
 }
 
 fn today_cn() -> String {
-    let tz = FixedOffset::east_opt(8 * 3600).expect("UTC+8");
-    Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string()
+    if let Some(tz) = FixedOffset::east_opt(8 * 3600) {
+        Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string()
+    } else {
+        Utc::now().format("%Y-%m-%d").to_string()
+    }
 }
 
 fn round2(v: f64) -> f64 {
@@ -83,7 +87,7 @@ impl TrafficMeter {
         let day = today_cn();
         let req_inc = u64::from(count_request);
 
-        let mut g = self.inner.lock().expect("traffic lock");
+        let mut g = lock_unpoisoned(&self.inner);
         g.total_bytes = g.total_bytes.saturating_add(bytes);
         g.total_requests = g.total_requests.saturating_add(req_inc);
 
@@ -109,7 +113,7 @@ impl TrafficMeter {
     }
 
     pub fn snapshot(&self) -> Value {
-        let g = self.inner.lock().expect("traffic lock");
+        let g = lock_unpoisoned(&self.inner);
         let now = now_epoch();
         let today = today_cn();
         let month_prefix = &today[..7];
@@ -198,5 +202,13 @@ mod tests {
         assert_eq!(snap["by_category"]["sse"]["bytes"], 512);
         assert_eq!(snap["by_user"]["admin"]["bytes"], 2560);
         assert_eq!(snap["by_user"]["anonymous"]["bytes"], 1024);
+    }
+
+    #[test]
+    fn today_cn_returns_valid_date_format() {
+        let day = today_cn();
+        assert_eq!(day.len(), 10);
+        assert_eq!(day.as_bytes()[4], b'-');
+        assert_eq!(day.as_bytes()[7], b'-');
     }
 }

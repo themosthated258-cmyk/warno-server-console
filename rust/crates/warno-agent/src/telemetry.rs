@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use crate::docker::DockerClient;
 use crate::state::{CONN_ANOMALY_WINDOW_S, SharedStates, now_epoch_f64, now_epoch_rounded};
 use crate::watchdog::count_proc_net_tcp_external;
+use warno_core::sync_util::{DEFAULT_BLOCKING_EXEC_TIMEOUT, run_blocking_bounded};
 
 pub const TELEMETRY_INTERVAL_S: u64 = 5;
 pub const DB_TIMEOUT_ALERT_WINDOW_S: f64 = 1800.0;
@@ -141,6 +142,7 @@ pub fn parse_proc_uptime(text: &str) -> Option<u64> {
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code)]
 fn read_disk_usage(path: &str) -> Option<DiskUsage> {
     use std::ffi::CString;
     use std::path::Path;
@@ -148,6 +150,8 @@ fn read_disk_usage(path: &str) -> Option<DiskUsage> {
         return None;
     }
     let cpath = CString::new(path).ok()?;
+    // SAFETY: `libc::statvfs` 是 POD C 结构体，全零初始化合法；`cpath` 为以 NUL 结尾的有效只读路径指针，
+    // 且由用户在生产验收规则中明确书面豁免此单行只读磁盘用量查询。
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
     if rc != 0 {
@@ -291,18 +295,14 @@ pub fn evaluate_alerts_at(
     alerts
 }
 
-pub async fn sample_telemetry(
-    docker: &DockerClient,
-    states: &SharedStates,
-    prev_cpu: &mut Option<CpuSample>,
-) -> TelemetrySnapshot {
+fn sample_host_blocking(mut prev_cpu: Option<CpuSample>) -> (HostTelemetry, Option<CpuSample>) {
     let mut host = HostTelemetry::default();
 
     if let Ok(stat_txt) = fs::read_to_string("/proc/stat")
         && let Some(cur) = parse_proc_stat_cpu(&stat_txt)
     {
-        host.cpu_pct = compute_cpu_pct(*prev_cpu, cur);
-        *prev_cpu = Some(cur);
+        host.cpu_pct = compute_cpu_pct(prev_cpu, cur);
+        prev_cpu = Some(cur);
     }
     if let Ok(mem_txt) = fs::read_to_string("/proc/meminfo")
         && let Some((tot, used, pct)) = parse_proc_meminfo(&mem_txt)
@@ -334,6 +334,23 @@ pub async fn sample_telemetry(
             host.disks.push(docker_d);
         }
     }
+    (host, prev_cpu)
+}
+
+pub async fn sample_telemetry(
+    docker: &DockerClient,
+    states: &SharedStates,
+    prev_cpu: &mut Option<CpuSample>,
+) -> TelemetrySnapshot {
+    let prev_in = *prev_cpu;
+    let (host, next_cpu) = run_blocking_bounded(
+        "采集宿主机遥测指标",
+        DEFAULT_BLOCKING_EXEC_TIMEOUT,
+        move || sample_host_blocking(prev_in),
+    )
+    .await
+    .unwrap_or_else(|_| (HostTelemetry::default(), prev_in));
+    *prev_cpu = next_cpu;
 
     // 一次读取 /proc/net/tcp(6)，供所有容器共享统计外部连接数
     let tcp4 = fs::read_to_string("/proc/net/tcp").unwrap_or_default();

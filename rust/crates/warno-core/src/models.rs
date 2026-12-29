@@ -1,11 +1,11 @@
 //! RBAC 权限模型与跨服务共享 JSON 契约结构体（对齐 Python/Vue 前端）。
 
 use indexmap::IndexMap;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+use crate::sync_util::StaticRegex;
 use crate::{CoreError, CoreResult};
 
 pub const VALID_ROLES: &[&str] = &["superadmin", "admin", "moderator", "viewer"];
@@ -21,10 +21,10 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "config_edit",
 ];
 
-static USERNAME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]{2,32}$").expect("valid username regex"));
-static ROOM_SCOPE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\*|[A-Za-z0-9_.-]{1,64})$").expect("valid room scope regex"));
+static USERNAME_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"^[A-Za-z0-9_.-]{2,32}$"));
+static ROOM_SCOPE_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"^(\*|[A-Za-z0-9_.-]{1,64})$"));
 
 pub fn is_valid_username(username: &str) -> bool {
     USERNAME_RE.is_match(username)

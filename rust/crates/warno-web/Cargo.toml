@@ -26,7 +26,6 @@ tower.workspace = true
 http-body-util.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
 webpki-roots.workspace = true
 rusqlite.workspace = true

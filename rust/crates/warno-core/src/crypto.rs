@@ -2,13 +2,13 @@
 
 use rand::RngCore;
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
-use regex::Regex;
 use scrypt::{Params, scrypt};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 use subtle::ConstantTimeEq;
 
+use crate::sync_util::StaticRegex;
 use crate::{CoreError, CoreResult};
 
 const SCRYPT_N: u32 = 16384;
@@ -16,9 +16,8 @@ const SCRYPT_R: u32 = 8;
 const SCRYPT_P: u32 = 1;
 const SCRYPT_DKLEN: usize = 32;
 
-static RCON_PW_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(\s*setsvar\s+password)(?:\s+(.+?))?\s*$").expect("valid rcon pw regex")
-});
+static RCON_PW_CMD_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"(?i)^(\s*setsvar\s+password)(?:\s+(.+?))?\s*$"));
 
 fn is_sensitive_key(key: &str) -> bool {
     let kl = key.to_ascii_lowercase();

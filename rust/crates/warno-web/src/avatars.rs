@@ -2,7 +2,6 @@
 //! - 磁盘缓存：每张 64x64 头像约 3 KB，落盘在 `data/avatar_cache/<steam64>.img`（7 天 TTL），零内存驻留；
 //! - 接口响应：`GET /api/avatar/{steam64}` 命中磁盘 <0.2ms 直出并带 7 天 `immutable` 缓存头（由 CF/浏览器缓存），彻底绕开国内直连 Steam CDN 卡顿。
 
-use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -12,6 +11,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, Semaphore};
 use url::Url;
+use warno_core::sync_util::{
+    DEFAULT_BLOCKING_EXEC_TIMEOUT, StaticRegex, lock_unpoisoned, run_blocking_bounded,
+};
 
 use crate::agent_client::fetch_url_bytes;
 use crate::db::now_epoch;
@@ -26,23 +28,21 @@ const MAX_XML_BYTES: usize = 128 * 1024;
 const MAX_API_JSON_BYTES: usize = 512 * 1024;
 const MAX_AVATAR_IMAGE_BYTES: usize = 256 * 1024;
 
-static STEAM64_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d{17}$").expect("steam64 regex"));
-static AVATAR_MED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)<avatarMedium>\s*(?:<!\[CDATA\[)?\s*(https?://[^<\]]+?)\s*(?:\]\]>)?\s*</avatarMedium>")
-        .expect("avatarMedium regex")
+static STEAM64_RE: LazyLock<StaticRegex> = LazyLock::new(|| StaticRegex::new(r"^\d{17}$"));
+static AVATAR_MED_RE: LazyLock<StaticRegex> = LazyLock::new(|| {
+    StaticRegex::new(
+        r"(?is)<avatarMedium>\s*(?:<!\[CDATA\[)?\s*(https?://[^<\]]+?)\s*(?:\]\]>)?\s*</avatarMedium>",
+    )
 });
-static AVATAR_FULL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+static AVATAR_FULL_RE: LazyLock<StaticRegex> = LazyLock::new(|| {
+    StaticRegex::new(
         r"(?is)<avatarFull>\s*(?:<!\[CDATA\[)?\s*(https?://[^<\]]+?)\s*(?:\]\]>)?\s*</avatarFull>",
     )
-    .expect("avatarFull regex")
 });
-static AVATAR_ICON_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+static AVATAR_ICON_RE: LazyLock<StaticRegex> = LazyLock::new(|| {
+    StaticRegex::new(
         r"(?is)<avatarIcon>\s*(?:<!\[CDATA\[)?\s*(https?://[^<\]]+?)\s*(?:\]\]>)?\s*</avatarIcon>",
     )
-    .expect("avatarIcon regex")
 });
 
 pub fn is_valid_steam64(s: &str) -> bool {
@@ -285,7 +285,7 @@ impl SteamAvatarService {
             tokio::spawn(async move {
                 loop {
                     let has_any = {
-                        let q = svc.queue.lock().expect("avatar queue lock");
+                        let q = lock_unpoisoned(&svc.queue);
                         !q.pending.is_empty()
                     };
                     if !has_any {
@@ -294,14 +294,14 @@ impl SteamAvatarService {
                         continue;
                     }
                     let wait_s = {
-                        let q = svc.queue.lock().expect("avatar queue lock");
+                        let q = lock_unpoisoned(&svc.queue);
                         (q.rate_limited_until - now_epoch()).max(0.0)
                     };
                     if wait_s > 0.0 {
                         tokio::time::sleep(Duration::from_secs_f64(wait_s.min(15.0))).await;
                     }
                     let batch: Vec<String> = {
-                        let mut q = svc.queue.lock().expect("avatar queue lock");
+                        let mut q = lock_unpoisoned(&svc.queue);
                         let mut out = Vec::with_capacity(100);
                         while out.len() < 100 {
                             let Some(id) = q.pending.pop_front() else {
@@ -323,7 +323,7 @@ impl SteamAvatarService {
                                     let _ = db.upsert_steam_avatar(sid, url, now);
                                 }
                             }
-                            let mut q = svc.queue.lock().expect("avatar queue lock");
+                            let mut q = lock_unpoisoned(&svc.queue);
                             if q.failed_until.len() > 1024 {
                                 q.failed_until.retain(|_, exp| *exp > now);
                             }
@@ -342,7 +342,7 @@ impl SteamAvatarService {
                             } else {
                                 15.0
                             };
-                            let mut q = svc.queue.lock().expect("avatar queue lock");
+                            let mut q = lock_unpoisoned(&svc.queue);
                             if is_rate_limit {
                                 q.rate_limited_until = now + 10.0;
                             }
@@ -362,7 +362,7 @@ impl SteamAvatarService {
             let sem = Arc::new(Semaphore::new(2));
             loop {
                 let next_id = {
-                    let mut q = svc.queue.lock().expect("avatar queue lock");
+                    let mut q = lock_unpoisoned(&svc.queue);
                     q.pending.pop_front()
                 };
                 let Some(steam64) = next_id else {
@@ -370,7 +370,7 @@ impl SteamAvatarService {
                     continue;
                 };
                 let wait_s = {
-                    let q = svc.queue.lock().expect("avatar queue lock");
+                    let q = lock_unpoisoned(&svc.queue);
                     (q.rate_limited_until - now_epoch()).max(0.0)
                 };
                 if wait_s > 0.0 {
@@ -391,7 +391,7 @@ impl SteamAvatarService {
                             }
                         }
                         Ok(None) => {
-                            let mut q = svc_c.queue.lock().expect("avatar queue lock");
+                            let mut q = lock_unpoisoned(&svc_c.queue);
                             if q.failed_until.len() > 1024 {
                                 q.failed_until.retain(|_, exp| *exp > now);
                             }
@@ -399,7 +399,7 @@ impl SteamAvatarService {
                                 .insert(steam64.clone(), now + AVATAR_NEGATIVE_TTL_SECS);
                         }
                         Err(is_rate_limit) => {
-                            let mut q = svc_c.queue.lock().expect("avatar queue lock");
+                            let mut q = lock_unpoisoned(&svc_c.queue);
                             if is_rate_limit {
                                 q.rate_limited_until = now + 12.0;
                                 q.failed_until
@@ -409,7 +409,7 @@ impl SteamAvatarService {
                             }
                         }
                     }
-                    let mut q = svc_c.queue.lock().expect("avatar queue lock");
+                    let mut q = lock_unpoisoned(&svc_c.queue);
                     q.inflight.remove(&steam64);
                 });
                 tokio::time::sleep(Duration::from_millis(180)).await;
@@ -422,7 +422,7 @@ impl SteamAvatarService {
             return;
         }
         let now = now_epoch();
-        let mut q = self.queue.lock().expect("avatar queue lock");
+        let mut q = lock_unpoisoned(&self.queue);
         if q.pending.len() >= MAX_QUEUE_LEN || q.inflight.contains(steam64) {
             return;
         }
@@ -482,10 +482,17 @@ impl SteamAvatarService {
         if !is_valid_steam64(sid) {
             return Err("无效的 Steam64 ID".to_string());
         }
-        if let Some(ref dir) = self.cache_dir
-            && let Some(hit) = read_disk_cache(dir, sid)
-        {
-            return Ok(hit);
+        if let Some(dir) = self.cache_dir.clone() {
+            let sid_owned = sid.to_string();
+            if let Ok(Some(hit)) = run_blocking_bounded(
+                "读取头像磁盘缓存",
+                DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                move || read_disk_cache(&dir, &sid_owned),
+            )
+            .await
+            {
+                return Ok(hit);
+            }
         }
 
         let mut url = self
@@ -517,8 +524,17 @@ impl SteamAvatarService {
         if bytes.is_empty() {
             return Err("头像图片为空".to_string());
         }
-        if let Some(ref dir) = self.cache_dir {
-            write_disk_cache(dir, sid, &bytes);
+        if let Some(dir) = self.cache_dir.clone() {
+            let sid_owned = sid.to_string();
+            let bytes_c = bytes.clone();
+            let _ = run_blocking_bounded(
+                "写入头像磁盘缓存",
+                DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                move || {
+                    write_disk_cache(&dir, &sid_owned, &bytes_c);
+                },
+            )
+            .await;
         }
         let ct = detect_image_content_type(&bytes);
         Ok((bytes, ct))

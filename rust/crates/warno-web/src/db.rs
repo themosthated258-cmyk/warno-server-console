@@ -3,7 +3,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
-use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -13,6 +12,7 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use warno_core::crypto::{hash_password, hash_token, redact_detail, verify_password};
+use warno_core::sync_util::{StaticRegex, lock_unpoisoned};
 
 pub const DEFAULT_SESSION_TTL_S: f64 = 7.0 * 86400.0;
 pub const MAX_SNAPSHOTS_PER_KEY: i64 = 30;
@@ -29,10 +29,10 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "config_edit",
 ];
 
-static USERNAME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]{2,32}$").expect("username regex"));
-static ROOM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\*|[A-Za-z0-9_.-]{1,64})$").expect("room regex"));
+static USERNAME_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"^[A-Za-z0-9_.-]{2,32}$"));
+static ROOM_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r"^(\*|[A-Za-z0-9_.-]{1,64})$"));
 
 #[derive(Debug, Clone)]
 pub struct LegacyPlayerProfile {
@@ -57,7 +57,7 @@ pub struct LegacyBanRecord {
 
 impl AuthDB {
     pub fn export_all_player_profiles(&self) -> Vec<LegacyPlayerProfile> {
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let Ok(mut stmt) = g.prepare(
             "SELECT player_id, original_name, last_name, steam_id, first_seen, last_seen
              FROM player_profiles",
@@ -80,7 +80,7 @@ impl AuthDB {
     }
 
     pub fn export_all_ban_records(&self) -> Vec<LegacyBanRecord> {
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let Ok(mut stmt) = g.prepare(
             "SELECT player_id, original_name, last_name, steam_id, reason, banned_at, expires_at
              FROM ban_records",
@@ -285,7 +285,7 @@ impl LoginRateLimiter {
 
     pub fn check_blocked(&self, ip: &str, username: &str) -> Option<u64> {
         let now = now_epoch();
-        let g = self.inner.lock().expect("limiter lock");
+        let g = lock_unpoisoned(&self.inner);
         let keys = [
             format!("ip:{ip}"),
             format!("user:{}", username.trim().to_ascii_lowercase()),
@@ -307,7 +307,7 @@ impl LoginRateLimiter {
 
     pub fn record_fail(&self, ip: &str, username: &str) {
         let now = now_epoch();
-        let mut g = self.inner.lock().expect("limiter lock");
+        let mut g = lock_unpoisoned(&self.inner);
         let keys = [
             format!("ip:{ip}"),
             format!("user:{}", username.trim().to_ascii_lowercase()),
@@ -323,7 +323,7 @@ impl LoginRateLimiter {
     }
 
     pub fn record_ok(&self, ip: &str, username: &str) {
-        let mut g = self.inner.lock().expect("limiter lock");
+        let mut g = lock_unpoisoned(&self.inner);
         g.remove(&format!("ip:{ip}"));
         g.remove(&format!("user:{}", username.trim().to_ascii_lowercase()));
     }
@@ -486,13 +486,13 @@ impl AuthDB {
     }
 
     pub fn integrity_check(&self) -> Result<String, String> {
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         g.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
             .map_err(|e| format!("integrity_check 失败: {e}"))
     }
 
     pub fn list_tables(&self) -> Result<Vec<String>, String> {
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let mut stmt = g
             .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
             .map_err(|e| e.to_string())?;
@@ -540,12 +540,12 @@ impl AuthDB {
     }
 
     pub fn get_user(&self, username: &str) -> Result<Option<AuthUser>, String> {
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         Self::get_user_conn(&g, username.trim())
     }
 
     pub fn list_users(&self) -> Result<Vec<AuthUser>, String> {
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let mut stmt = g
             .prepare(
                 "SELECT username, display_name, role, pw_hash, permissions, allowed_rooms, enabled, created_at, created_by, updated_at, last_login_at
@@ -583,7 +583,7 @@ impl AuthDB {
         let perms_json = serde_json::to_string(&perms).unwrap_or_else(|_| "[\"view\"]".into());
         let rooms_json = serde_json::to_string(&rooms).unwrap_or_else(|_| "[\"*\"]".into());
 
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let exists: bool = g
             .query_row(
                 "SELECT COUNT(*) FROM users WHERE username = ?1",
@@ -625,7 +625,7 @@ impl AuthDB {
 
     pub fn update_user(&self, username: &str, inp: UpdateUserInput) -> Result<AuthUser, String> {
         let uname = username.trim();
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let cur = Self::get_user_conn(&g, uname)?.ok_or_else(|| format!("用户不存在: {uname}"))?;
         let new_role = inp.role.unwrap_or_else(|| cur.role.clone());
         if !is_valid_role(&new_role) {
@@ -689,7 +689,7 @@ impl AuthDB {
 
     pub fn delete_user(&self, username: &str) -> Result<(), String> {
         let uname = username.trim();
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let cur = Self::get_user_conn(&g, uname)?.ok_or_else(|| format!("用户不存在: {uname}"))?;
         if cur.role == "superadmin" && cur.enabled && Self::count_active_superadmins(&g)? <= 1 {
             return Err("不能删除最后一个启用的超级管理员".to_string());
@@ -702,7 +702,7 @@ impl AuthDB {
     /// 校验密码（返回 Ok(Some(user)) / Ok(None) 密码错 / Err("disabled") 账号被禁用）。
     pub fn authenticate(&self, username: &str, password: &str) -> Result<AuthUser, &'static str> {
         let uname = username.trim();
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let row: Option<(String, i64)> = g
             .query_row(
                 "SELECT pw_hash, enabled FROM users WHERE username=?1",
@@ -742,7 +742,7 @@ impl AuthDB {
             return Err("新密码不能与旧密码相同".to_string());
         }
         let new_hash = hash_password(new_password).map_err(|e| e.to_string())?;
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let stored: Option<String> = g
             .query_row(
                 "SELECT pw_hash FROM users WHERE username=?1",
@@ -786,7 +786,7 @@ impl AuthDB {
         let tok_hash = hash_token(&raw_token);
         let now = now_epoch();
         let expires_at = now + self.session_ttl_s;
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         g.execute(
             "INSERT INTO sessions(token_hash, username, ip, user_agent, created_at, expires_at, last_seen_at, revoked)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5, 0)",
@@ -802,7 +802,7 @@ impl AuthDB {
         }
         let tok_hash = hash_token(raw_token);
         let now = now_epoch();
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let row: Option<(String, f64, f64, i64)> = g
             .query_row(
                 "SELECT username, expires_at, last_seen_at, revoked FROM sessions WHERE token_hash=?1",
@@ -834,7 +834,7 @@ impl AuthDB {
             return;
         }
         let tok_hash = hash_token(raw_token);
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let _ = g.execute(
             "UPDATE sessions SET revoked=1 WHERE token_hash=?1",
             params![tok_hash],
@@ -843,13 +843,13 @@ impl AuthDB {
 
     fn maybe_cleanup_sessions(&self) {
         let now = now_epoch();
-        let mut last = self.last_cleanup.lock().expect("cleanup lock");
+        let mut last = lock_unpoisoned(&self.last_cleanup);
         if now - *last < 3600.0 {
             return;
         }
         *last = now;
         drop(last);
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let _ = g.execute(
             "DELETE FROM sessions WHERE expires_at <= ?1 OR (revoked=1 AND last_seen_at <= ?2)",
             params![now, now - 86400.0],
@@ -871,7 +871,7 @@ impl AuthDB {
     ) {
         let masked = redact_detail(detail);
         let detail_json = serde_json::to_string(&masked).unwrap_or_else(|_| "{}".into());
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let _ = g.execute(
             "INSERT INTO audit_logs(at, username, role, ip, action, room, target, detail_json, ok, result)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -889,7 +889,7 @@ impl AuthDB {
     ) -> Result<Vec<Value>, String> {
         let lim = limit.clamp(1, 500);
         let off = offset.max(0);
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let mut stmt = g
             .prepare(
                 "SELECT id, at, username, role, ip, action, room, target, detail_json, ok, result
@@ -937,7 +937,7 @@ impl AuthDB {
         ok: bool,
     ) {
         // 按管理员契约：rcon_history 保留 setsvar Password 明文（audit_logs 才脱敏）
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let _ = g.execute(
             "INSERT INTO rcon_history(at, username, role, ip, room, source, command, reply, ok)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -965,7 +965,7 @@ impl AuthDB {
     ) -> Result<Vec<Value>, String> {
         let lim = limit.clamp(1, 500);
         let off = offset.max(0);
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let mut stmt = g
             .prepare(
                 "SELECT id, at, username, role, ip, room, source, command, reply, ok
@@ -1006,7 +1006,7 @@ impl AuthDB {
         let now = now_epoch();
         let clean_name = name.trim();
         let clean_steam = steam_id.trim();
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let existing: Option<(String, String)> = g
             .query_row(
                 "SELECT original_name, steam_id FROM player_profiles WHERE player_id=?1",
@@ -1042,7 +1042,7 @@ impl AuthDB {
 
     pub fn get_player_profiles(&self, pids: &[String]) -> HashMap<String, Value> {
         let mut out = HashMap::new();
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         for pid in pids {
             if let Ok(Some(v)) = g
                 .query_row(
@@ -1082,7 +1082,7 @@ impl AuthDB {
             return;
         }
         let now = now_epoch();
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let existing: Option<(String, String, String, String, i64, String, String)> = g
             .query_row(
                 "SELECT original_name, last_name, steam_id, reason, expires_at, scope, rooms_json FROM ban_records WHERE player_id=?1",
@@ -1141,7 +1141,7 @@ impl AuthDB {
     }
 
     pub fn remove_ban_records(&self, pids: &[String], rooms: Option<&[String]>) {
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         for pid in pids {
             if let Some(rm_rooms) = rooms {
                 let raw: Option<String> = g
@@ -1173,7 +1173,7 @@ impl AuthDB {
 
     pub fn get_ban_records(&self, pids: &[String]) -> HashMap<String, Value> {
         let mut out = HashMap::new();
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         for pid in pids {
             if let Ok(Some(v)) = g
                 .query_row(
@@ -1205,7 +1205,7 @@ impl AuthDB {
     }
 
     pub fn set_room_kv(&self, room: &str, key: &str, value: &str) {
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let _ = g.execute(
             "INSERT INTO room_kv(room, key, value, updated_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(room, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
@@ -1215,7 +1215,7 @@ impl AuthDB {
 
     pub fn get_room_kv_all(&self, key: &str) -> HashMap<String, String> {
         let mut out = HashMap::new();
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         if let Ok(mut stmt) = g.prepare("SELECT room, value FROM room_kv WHERE key=?1")
             && let Ok(rows) = stmt.query_map(params![key], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -1229,7 +1229,7 @@ impl AuthDB {
     }
 
     pub fn delete_room_kv(&self, room: &str, key: &str) {
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let _ = g.execute(
             "DELETE FROM room_kv WHERE room=?1 AND key=?2",
             params![room, key],
@@ -1248,7 +1248,7 @@ impl AuthDB {
         let now = now_epoch();
         let payload_json = serde_json::to_string(payload).map_err(|e| e.to_string())?;
         let summary = summarize_snapshot(scope, payload);
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         g.execute(
             "INSERT INTO config_snapshots(at, scope, room, label, created_by, auto, payload_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1290,7 +1290,7 @@ impl AuthDB {
         limit: i64,
     ) -> Result<Vec<Value>, String> {
         let lim = limit.clamp(1, 200);
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let mut stmt = g
             .prepare(
                 "SELECT id, at, scope, room, label, created_by, auto, payload_json
@@ -1326,7 +1326,7 @@ impl AuthDB {
     }
 
     pub fn get_snapshot(&self, id: i64) -> Result<Option<(String, String, Value)>, String> {
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         g.query_row(
             "SELECT scope, room, payload_json FROM config_snapshots WHERE id=?1",
             params![id],
@@ -1341,7 +1341,7 @@ impl AuthDB {
     }
 
     pub fn delete_snapshot(&self, id: i64) -> Result<bool, String> {
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let rows = g
             .execute("DELETE FROM config_snapshots WHERE id=?1", params![id])
             .map_err(|e| e.to_string())?;
@@ -1349,7 +1349,7 @@ impl AuthDB {
     }
 
     pub fn export_users_snapshot(&self) -> Result<Value, String> {
-        let g = self.conn.lock().expect("db lock");
+        let g = lock_unpoisoned(&self.conn);
         let mut stmt = g
             .prepare(
                 "SELECT username, display_name, role, pw_hash, permissions, allowed_rooms, enabled, created_at, created_by
@@ -1388,7 +1388,7 @@ impl AuthDB {
             .and_then(Value::as_array)
             .ok_or_else(|| "用户快照格式错误".to_string())?;
         let now = now_epoch();
-        let mut g = self.conn.lock().expect("db lock");
+        let mut g = lock_unpoisoned(&self.conn);
         let tx = g.transaction().map_err(|e| e.to_string())?;
         let mut restored = 0usize;
         let mut kept_names = HashSet::new();
@@ -1813,5 +1813,87 @@ mod tests {
             list[3]["summary"],
             "房名: Hanover 1-1th Arm Cav - 10vs10 · 共 2 项"
         );
+    }
+
+    #[test]
+    fn sqlite_upgrade_backup_restore_and_downgrade_format_compatibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("warno_web.db");
+        let bak_path = dir.path().join("warno_web.db.bak");
+
+        // 1) 用升级后的 rusqlite 0.44 / libsqlite3-sys 0.41 写入数据与快照
+        {
+            let db = AuthDB::open(&db_path).unwrap();
+            let _ = db
+                .create_user(CreateUserInput {
+                    username: "compat_admin".to_string(),
+                    password: "CompatPass#2026".to_string(),
+                    role: "superadmin".to_string(),
+                    display_name: "兼容测试管理员".to_string(),
+                    permissions: None,
+                    allowed_rooms: None,
+                    enabled: true,
+                    created_by: "test".to_string(),
+                })
+                .unwrap();
+            db.set_room_kv("VPS1/warno-server1", "password", "secret_before");
+            let _ = db
+                .save_snapshot(
+                    "rotation",
+                    "VPS1/warno-server1",
+                    "升级前快照",
+                    "compat_admin",
+                    false,
+                    &json!({ "maps": ["_Map_Test"] }),
+                )
+                .unwrap();
+            // 触发 WAL checkpoint 以落盘做离线一致备份
+            let conn = lock_unpoisoned(&db.conn);
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+
+        // 2) 校验 SQLite 3 标准文件头与格式版本（read/write version <= 2，可被旧版 SQLite 3.x / rusqlite 0.32 无损降级读取）
+        let header = std::fs::read(&db_path).unwrap();
+        assert!(header.len() >= 100);
+        assert_eq!(&header[..16], b"SQLite format 3\0");
+        assert!(
+            header[18] <= 2 && header[19] <= 2,
+            "SQLite 文件格式版本超标（write={}, read={}），可能破坏旧版降级兼容",
+            header[18],
+            header[19]
+        );
+
+        // 3) 备份 -> 变更 -> 恢复备份 -> 验证数据完整回滚
+        std::fs::copy(&db_path, &bak_path).unwrap();
+        {
+            let db = AuthDB::open(&db_path).unwrap();
+            db.set_room_kv("VPS1/warno-server1", "password", "mutated_after");
+            assert_eq!(
+                db.get_room_kv_all("password")
+                    .get("VPS1/warno-server1")
+                    .map(String::as_str),
+                Some("mutated_after")
+            );
+        }
+        // 清理 WAL/SHM 后恢复备份文件
+        let _ = std::fs::remove_file(dir.path().join("warno_web.db-wal"));
+        let _ = std::fs::remove_file(dir.path().join("warno_web.db-shm"));
+        std::fs::copy(&bak_path, &db_path).unwrap();
+
+        let restored = AuthDB::open(&db_path).unwrap();
+        assert_eq!(
+            restored
+                .get_room_kv_all("password")
+                .get("VPS1/warno-server1")
+                .map(String::as_str),
+            Some("secret_before")
+        );
+        let auth_u = restored
+            .authenticate("compat_admin", "CompatPass#2026")
+            .unwrap();
+        assert_eq!(auth_u.username, "compat_admin");
+        let snaps = restored.list_snapshots("", "", 10).unwrap();
+        assert_eq!(snaps.len(), 1);
     }
 }

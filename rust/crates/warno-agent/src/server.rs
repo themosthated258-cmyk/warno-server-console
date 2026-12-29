@@ -4,23 +4,25 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State as AxumState;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
+use axum::response::IntoResponse;
 use axum::routing::any;
 use chrono::{DateTime, Utc};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as HyperBuilder;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use warno_core::crypto::{
@@ -30,6 +32,10 @@ use warno_core::deck::guard_filter;
 use warno_core::eugen::{MAX_RCON_LEN, READONLY_RCON_HEADS};
 use warno_core::ini::{VALID_ROOM_RE, delete_backup, list_backups_with_diff, restore_backup};
 use warno_core::rcon::RconClient;
+use warno_core::sync_util::{
+    DEFAULT_BLOCKING_EXEC_TIMEOUT, HEAVY_BLOCKING_EXEC_TIMEOUT, lock_unpoisoned,
+    run_blocking_bounded,
+};
 
 use crate::docker::{DockerClient, read_json_log_backfill, read_log_tail_incremental};
 use crate::ops::{
@@ -46,6 +52,9 @@ use crate::telemetry::{TelemetrySnapshot, snapshot_to_json, spawn_telemetry_loop
 pub const HTTP_IDLE_TIMEOUT_S: u64 = 90;
 pub const TLS_HANDSHAKE_TIMEOUT_S: u64 = 10;
 pub const MAX_POST_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const GRACEFUL_SHUTDOWN_TIMEOUT_S: u64 = 10;
+/// POST 请求体整体读取超时（秒），防止慢速请求体长期占用连接任务。
+pub const BODY_READ_TIMEOUT_S: u64 = 15;
 pub const CONTAINER_CHECK_INTERVAL_S: u64 = 120;
 pub const RCON_POLL_INTERVAL_S: u64 = 60;
 pub const RCON_ACTIVE_INTERVAL_S: u64 = 15;
@@ -78,6 +87,9 @@ pub struct AppCtx {
     pub rev_tx: Arc<watch::Sender<u64>>,
     pub log_wakes: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     pub last_upgrade_trigger: Arc<StdMutex<Option<Instant>>>,
+    pub upgrade_log_path: Option<PathBuf>,
+    /// POST 请求体整体读取超时（默认 `BODY_READ_TIMEOUT_S`；回归测试可注入更短值）。
+    pub body_read_timeout: Duration,
 }
 
 impl AppCtx {
@@ -108,24 +120,20 @@ impl AppCtx {
             rev_tx: Arc::new(rev_tx),
             log_wakes: Arc::new(StdMutex::new(HashMap::new())),
             last_upgrade_trigger: Arc::new(StdMutex::new(None)),
+            upgrade_log_path: None,
+            body_read_timeout: Duration::from_secs(BODY_READ_TIMEOUT_S),
         }
     }
 
     pub fn room_log_wake(&self, room: &str) -> Arc<tokio::sync::Notify> {
-        let mut g = self.log_wakes.lock().expect("log_wakes lock");
+        let mut g = lock_unpoisoned(&self.log_wakes);
         g.entry(room.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
             .clone()
     }
 
     pub fn wake_room_log(&self, room: &str) {
-        if let Some(n) = self
-            .log_wakes
-            .lock()
-            .expect("log_wakes lock")
-            .get(room)
-            .cloned()
-        {
+        if let Some(n) = lock_unpoisoned(&self.log_wakes).get(room).cloned() {
             n.notify_one();
         }
     }
@@ -270,14 +278,19 @@ pub fn agent_force_upgrade_capable() -> bool {
 
 const UPGRADE_LOG_TAIL_BYTES: u64 = 128 * 1024;
 
-fn read_upgrade_log(max_lines: usize) -> Value {
+fn read_upgrade_log(override_path: Option<&Path>, max_lines: usize) -> Value {
     let max_lines = max_lines.clamp(20, 200);
-    let path = std::env::var("WARNO_UPGRADE_LOG_FILE")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/var/log/warno-upgrade.log".to_string());
-    let p = Path::new(&path);
+    let owned_path = match override_path {
+        Some(p) => p.to_path_buf(),
+        None => PathBuf::from(
+            std::env::var("WARNO_UPGRADE_LOG_FILE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/var/log/warno-upgrade.log".to_string()),
+        ),
+    };
+    let p = owned_path.as_path();
     if !p.is_file() {
         return json!({
             "ok": true,
@@ -321,22 +334,30 @@ async fn spawn_agent_upgrade_unit(force: bool) -> Result<(), String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let output = if let Some(cmd) = cmd_override {
-        tokio::process::Command::new("sh")
-            .args(["-c", &cmd])
-            .output()
-            .await
-            .map_err(|e| format!("执行升级触发命令失败: {e}"))?
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::process::Command::new("sh")
+                .args(["-c", &cmd])
+                .output(),
+        )
+        .await
+        .map_err(|_| "执行升级触发命令超时（>10秒）".to_string())?
+        .map_err(|e| format!("执行升级触发命令失败: {e}"))?
     } else {
         let unit = if force {
             "warno-upgrade-force.service"
         } else {
             "warno-upgrade.service"
         };
-        tokio::process::Command::new("systemctl")
-            .args(["start", "--no-block", unit])
-            .output()
-            .await
-            .map_err(|e| format!("执行 systemctl 失败: {e}"))?
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::process::Command::new("systemctl")
+                .args(["start", "--no-block", unit])
+                .output(),
+        )
+        .await
+        .map_err(|_| "执行 systemctl 超时（>10秒）".to_string())?
+        .map_err(|e| format!("执行 systemctl 失败: {e}"))?
     };
     if output.status.success() {
         Ok(())
@@ -401,13 +422,13 @@ async fn dispatch(AxumState(ctx): AxumState<AppCtx>, req: Request<Body>) -> Resp
         };
         if !ctx.auth_ok(&headers) {
             if drain_small_body(headers.get(header::CONTENT_LENGTH)) {
-                let _ = req.into_body().collect().await;
+                drain_before_413(req.into_body()).await;
             }
             return json_resp(401, json!({ "ok": false, "error": "token 无效" }));
         }
         if !ctx.allow_write {
             if drain_small_body(headers.get(header::CONTENT_LENGTH)) {
-                let _ = req.into_body().collect().await;
+                drain_before_413(req.into_body()).await;
             }
             return json_resp(
                 403,
@@ -423,11 +444,26 @@ async fn dispatch(AxumState(ctx): AxumState<AppCtx>, req: Request<Body>) -> Resp
             && let Ok(cl) = cl_str.trim().parse::<i64>()
             && (cl < 0 || (cl as usize) > MAX_POST_BODY_BYTES)
         {
+            // 先有限排空请求体（≤1MB、≤500ms），避免带着未读数据关闭连接触发 RST（Windows 10053），导致客户端收不到 413。
+            drain_before_413(req.into_body()).await;
             return json_resp(413, json!({ "ok": false, "error": "请求体超过 2MB 上限" }));
         }
-        let body_bytes: Bytes = match req.into_body().collect().await {
-            Ok(collected) => collected.to_bytes(),
+        // 流式限量读取：不带 Content-Length 的 chunked 请求体超限时立即中止并回 413，不会无限缓冲。
+        // 外层再包整体读超时：慢速 POST 在超时窗口内回 408 JSON，不长期占坑。
+        let body_bytes: Bytes = match tokio::time::timeout(
+            ctx.body_read_timeout,
+            Limited::new(req.into_body(), MAX_POST_BODY_BYTES).collect(),
+        )
+        .await
+        {
             Err(_) => {
+                return json_resp(408, json!({ "ok": false, "error": "请求体读取超时" }));
+            }
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(e)) if e.is::<LengthLimitError>() => {
+                return json_resp(413, json!({ "ok": false, "error": "请求体超过 2MB 上限" }));
+            }
+            Ok(Err(_)) => {
                 return json_resp(400, json!({ "ok": false, "error": "读取请求体失败" }));
             }
         };
@@ -478,8 +514,8 @@ async fn handle_health(ctx: &AppCtx) -> Response<Body> {
         );
     }
     let docker_ver = ctx.docker.version().await;
-    let sp_ok = *ctx.selfprobe_ok.lock().expect("sp lock");
-    let sp_fails = *ctx.selfprobe_fails.lock().expect("sp lock");
+    let sp_ok = *lock_unpoisoned(&ctx.selfprobe_ok);
+    let sp_fails = *lock_unpoisoned(&ctx.selfprobe_fails);
     let alerts_count = ctx.telemetry.lock().map(|t| t.alerts.len()).unwrap_or(0);
     json_resp(
         200,
@@ -615,7 +651,7 @@ async fn handle_get(
                         .header("X-Agent-Rev", cur_rev.to_string())
                         .header(header::CACHE_CONTROL, "no-store")
                         .body(Body::empty())
-                        .unwrap();
+                        .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
                 }
             }
 
@@ -767,7 +803,14 @@ async fn handle_get(
                 Err(r) => return r,
             };
             let sdir = ctx.docker.settings_dir(&name).await;
-            match op_get_variables_dir(sdir.as_deref()) {
+            let var_res = run_blocking_bounded(
+                "读取房间永久参数",
+                DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                move || op_get_variables_dir(sdir.as_deref()),
+            )
+            .await
+            .and_then(|r| r);
+            match var_res {
                 Ok(mut val) => {
                     val["container"] = json!(name);
                     val["agent"] = json!(AGENT_VERSION);
@@ -792,7 +835,7 @@ async fn handle_get(
             json_resp(200, json!({ "ok": true, "config": cfg }))
         }
         "/emptyrestart" => {
-            let enabled = *ctx.empty_restart_enabled.lock().expect("er lock");
+            let enabled = *lock_unpoisoned(&ctx.empty_restart_enabled);
             json_resp(
                 200,
                 json!({
@@ -816,16 +859,21 @@ async fn handle_get(
             let Some(dir) = ctx.docker.settings_dir(name).await else {
                 return json_resp(400, json!({ "ok": false, "error": "找不到 settings 目录" }));
             };
-            let kind = query.get("kind").map(String::as_str);
-            match list_backups_with_diff(&dir, kind) {
+            let kind = query.get("kind").map(String::from);
+            let dir_c = dir.clone();
+            let bak_res = run_blocking_bounded(
+                "读取配置备份列表",
+                DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                move || list_backups_with_diff(&dir_c, kind.as_deref()).map_err(|e| e.to_string()),
+            )
+            .await
+            .and_then(|r| r);
+            match bak_res {
                 Ok(mut val) => {
                     val["container"] = json!(name);
                     json_resp(200, val)
                 }
-                Err(e) => json_resp(
-                    500,
-                    json!({ "ok": false, "error": e.to_string(), "container": name }),
-                ),
+                Err(e) => json_resp(500, json!({ "ok": false, "error": e, "container": name })),
             }
         }
         "/upgrade-log" => {
@@ -834,7 +882,15 @@ async fn handle_get(
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .unwrap_or(80)
                 .clamp(20, 200);
-            json_resp(200, read_upgrade_log(lines))
+            let log_override = ctx.upgrade_log_path.clone();
+            let val = run_blocking_bounded(
+                "读取节点升级日志",
+                DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                move || read_upgrade_log(log_override.as_deref(), lines),
+            )
+            .await
+            .unwrap_or_else(|e| json!({ "ok": false, "error": e }));
+            json_resp(200, val)
         }
         "/" | "/index.html" => json_resp(
             200,
@@ -931,10 +987,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                 );
             }
             let prev_trigger = {
-                let mut guard = ctx
-                    .last_upgrade_trigger
-                    .lock()
-                    .expect("upgrade trigger lock");
+                let mut guard = lock_unpoisoned(&ctx.last_upgrade_trigger);
                 if let Some(last) = *guard
                     && last.elapsed().as_secs() < 60
                 {
@@ -1052,7 +1105,17 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                     results.insert(room.clone(), "找不到 settings 目录".to_string());
                     continue;
                 };
-                match op_unban_dir(&dir, &ids, actor) {
+                let dir_c = dir.clone();
+                let ids_c = ids.clone();
+                let actor_c = actor.to_string();
+                let unban_res = run_blocking_bounded(
+                    "执行单房解封写入",
+                    DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                    move || op_unban_dir(&dir_c, &ids_c, &actor_c),
+                )
+                .await
+                .and_then(|r| r);
+                match unban_res {
                     Ok(n) => {
                         results.insert(room.clone(), format!("ok（删了 {n} 条）"));
                         if let Some(st_arc) = ctx.states.read().await.get(room).cloned() {
@@ -1097,16 +1160,29 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
             for room in &rooms {
                 room_dirs.insert(room.clone(), ctx.docker.settings_dir(room).await);
             }
-            let (res, dirty_rooms) = op_ban_sync_dirs(
-                &room_dirs,
-                &add_ids,
-                &remove_ids,
-                hours,
-                merge_all,
-                &add_map,
-                now_unix_secs(),
-                actor,
-            );
+            let add_ids_c = add_ids.clone();
+            let remove_ids_c = remove_ids.clone();
+            let add_map_c = add_map.clone();
+            let actor_c = actor.to_string();
+            let now_ts = now_unix_secs();
+            let (res, dirty_rooms) = run_blocking_bounded(
+                "跨房封禁同步落盘",
+                HEAVY_BLOCKING_EXEC_TIMEOUT,
+                move || {
+                    op_ban_sync_dirs(
+                        &room_dirs,
+                        &add_ids_c,
+                        &remove_ids_c,
+                        hours,
+                        merge_all,
+                        &add_map_c,
+                        now_ts,
+                        &actor_c,
+                    )
+                },
+            )
+            .await
+            .unwrap_or_else(|e| (json!({ "ok": false, "error": e }), Vec::new()));
             for room in dirty_rooms {
                 if let Some(st_arc) = ctx.states.read().await.get(&room).cloned() {
                     st_arc.lock().await.dirty = true;
@@ -1136,7 +1212,16 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                     json!({ "ok": false, "action": "admins", "result": { "ok": false, "error": "找不到 settings 目录" } }),
                 );
             };
-            let res = op_admins_dir(&dir, &entries, actor);
+            let dir_c = dir.clone();
+            let entries_c = entries.clone();
+            let actor_c = actor.to_string();
+            let res = run_blocking_bounded(
+                "写入管理员列表",
+                DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                move || op_admins_dir(&dir_c, &entries_c, &actor_c),
+            )
+            .await
+            .unwrap_or_else(|e| json!({ "ok": false, "error": e }));
             let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
             ctx.audit.record(
                 "admins",
@@ -1161,7 +1246,17 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                 .get("confirm_drop")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let (status, res) = op_maps_dir(&dir, &maps, expect.as_deref(), confirm_drop, actor);
+            let dir_c = dir.clone();
+            let maps_c = maps.clone();
+            let expect_c = expect.clone();
+            let actor_c = actor.to_string();
+            let (status, res) = run_blocking_bounded(
+                "写入地图池配置",
+                DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                move || op_maps_dir(&dir_c, &maps_c, expect_c.as_deref(), confirm_drop, &actor_c),
+            )
+            .await
+            .unwrap_or_else(|e| (503, json!({ "ok": false, "error": e })));
             let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
             if ok && let Some(st_arc) = ctx.states.read().await.get(room).cloned() {
                 let mut st = st_arc.lock().await;
@@ -1215,8 +1310,29 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                 };
                 entries.push((k.to_string(), v));
             }
-            let exp_sha = body.get("expected_sha256").and_then(Value::as_str);
-            let (status, res) = op_set_variables_dir(room, &dir, &entries, exp_sha, actor);
+            let exp_sha_owned = body
+                .get("expected_sha256")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let room_c = room.to_string();
+            let dir_c = dir.clone();
+            let entries_c = entries.clone();
+            let actor_c = actor.to_string();
+            let (status, res) = run_blocking_bounded(
+                "写入房间永久参数",
+                DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                move || {
+                    op_set_variables_dir(
+                        &room_c,
+                        &dir_c,
+                        &entries_c,
+                        exp_sha_owned.as_deref(),
+                        &actor_c,
+                    )
+                },
+            )
+            .await
+            .unwrap_or_else(|e| (503, json!({ "ok": false, "error": e })));
             if status == 200 {
                 if let Some(st_arc) = ctx.states.read().await.get(room).cloned() {
                     let mut st = st_arc.lock().await;
@@ -1333,7 +1449,14 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
             let Some(dir) = ctx.docker.settings_dir(room).await else {
                 return json_resp(400, json!({ "ok": false, "error": "找不到 settings 目录" }));
             };
-            let res = op_bans_dir(&dir);
+            let dir_c = dir.clone();
+            let res = run_blocking_bounded(
+                "读取房间封禁列表",
+                DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                move || op_bans_dir(&dir_c),
+            )
+            .await
+            .unwrap_or_else(|e| json!({ "ok": false, "error": e }));
             let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
             json_resp(if ok { 200 } else { 400 }, res)
         }
@@ -1435,7 +1558,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                     json!({ "ok": false, "error": format!("保存 empty_restart.json 失败: {e}") }),
                 );
             }
-            *ctx.empty_restart_enabled.lock().expect("er lock") = enabled;
+            *lock_unpoisoned(&ctx.empty_restart_enabled) = enabled;
             ctx.audit
                 .record("emptyrestart", json!({ "from": who, "enabled": enabled }));
             json_resp(
@@ -1473,7 +1596,17 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
             let Some(dir) = ctx.docker.settings_dir(room).await else {
                 return json_resp(400, json!({ "ok": false, "error": "找不到 settings 目录" }));
             };
-            match restore_backup(&dir, file, actor) {
+            let dir_c = dir.clone();
+            let file_c = file.to_string();
+            let actor_c = actor.to_string();
+            let restore_res = run_blocking_bounded(
+                "恢复历史配置备份",
+                DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                move || restore_backup(&dir_c, &file_c, &actor_c).map_err(|e| e.to_string()),
+            )
+            .await
+            .and_then(|r| r);
+            match restore_res {
                 Ok(res) => {
                     if let Some(st_arc) = ctx.states.read().await.get(room).cloned() {
                         st_arc.lock().await.dirty = true;
@@ -1484,8 +1617,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                     );
                     json_resp(200, res)
                 }
-                Err(e) => {
-                    let err = e.to_string();
+                Err(err) => {
                     ctx.audit.record(
                         "backup_restore",
                         json!({ "from": who, "actor": actor, "room": room, "file": file, "ok": false, "error": err }),
@@ -1520,19 +1652,29 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
             let Some(dir) = ctx.docker.settings_dir(room).await else {
                 return json_resp(400, json!({ "ok": false, "error": "找不到 settings 目录" }));
             };
-            let mut deleted: Vec<String> = Vec::new();
-            let mut errors: Vec<Value> = Vec::new();
-            for f in targets {
-                match delete_backup(&dir, &f) {
-                    Ok(true) => deleted.push(f),
-                    Ok(false) => {
-                        errors.push(json!({ "file": f, "error": "备份不存在" }));
+            let dir_c = dir.clone();
+            let (deleted, errors) = run_blocking_bounded(
+                "删除历史配置备份",
+                DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                move || {
+                    let mut deleted: Vec<String> = Vec::new();
+                    let mut errors: Vec<Value> = Vec::new();
+                    for f in targets {
+                        match delete_backup(&dir_c, &f) {
+                            Ok(true) => deleted.push(f),
+                            Ok(false) => {
+                                errors.push(json!({ "file": f, "error": "备份不存在" }));
+                            }
+                            Err(e) => {
+                                errors.push(json!({ "file": f, "error": e.to_string() }));
+                            }
+                        }
                     }
-                    Err(e) => {
-                        errors.push(json!({ "file": f, "error": e.to_string() }));
-                    }
-                }
-            }
+                    (deleted, errors)
+                },
+            )
+            .await
+            .unwrap_or_else(|e| (Vec::new(), vec![json!({ "file": "*", "error": e })]));
             ctx.audit.record(
                 "backup_delete",
                 json!({ "from": who, "actor": actor, "room": room, "deleted": deleted, "errors": errors }),
@@ -1583,15 +1725,14 @@ pub fn load_or_generate_tls(
     let der = pem_cert_to_der(&cert_pem).map_err(|e| e.to_string())?;
     let fp = cert_der_sha256_fingerprint(&der);
 
-    let cert_file = fs::File::open(&cp).map_err(|e| format!("打开证书失败: {e}"))?;
-    let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+    use rustls::pki_types::pem::PemObject;
+    let certs = rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("解析证书链失败: {e}"))?;
 
-    let key_file = fs::File::open(&kp).map_err(|e| format!("打开私钥失败: {e}"))?;
-    let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
-        .map_err(|e| format!("解析私钥失败: {e}"))?
-        .ok_or_else(|| "私钥文件中未找到有效私钥".to_string())?;
+    let key_bytes = fs::read(&kp).map_err(|e| format!("打开私钥失败: {e}"))?;
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_bytes)
+        .map_err(|e| format!("解析私钥失败: {e}"))?;
 
     #[allow(deprecated)]
     let mut config = rustls::ServerConfig::builder()
@@ -1687,7 +1828,7 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
                     }
                 }
                 let need_restart = {
-                    let enabled = *ctx_r.empty_restart_enabled.lock().expect("er lock");
+                    let enabled = *lock_unpoisoned(&ctx_r.empty_restart_enabled);
                     let mut st = st_r.lock().await;
                     let up = now_epoch_f64() - st.started_at;
                     should_empty_restart(&mut st, enabled, now_epoch_f64(), Some(up))
@@ -1731,9 +1872,31 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
         let mut last_container_check = Instant::now();
         loop {
             let mut got_new = false;
-            if let Some(ref p) = log_path
-                && let Some((lines, _rotated)) =
-                    read_log_tail_incremental(p, &mut offset, &mut last_id)
+            let tail_batch = if let Some(ref p) = log_path {
+                let p_c = p.clone();
+                let mut off_c = offset;
+                let mut id_c = last_id;
+                match run_blocking_bounded(
+                    "增量读取容器日志",
+                    DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                    move || {
+                        let res = read_log_tail_incremental(&p_c, &mut off_c, &mut id_c);
+                        (res, off_c, id_c)
+                    },
+                )
+                .await
+                {
+                    Ok((res, new_off, new_id)) => {
+                        offset = new_off;
+                        last_id = new_id;
+                        res
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            if let Some((lines, _rotated)) = tail_batch
                 && !lines.is_empty()
             {
                 got_new = true;
@@ -1880,6 +2043,51 @@ pub fn spawn_mem_monitor(ctx: AppCtx) {
     });
 }
 
+/// 等待 watch 停止标志变为 true（发送端被丢弃也视为停止）。
+/// 返回类型固定为 `()`，避免 `watch::Ref`（内含非 Send 的读锁守卫）跨 await 存活导致 spawned 任务不 Send。
+async fn wait_shutdown_flag(sd: &mut watch::Receiver<bool>) {
+    loop {
+        if *sd.borrow() {
+            return;
+        }
+        if sd.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// 拒绝超大请求体前有限排空（最多 1MB、最多 500ms），让 413 响应能干净送达而不是被 RST（Windows 10053）吞掉。
+/// 丢弃量与时延均有硬上限，不会为攻击者无限缓冲或无限等待。
+async fn drain_before_413(body: Body) {
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        Limited::new(body, 1024 * 1024).collect(),
+    )
+    .await;
+}
+
+/// 等待 watch 停止标志变为 true
+/// 在途连接计数守卫：连接任务结束时递减，归零时唤醒优雅退出等待者。
+struct ConnGuard {
+    active: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl ConnGuard {
+    fn new(active: Arc<AtomicUsize>, notify: Arc<Notify>) -> Self {
+        active.fetch_add(1, Ordering::SeqCst);
+        Self { active, notify }
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
 /// 监听主循环（每连接独立 task + 10s TLS 握手超时 + 优雅退出）。
 pub async fn run_http_server(
     ctx: AppCtx,
@@ -1887,6 +2095,20 @@ pub async fn run_http_server(
     port: u16,
     tls: Option<(Arc<rustls::ServerConfig>, String)>,
 ) -> Result<(), i32> {
+    run_http_server_with_shutdown(ctx, bind, port, tls, wait_shutdown_signal()).await
+}
+
+/// 与 `run_http_server` 相同，但由调用方注入停止信号 future（供故障注入 / 优雅退出集成测试使用）。
+pub async fn run_http_server_with_shutdown<F>(
+    ctx: AppCtx,
+    bind: &str,
+    port: u16,
+    tls: Option<(Arc<rustls::ServerConfig>, String)>,
+    shutdown: F,
+) -> Result<(), i32>
+where
+    F: std::future::Future<Output = ()>,
+{
     let addr: SocketAddr = format!("{bind}:{port}").parse().unwrap_or_else(|_| {
         eprintln!("[agent] 无效监听地址: {bind}:{port}");
         std::process::exit(2);
@@ -1925,11 +2147,14 @@ pub async fn run_http_server(
     );
     spawn_mem_monitor(ctx);
 
-    let mut shutdown = std::pin::pin!(wait_shutdown_signal());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let drain_notify = Arc::new(Notify::new());
+    let mut shutdown = std::pin::pin!(shutdown);
     loop {
         tokio::select! {
             _ = &mut shutdown => {
-                println!("[agent] 收到停止信号，优雅退出。");
+                println!("[agent] 收到停止信号：停止接收新连接，等待在途请求结束…");
                 break;
             }
             accepted = listener.accept() => {
@@ -1937,7 +2162,10 @@ pub async fn run_http_server(
                 let _ = tcp.set_nodelay(true);
                 let svc = router.clone();
                 let acc = acceptor.clone();
+                let conn_guard = ConnGuard::new(active_conns.clone(), drain_notify.clone());
+                let mut conn_sd = shutdown_rx.clone();
                 tokio::spawn(async move {
+                    let _conn_guard = conn_guard;
                     let hyper_svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
                         let router = svc.clone();
                         async move {
@@ -1947,30 +2175,62 @@ pub async fn run_http_server(
                     });
                     if let Some(tls_acc) = acc {
                         // TLS 握手在每连接独立任务内进行并严格限时 10s（防半开扫描卡死 accept）
-                        let Ok(Ok(tls_stream)) = tokio::time::timeout(
-                            Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_S),
-                            tls_acc.accept(tcp),
-                        )
-                        .await else {
-                            return;
+                        let handshake = tokio::select! {
+                            r = tokio::time::timeout(
+                                Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_S),
+                                tls_acc.accept(tcp),
+                            ) => r,
+                            _ = wait_shutdown_flag(&mut conn_sd) => return,
                         };
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(HTTP_IDLE_TIMEOUT_S),
-                            HyperBuilder::new(TokioExecutor::new())
-                                .serve_connection(TokioIo::new(tls_stream), hyper_svc),
-                        )
-                        .await;
+                        let Ok(Ok(tls_stream)) = handshake else { return };
+                        let builder = HyperBuilder::new(TokioExecutor::new());
+                        let conn = builder.serve_connection(TokioIo::new(tls_stream), hyper_svc);
+                        tokio::pin!(conn);
+                        tokio::select! {
+                            _ = tokio::time::timeout(Duration::from_secs(HTTP_IDLE_TIMEOUT_S), conn.as_mut()) => {}
+                            _ = wait_shutdown_flag(&mut conn_sd) => {
+                                // 不再接受该连接上的新请求：已开始的请求写完响应后连接正常关闭
+                                conn.as_mut().graceful_shutdown();
+                                let _ = tokio::time::timeout(Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_S), conn.as_mut()).await;
+                            }
+                        }
                     } else {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(HTTP_IDLE_TIMEOUT_S),
-                            HyperBuilder::new(TokioExecutor::new())
-                                .serve_connection(TokioIo::new(tcp), hyper_svc),
-                        )
-                        .await;
+                        let builder = HyperBuilder::new(TokioExecutor::new());
+                        let conn = builder.serve_connection(TokioIo::new(tcp), hyper_svc);
+                        tokio::pin!(conn);
+                        tokio::select! {
+                            _ = tokio::time::timeout(Duration::from_secs(HTTP_IDLE_TIMEOUT_S), conn.as_mut()) => {}
+                            _ = wait_shutdown_flag(&mut conn_sd) => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = tokio::time::timeout(Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_S), conn.as_mut()).await;
+                            }
+                        }
                     }
                 });
             }
         }
+    }
+    // 通知所有在途 keep-alive 连接退出；已跳出 accept 循环不再接收新连接
+    let _ = shutdown_tx.send(true);
+    drop(listener);
+    let drain = async {
+        loop {
+            let notified = drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if active_conns.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_S), drain).await {
+        Ok(()) => println!("[agent] 在途连接已全部排空，安全退出。"),
+        Err(_) => eprintln!(
+            "[agent] 等待在途连接超时（{}s），仍有 {} 个连接未结束，强制退出。",
+            GRACEFUL_SHUTDOWN_TIMEOUT_S,
+            active_conns.load(Ordering::SeqCst)
+        ),
     }
     Ok(())
 }
@@ -1979,10 +2239,16 @@ async fn wait_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).expect("sigterm handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
     }
     #[cfg(not(unix))]
@@ -2007,11 +2273,15 @@ async fn apply_initial_log_backfill(
     {
         let p_clone = p.to_path_buf();
         let sa_clone = started_at.map(ToString::to_string);
-        tokio::task::spawn_blocking(move || {
-            let lines = read_json_log_backfill(&p_clone, sa_clone.as_deref(), tail);
-            let off = fs::metadata(&p_clone).map(|m| m.len()).unwrap_or(0);
-            (lines, off)
-        })
+        run_blocking_bounded(
+            "回扫容器历史日志",
+            HEAVY_BLOCKING_EXEC_TIMEOUT,
+            move || {
+                let lines = read_json_log_backfill(&p_clone, sa_clone.as_deref(), tail);
+                let off = fs::metadata(&p_clone).map(|m| m.len()).unwrap_or(0);
+                (lines, off)
+            },
+        )
         .await
         .ok()
     } else {
@@ -2329,17 +2599,14 @@ mod tests {
 
     #[tokio::test]
     async fn upgrade_log_requires_auth_and_reads_temp_log_file() {
-        let (ctx, dir) = test_ctx(false, "tok123");
+        let (mut ctx, dir) = test_ctx(false, "tok123");
         let log_path = dir.path().join("warno-upgrade.log");
         let content = (1..=100)
             .map(|i| format!("upgrade-line-{i}"))
             .collect::<Vec<_>>()
             .join("\n");
         fs::write(&log_path, &content).unwrap();
-        // SAFETY: 环境变量仅由本测试读写，并在测试结束前恢复。
-        unsafe {
-            std::env::set_var("WARNO_UPGRADE_LOG_FILE", &log_path);
-        }
+        ctx.upgrade_log_path = Some(log_path);
         let router = build_router(ctx);
 
         let (s, _) = call(
@@ -2366,10 +2633,5 @@ mod tests {
         assert_eq!(v["byte_len"], content.len() as u64);
         assert_eq!(v["lines"][0], "upgrade-line-81");
         assert_eq!(v["lines"][19], "upgrade-line-100");
-
-        // SAFETY: 恢复环境变量，避免影响同进程其他测试。
-        unsafe {
-            std::env::remove_var("WARNO_UPGRADE_LOG_FILE");
-        }
     }
 }

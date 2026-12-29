@@ -15,6 +15,7 @@ use warno_core::ini::{
     render_maps_text, sha256_hex, validate_variable_entries, write_text_atomic,
 };
 use warno_core::models::{BannedUnit, GuardEntry};
+use warno_core::sync_util::{lock_unpoisoned, read_unpoisoned, write_unpoisoned};
 
 use crate::state::{RoomState, SharedStates, now_epoch_f64, utc_now_iso};
 
@@ -75,7 +76,7 @@ impl MetaStore {
             .and_then(|m| m.modified().ok());
 
         if !force {
-            let guard = self.inner.read().expect("meta read lock");
+            let guard = read_unpoisoned(&self.inner);
             if guard.loaded
                 && guard.div_mtime == cur_div_mtime
                 && guard.names_mtime == cur_names_mtime
@@ -86,7 +87,7 @@ impl MetaStore {
 
         let div_res = Self::read_u32_map::<DivisionMeta>(&div_path);
         let names_res = Self::read_u32_map::<String>(&names_path);
-        let mut guard = self.inner.write().expect("meta write lock");
+        let mut guard = write_unpoisoned(&self.inner);
         match div_res {
             Ok((m, mt)) => {
                 guard.div_meta = m;
@@ -114,17 +115,17 @@ impl MetaStore {
     }
 
     pub fn meta_ok(&self) -> bool {
-        let g = self.inner.read().expect("meta read lock");
+        let g = read_unpoisoned(&self.inner);
         !g.div_meta.is_empty() && !g.unit_names.is_empty()
     }
 
     pub fn snapshot_maps(&self) -> (HashMap<u32, DivisionMeta>, HashMap<u32, String>) {
-        let g = self.inner.read().expect("meta read lock");
+        let g = read_unpoisoned(&self.inner);
         (g.div_meta.clone(), g.unit_names.clone())
     }
 
     pub fn unit_names_snapshot(&self) -> HashMap<u32, String> {
-        let g = self.inner.read().expect("meta read lock");
+        let g = read_unpoisoned(&self.inner);
         g.unit_names.clone()
     }
 
@@ -213,7 +214,7 @@ impl AuditLogger {
         }
         let line = Value::Object(obj).to_string();
         println!("[audit] {line}");
-        let _guard = self.lock.lock().expect("audit lock");
+        let _guard = lock_unpoisoned(&self.lock);
         if let Ok(mut f) = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -850,10 +851,10 @@ pub fn op_ban_sync_dirs(
         total_bans = merged.len();
         let payload = render_ban_file(&merged);
         for room in per_room.keys() {
-            let dir = room_dirs
-                .get(room)
-                .and_then(|o| o.as_ref())
-                .expect("dir exists");
+            let Some(dir) = room_dirs.get(room).and_then(|o| o.as_ref()) else {
+                results.insert(room.clone(), "未找到房间配置目录".to_string());
+                continue;
+            };
             let path = dir.join("banned_clients.ini");
             if let Err(e) = backup_with_meta(&path, 20, actor, "全服封禁同步") {
                 results.insert(room.clone(), format!("备份 banned_clients.ini 失败: {e}"));
@@ -894,10 +895,10 @@ pub fn op_ban_sync_dirs(
                 cur.shift_remove(pid);
             }
             seen.extend(cur.keys().cloned());
-            let dir = room_dirs
-                .get(&room)
-                .and_then(|o| o.as_ref())
-                .expect("dir exists");
+            let Some(dir) = room_dirs.get(&room).and_then(|o| o.as_ref()) else {
+                results.insert(room, "未找到房间配置目录".to_string());
+                continue;
+            };
             let path = dir.join("banned_clients.ini");
             if let Err(e) = backup_with_meta(&path, 20, actor, "全服封禁同步") {
                 results.insert(room, format!("备份 banned_clients.ini 失败: {e}"));

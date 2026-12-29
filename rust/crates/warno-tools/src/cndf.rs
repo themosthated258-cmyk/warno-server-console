@@ -1,6 +1,6 @@
 //! Eugen `EUG0/CNDF` 编译块与贴图集 (`TextureSmall.atlas`) 解析器（纯 Rust `ruzstd` 解压）。
 
-use ruzstd::FrameDecoder;
+use ruzstd::decoding::FrameDecoder;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
@@ -509,4 +509,21 @@ pub fn parse_atlas_bytes(data: &[u8], revision: u32) -> Result<Vec<AtlasSprite>,
         });
     }
     Ok(sprites)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ruzstd_09_decompresses_valid_frame_and_rejects_corrupt_input() {
+        // 标准 RFC 8878 Zstd 帧：magic + FHD(0x20, single-segment 1B FCS) + FCS(11) + raw last block(11B) + "WARNO-CNDF!"
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, 11, (11 << 3) | 1, 0x00, 0x00];
+        frame.extend_from_slice(b"WARNO-CNDF!");
+        let out = zstd_decompress_exact(&frame, 11).expect("ruzstd 0.9 解压合法帧失败");
+        assert_eq!(out, b"WARNO-CNDF!");
+
+        assert!(zstd_decompress_exact(b"bad-magic", 4).is_err());
+        assert!(zstd_decompress_exact(&frame[..6], 11).is_err());
+    }
 }

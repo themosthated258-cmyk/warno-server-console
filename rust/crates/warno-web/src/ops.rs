@@ -13,6 +13,7 @@ use warno_core::eugen::{
     check_eugen_hard_limit, check_variable_conflicts, is_known_server_var, validate_rcon_command,
 };
 use warno_core::ini::{VALID_ID_RE, clamp_ban_ts, clean_ban_entries};
+use warno_core::sync_util::read_unpoisoned;
 
 use crate::agent_client::{AgentClient, AgentError};
 use crate::db::{AuthDB, AuthUser, now_epoch};
@@ -1299,7 +1300,7 @@ impl OpsBridge {
         let (canon, bare, cli) = self.resolve(room)?;
         // 校验 id/name 是否与 unit_names 匹配
         let banned_ids: HashSet<u32> = {
-            let eng = self.deck_engine.read().expect("eng read");
+            let eng = read_unpoisoned(&self.deck_engine);
             let mut ids = HashSet::new();
             for item in banned {
                 let id = item
@@ -1347,7 +1348,7 @@ impl OpsBridge {
             && let Some(players) = st.get("online_players").and_then(Value::as_array)
         {
             let actions: Vec<(String, String, String)> = {
-                let eng = self.deck_engine.read().expect("eng read");
+                let eng = read_unpoisoned(&self.deck_engine);
                 let mut out = Vec::new();
                 for p in players {
                     let Some(pid) = p.get("id").and_then(Value::as_str) else {
@@ -1829,7 +1830,7 @@ impl OpsBridge {
                     .collect()
             })
             .unwrap_or_default();
-        let eng = self.deck_engine.read().expect("eng read");
+        let eng = read_unpoisoned(&self.deck_engine);
         let (dec, catalog) = if code.is_empty() {
             (
                 json!({ "ok": false, "error": "该玩家暂无卡组数据" }),

@@ -16,6 +16,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
 use warno_core::crypto::{cert_der_sha256_fingerprint, normalize_fingerprint, verify_fingerprint};
+use warno_core::sync_util::lock_unpoisoned;
 
 pub const DEFAULT_AGENT_TIMEOUT_S: u64 = 6;
 pub const MAX_FEED_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
@@ -210,7 +211,7 @@ impl AgentClient {
     }
 
     fn pop_pooled_sender(&self) -> Option<http1::SendRequest<Full<Bytes>>> {
-        let mut guard = self.pool.lock().expect("agent pool lock");
+        let mut guard = lock_unpoisoned(&self.pool);
         let now = Instant::now();
         let ttl = Duration::from_secs(POOL_IDLE_TTL_S);
         while let Some(item) = guard.pop() {
@@ -225,7 +226,7 @@ impl AgentClient {
         if sender.is_closed() {
             return;
         }
-        let mut guard = self.pool.lock().expect("agent pool lock");
+        let mut guard = lock_unpoisoned(&self.pool);
         let now = Instant::now();
         let ttl = Duration::from_secs(POOL_IDLE_TTL_S);
         guard.retain(|item| now.duration_since(item.used_at) < ttl && !item.sender.is_closed());
@@ -251,7 +252,7 @@ impl AgentClient {
             })?;
             let clean_host = self.host.trim_start_matches('[').trim_end_matches(']');
             let sname = ServerName::try_from(clean_host.to_string())
-                .unwrap_or_else(|_| ServerName::try_from("warno-agent".to_string()).expect("dns"));
+                .map_err(|_| AgentError::transport(format!("无效的 TLS 主机名: {clean_host}")))?;
             let tls_stream = tokio::time::timeout(self.timeout, connector.connect(sname, tcp))
                 .await
                 .map_err(|_| AgentError::transport("TLS 握手超时"))?

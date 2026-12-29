@@ -18,8 +18,8 @@ fn collect(root: &Path, cur: &Path, out: &mut Vec<String>) {
     }
 }
 
-fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let static_dir = manifest_dir
         .join("../../../web/static")
         .canonicalize()
@@ -32,7 +32,7 @@ fn main() {
         files.sort();
     }
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let mut code = String::from(
         "pub fn embedded_static_file(rel: &str) -> Option<&'static [u8]> {\n    match rel {\n",
     );
@@ -44,5 +44,6 @@ fn main() {
         ));
     }
     code.push_str("        _ => None,\n    }\n}\n");
-    fs::write(out_dir.join("embedded_static.rs"), code).expect("write embedded_static.rs");
+    fs::write(out_dir.join("embedded_static.rs"), code)?;
+    Ok(())
 }

@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 use warno_core::deck::DeckEngine;
+use warno_core::sync_util::{read_unpoisoned, write_unpoisoned};
 
 use crate::agent_client::{AgentClient, DEFAULT_AGENT_TIMEOUT_S, StatesPollResult};
 use crate::db::{AuthDB, now_epoch, room_in_scope};
@@ -522,7 +523,7 @@ impl Store {
 
     pub fn load_persisted_passwords(&self, db: &AuthDB) {
         let saved = db.get_room_kv_all("Password");
-        let mut g = self.inner.write().expect("store write");
+        let mut g = write_unpoisoned(&self.inner);
         for (k, v) in saved {
             if !v.is_empty() {
                 g.room_passwords.insert(k, v);
@@ -531,16 +532,16 @@ impl Store {
     }
 
     pub fn current_seq(&self) -> u64 {
-        self.inner.read().expect("store read").seq
+        read_unpoisoned(&self.inner).seq
     }
 
     pub fn data_version(&self) -> String {
-        self.inner.read().expect("store read").data_version.clone()
+        read_unpoisoned(&self.inner).data_version.clone()
     }
 
     pub fn set_data_version(&self, ver: String) {
         {
-            let mut g = self.inner.write().expect("store write");
+            let mut g = write_unpoisoned(&self.inner);
             g.data_version = ver.clone();
             g.updated_at = now_epoch();
         }
@@ -555,11 +556,7 @@ impl Store {
     }
 
     pub fn has_site(&self, seg: &str) -> bool {
-        self.inner
-            .read()
-            .expect("store read")
-            .sites
-            .contains_key(seg)
+        read_unpoisoned(&self.inner).sites.contains_key(seg)
     }
 
     pub fn poke_room(&self, room: &str) {
@@ -569,12 +566,7 @@ impl Store {
             n.notify_one();
             return;
         }
-        if let Some((site, _)) = self
-            .inner
-            .read()
-            .expect("store read")
-            .bare_clients
-            .get(room)
+        if let Some((site, _)) = read_unpoisoned(&self.inner).bare_clients.get(room)
             && let Some(n) = self.site_pokes.get(site)
         {
             n.notify_one();
@@ -582,7 +574,7 @@ impl Store {
     }
 
     pub fn resolve_room_client(&self, room: &str) -> Option<(String, String, AgentClient)> {
-        let g = self.inner.read().expect("store read");
+        let g = read_unpoisoned(&self.inner);
         if let Some((site, bare, cli)) = g.room_clients.get(room) {
             return Some((format!("{site}/{bare}"), bare.clone(), cli.clone()));
         }
@@ -598,7 +590,7 @@ impl Store {
     }
 
     pub fn all_canonical_rooms(&self) -> Vec<String> {
-        let g = self.inner.read().expect("store read");
+        let g = read_unpoisoned(&self.inner);
         let mut out: Vec<String> = g.room_clients.keys().cloned().collect();
         out.sort();
         out
@@ -611,7 +603,7 @@ impl Store {
             .unwrap_or_else(|| room.to_string());
         let mut changed = false;
         {
-            let mut g = self.inner.write().expect("store write");
+            let mut g = write_unpoisoned(&self.inner);
             let prev = g
                 .room_passwords
                 .get(&canonical)
@@ -659,7 +651,7 @@ impl Store {
     }
 
     pub fn room_passwords_for(&self, allowed_rooms: Option<&[String]>) -> Map<String, Value> {
-        let g = self.inner.read().expect("store read");
+        let g = read_unpoisoned(&self.inner);
         let mut out = Map::new();
         for (k, v) in &g.room_passwords {
             if let Some(allowed) = allowed_rooms
@@ -674,7 +666,7 @@ impl Store {
 
     pub fn push_event(&self, mut ev: Value) -> u64 {
         let seq = {
-            let mut g = self.inner.write().expect("store write");
+            let mut g = write_unpoisoned(&self.inner);
             g.seq += 1;
             let seq = g.seq;
             if let Value::Object(ref mut m) = ev {
@@ -695,7 +687,7 @@ impl Store {
 
     pub fn apply_site_failure(&self, site_id: &str, err: String) {
         let status_changed = {
-            let mut g = self.inner.write().expect("store write");
+            let mut g = write_unpoisoned(&self.inner);
             let entry = g.sites.entry(site_id.to_string()).or_default();
             entry.site_id = site_id.to_string();
             let was_ok = entry.ok;
@@ -730,7 +722,7 @@ impl Store {
         let now = now_epoch();
 
         {
-            let mut g = self.inner.write().expect("store write");
+            let mut g = write_unpoisoned(&self.inner);
             let prev_ok = g.sites.get(site_id).is_some_and(|s| s.ok);
             let prev_rooms = g
                 .sites
@@ -921,8 +913,9 @@ impl Store {
             g.bare_conflict.clear();
             for (b, list) in bare_seen {
                 if list.len() == 1 {
-                    let (s, c) = list.into_iter().next().expect("len 1");
-                    g.bare_clients.insert(b, (s, c));
+                    if let Some((s, c)) = list.into_iter().next() {
+                        g.bare_clients.insert(b, (s, c));
+                    }
                 } else {
                     g.bare_conflict.insert(b);
                 }
@@ -971,7 +964,7 @@ impl Store {
     }
 
     pub fn snapshot_for(&self, allowed_rooms: Option<&[String]>) -> Value {
-        let g = self.inner.read().expect("store read");
+        let g = read_unpoisoned(&self.inner);
         let mut sites_out = Map::new();
         let mut status_out = Map::new();
         for (sid, s) in &g.sites {
@@ -1020,7 +1013,7 @@ impl Store {
         allowed_rooms: Option<&[String]>,
         can_rcon: bool,
     ) -> (Vec<Value>, bool, u64) {
-        let g = self.inner.read().expect("store read");
+        let g = read_unpoisoned(&self.inner);
         let locked_seq = g.seq;
         if since > locked_seq {
             return (Vec::new(), false, locked_seq);
@@ -1058,12 +1051,12 @@ impl Store {
 
     pub fn room_guard_entry(&self, canon_room: &str) -> Option<Value> {
         let (site, bare) = canon_room.split_once('/')?;
-        let g = self.inner.read().expect("store read");
+        let g = read_unpoisoned(&self.inner);
         g.sites.get(site)?.deckguard_config.get(bare).cloned()
     }
 
     pub fn apply_site_telemetry(&self, site_id: &str, telemetry: Value) {
-        let mut g = self.inner.write().expect("store write");
+        let mut g = write_unpoisoned(&self.inner);
         if let Some(site) = g.sites.get_mut(site_id) {
             site.telemetry = Some(telemetry);
         }
@@ -1090,7 +1083,7 @@ impl Store {
     }
 
     pub fn sites_telemetry_json(&self) -> Value {
-        let g = self.inner.read().expect("store read");
+        let g = read_unpoisoned(&self.inner);
         let mut sites = Map::new();
         for (sid, s) in &g.sites {
             sites.insert(
@@ -1107,7 +1100,7 @@ impl Store {
     }
 
     pub fn occupancy_counts(&self) -> (i64, i64, i64) {
-        let g = self.inner.read().expect("store read");
+        let g = read_unpoisoned(&self.inner);
         let mut online = 0i64;
         let mut active_rooms = 0i64;
         let mut total_rooms = 0i64;
@@ -1229,8 +1222,9 @@ impl Store {
                 "online_count": 2
             }),
         );
-        let dummy_client =
-            AgentClient::new("http://127.0.0.1:27960", "", "", 2).expect("dummy client");
+        let Ok(dummy_client) = AgentClient::new("http://127.0.0.1:27960", "", "", 2) else {
+            return;
+        };
         self.apply_site_success(
             "VPS1-DEMO",
             &dummy_client,
@@ -1480,7 +1474,7 @@ pub fn spawn_site_pollers(
                             rev,
                         }) => {
                             last_rev = rev;
-                            let eng_guard = eng_c.read().expect("eng read");
+                            let eng_guard = read_unpoisoned(&eng_c);
                             if let Some(ref st_db) = stats_c {
                                 ingest_rooms_into_stats(
                                     &site.site_id,

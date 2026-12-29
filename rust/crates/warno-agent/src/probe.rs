@@ -1,6 +1,5 @@
 //! 独立只读体检探针（对齐 `agent/probe_docker.py`，零写副作用）。
 
-use regex::Regex;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -10,6 +9,7 @@ use tokio::process::Command;
 use warno_core::eugen::{MAX_BAN_TS, check_eugen_hard_limit};
 use warno_core::ini::{parse_variables_entries, unquote_variable_value};
 use warno_core::rcon::RconClient;
+use warno_core::sync_util::StaticRegex;
 
 use crate::docker::{DockerClient, parse_rcon_from_inspect, select_settings_dir_from_mounts};
 use crate::ops::{read_maps_from_dir, read_variables_from_dir, resolve_maps_file};
@@ -29,10 +29,10 @@ pub struct UfwStatus {
 }
 
 pub fn parse_ufw_status(text: &str) -> UfwStatus {
-    static ACTIVE_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)Status:\s*active\b").unwrap());
-    static ALLOW_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^(\S+)(?:\s+\(v6\))?\s+ALLOW\b").unwrap());
+    static ACTIVE_RE: LazyLock<StaticRegex> =
+        LazyLock::new(|| StaticRegex::new(r"(?i)Status:\s*active\b"));
+    static ALLOW_RE: LazyLock<StaticRegex> =
+        LazyLock::new(|| StaticRegex::new(r"(?i)^(\S+)(?:\s+\(v6\))?\s+ALLOW\b"));
 
     let active = ACTIVE_RE.is_match(text);
     let mut default_deny = true;

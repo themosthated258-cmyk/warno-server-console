@@ -1,7 +1,6 @@
 //! Docker 交互层：Linux 优先直连 `/var/run/docker.sock` 并缓存容器 inspect，保留 `docker` CLI 兜底。
 
 use indexmap::IndexMap;
-use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -10,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::process::Command;
+use warno_core::sync_util::{StaticRegex, lock_unpoisoned};
 
 use crate::state::iso_to_epoch;
 
@@ -81,7 +81,7 @@ impl DockerClient {
     }
 
     pub fn invalidate(&self, container: &str) {
-        let mut g = self.cache.lock().expect("docker cache lock");
+        let mut g = lock_unpoisoned(&self.cache);
         g.remove(container);
     }
 
@@ -236,7 +236,7 @@ impl DockerClient {
 
     async fn inspect_cached(&self, container: &str, use_cache: bool) -> Option<Arc<Value>> {
         if use_cache {
-            let g = self.cache.lock().expect("docker cache lock");
+            let g = lock_unpoisoned(&self.cache);
             if let Some(entry) = g.get(container)
                 && entry.cached_at.elapsed() < INSPECT_CACHE_TTL
             {
@@ -254,7 +254,7 @@ impl DockerClient {
         {
             let telemetry = extract_telemetry_meta(&val);
             let arc = Arc::new(val);
-            self.cache.lock().expect("docker cache lock").insert(
+            lock_unpoisoned(&self.cache).insert(
                 container.to_string(),
                 CachedInspect {
                     value: arc.clone(),
@@ -283,7 +283,7 @@ impl DockerClient {
         };
         let telemetry = extract_telemetry_meta(&val);
         let arc = Arc::new(val);
-        self.cache.lock().expect("docker cache lock").insert(
+        lock_unpoisoned(&self.cache).insert(
             container.to_string(),
             CachedInspect {
                 value: arc.clone(),
@@ -303,7 +303,7 @@ impl DockerClient {
     /// 供每 5 秒高频遥测循环直接读取轻量元数据，避免整棵克隆 Docker inspect JSON 树。
     pub async fn telemetry_meta(&self, container: &str) -> Option<ContainerTelemetryMeta> {
         {
-            let g = self.cache.lock().expect("docker cache lock");
+            let g = lock_unpoisoned(&self.cache);
             if let Some(entry) = g.get(container)
                 && entry.cached_at.elapsed() < INSPECT_CACHE_TTL
             {
@@ -627,8 +627,8 @@ pub fn select_settings_dir_from_mounts(mounts: &Value) -> Option<PathBuf> {
     None
 }
 
-static SHELL_TOKEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#""([^"]*)"|'([^']*)'|(\S+)"#).expect("valid token regex"));
+static SHELL_TOKEN_RE: LazyLock<StaticRegex> =
+    LazyLock::new(|| StaticRegex::new(r#""([^"]*)"|'([^']*)'|(\S+)"#));
 
 fn split_shell_tokens(cmd: &str) -> Vec<String> {
     SHELL_TOKEN_RE

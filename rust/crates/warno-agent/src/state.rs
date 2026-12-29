@@ -410,10 +410,9 @@ impl RoomState {
     }
 
     pub fn ensure_player(&mut self, id: &str) -> &mut Player {
-        if !self.players.contains_key(id) {
-            self.players.insert(id.to_string(), Player::new(id));
-        }
-        self.players.get_mut(id).expect("inserted player")
+        self.players
+            .entry(id.to_string())
+            .or_insert_with(|| Player::new(id))
     }
 
     pub fn emit(&mut self, kind: &str, text: impl Into<String>, extra: Vec<(&str, Value)>) {
@@ -773,4 +772,22 @@ pub type SharedStates = Arc<RwLock<IndexMap<String, SharedRoomState>>>;
 
 pub fn new_shared_states() -> SharedStates {
     Arc::new(RwLock::new(IndexMap::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_player_is_idempotent() {
+        let mut st = RoomState::new("warno-server1");
+        {
+            let p = st.ensure_player("10001");
+            p.name = "Alpha".to_string();
+        }
+        let p2 = st.ensure_player("10001");
+        assert_eq!(p2.id, "10001");
+        assert_eq!(p2.name, "Alpha");
+        assert_eq!(st.players.len(), 1);
+    }
 }

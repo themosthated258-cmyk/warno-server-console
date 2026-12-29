@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
+use warno_core::sync_util::lock_unpoisoned;
 
 use crate::db::{LegacyBanRecord, LegacyPlayerProfile, now_epoch};
 
@@ -179,7 +180,7 @@ impl StatsDB {
         if sid.is_empty() || url.is_empty() {
             return Ok(());
         }
-        let conn = self.conn.lock().expect("stats db lock");
+        let conn = lock_unpoisoned(&self.conn);
         conn.execute(
             "INSERT INTO steam_avatars (steam64, avatar_url, fetched_at)
              VALUES (?1, ?2, ?3)
@@ -197,7 +198,7 @@ impl StatsDB {
         if steam64s.is_empty() {
             return out;
         }
-        let conn = self.conn.lock().expect("stats db lock");
+        let conn = lock_unpoisoned(&self.conn);
         let Ok(mut stmt) =
             conn.prepare("SELECT avatar_url, fetched_at FROM steam_avatars WHERE steam64 = ?1")
         else {
@@ -222,7 +223,7 @@ impl StatsDB {
         if eids.is_empty() {
             return out;
         }
-        let conn = self.conn.lock().expect("stats db lock");
+        let conn = lock_unpoisoned(&self.conn);
         let Ok(mut stmt) = conn.prepare(
             "SELECT p.eugnet_id, p.steam64, p.current_name, COALESCE(a.avatar_url, '')
              FROM players_profile p
@@ -270,7 +271,7 @@ impl StatsDB {
             now_epoch()
         };
 
-        let conn = self.conn.lock().expect("stats db lock");
+        let conn = lock_unpoisoned(&self.conn);
         let existing: Option<(String, String, String, String, f64, String)> = conn
             .query_row(
                 "SELECT steam64, current_name, aliases_json, divisions_json, first_seen_at, last_ip
@@ -418,7 +419,7 @@ impl StatsDB {
             return Ok(());
         }
         let now = if ban_at > 0.0 { ban_at } else { now_epoch() };
-        let conn = self.conn.lock().expect("stats db lock");
+        let conn = lock_unpoisoned(&self.conn);
         conn.execute(
             "INSERT INTO players_profile
                 (eugnet_id, first_seen_at, last_seen_at, ban_at, ban_until, ban_reason)
@@ -438,7 +439,7 @@ impl StatsDB {
         if eid.is_empty() {
             return Ok(());
         }
-        let conn = self.conn.lock().expect("stats db lock");
+        let conn = lock_unpoisoned(&self.conn);
         conn.execute(
             "UPDATE players_profile SET ban_at = NULL, ban_until = NULL, ban_reason = '' WHERE eugnet_id = ?1",
             params![eid],
@@ -454,7 +455,7 @@ impl StatsDB {
         bans: &[LegacyBanRecord],
     ) -> Result<(usize, usize), String> {
         let now = now_epoch();
-        let mut conn = self.conn.lock().expect("stats db lock");
+        let mut conn = lock_unpoisoned(&self.conn);
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let mut prof_n = 0usize;
         for p in profiles {
@@ -562,7 +563,7 @@ impl StatsDB {
         {
             return Ok(());
         }
-        let conn = self.conn.lock().expect("stats db lock");
+        let conn = lock_unpoisoned(&self.conn);
         conn.execute(
             "INSERT INTO players_profile
                 (eugnet_id, first_seen_at, last_seen_at, ban_at, ban_until, ban_reason)
@@ -595,7 +596,7 @@ impl StatsDB {
         let q = query.trim();
         let now = now_epoch();
 
-        let conn = self.conn.lock().expect("stats db lock");
+        let conn = lock_unpoisoned(&self.conn);
         let mut items = Vec::new();
 
         // 若带师团过滤，拉宽查询窗口并在内存中精准匹配 JSON key
@@ -776,7 +777,7 @@ impl StatsDB {
     pub fn record_match(&self, m: &MatchRecordInput) -> Result<(), String> {
         let dur = (m.ended_at - m.started_at).max(0.0).round() as i64;
         let divs_json = serde_json::to_string(&m.divisions).unwrap_or_else(|_| "[]".to_string());
-        let conn = self.conn.lock().expect("stats db lock");
+        let conn = lock_unpoisoned(&self.conn);
         conn.execute(
             "INSERT INTO match_history
                 (room_id, map, started_at, ended_at, duration_s, peak_players, divisions_json, db_timeout)
@@ -799,7 +800,7 @@ impl StatsDB {
     pub fn recent_matches(&self, room_filter: &str, limit: i64) -> Result<Vec<Value>, String> {
         let lim = limit.clamp(1, 200);
         let rf = room_filter.trim();
-        let conn = self.conn.lock().expect("stats db lock");
+        let conn = lock_unpoisoned(&self.conn);
         let mut stmt = if rf.is_empty() {
             conn.prepare(
                 "SELECT id, room_id, map, started_at, ended_at, duration_s, peak_players, divisions_json, db_timeout
@@ -849,7 +850,7 @@ impl StatsDB {
         active_rooms: i64,
         total_rooms: i64,
     ) -> Result<(), String> {
-        let conn = self.conn.lock().expect("stats db lock");
+        let conn = lock_unpoisoned(&self.conn);
         conn.execute(
             "INSERT OR REPLACE INTO occupancy_samples (ts, online_players, active_rooms, total_rooms)
              VALUES (?1, ?2, ?3, ?4)",
@@ -862,7 +863,7 @@ impl StatsDB {
     pub fn overview(&self, days: u64) -> Result<Value, String> {
         let days_clamped = days.clamp(1, DEFAULT_RETENTION_DAYS);
         let since = now_epoch() - (days_clamped as f64) * 86400.0;
-        let conn = self.conn.lock().expect("stats db lock");
+        let conn = lock_unpoisoned(&self.conn);
 
         let total_players: i64 = conn
             .query_row("SELECT COUNT(*) FROM players_profile", [], |r| r.get(0))
@@ -957,7 +958,7 @@ impl StatsDB {
 
     pub fn prune_older_than_days(&self, retention_days: u64) -> Result<(), String> {
         let cutoff = now_epoch() - (retention_days.max(1) as f64) * 86400.0;
-        let conn = self.conn.lock().expect("stats db lock");
+        let conn = lock_unpoisoned(&self.conn);
         let _ = conn.execute(
             "DELETE FROM match_history WHERE ended_at < ?1",
             params![cutoff],

@@ -1,11 +1,14 @@
 //! WARNO 控制器 2.0 共享核心库。
 
+#![forbid(unsafe_code)]
+
 pub mod crypto;
 pub mod deck;
 pub mod eugen;
 pub mod ini;
 pub mod models;
 pub mod rcon;
+pub mod sync_util;
 
 /// 核心库统一错误类型。
 #[derive(Debug, thiserror::Error)]

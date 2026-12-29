@@ -25,8 +25,8 @@ chrono.workspace = true
 clap.workspace = true
 memmap2 = "0.9"
 rayon = "1"
-ruzstd = "0.7"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+ruzstd = "0.9"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false }
 webp = "0.3"
 tokio.workspace = true
