@@ -11,6 +11,7 @@ use crate::state::{CONN_ANOMALY_WINDOW_S, SharedStates, now_epoch_f64, now_epoch
 use crate::watchdog::count_proc_net_tcp_external;
 
 pub const TELEMETRY_INTERVAL_S: u64 = 5;
+pub const DB_TIMEOUT_ALERT_WINDOW_S: f64 = 1800.0;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DiskUsage {
@@ -44,6 +45,7 @@ pub struct ContainerTelemetry {
     pub observers_count: usize,
     pub recent_conn_anomalies: usize,
     pub db_timeout_count: u64,
+    pub last_db_timeout_at: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -201,6 +203,14 @@ pub fn evaluate_alerts(
     host: &HostTelemetry,
     containers: &[ContainerTelemetry],
 ) -> Vec<TelemetryAlert> {
+    evaluate_alerts_at(host, containers, now_epoch_f64())
+}
+
+pub fn evaluate_alerts_at(
+    host: &HostTelemetry,
+    containers: &[ContainerTelemetry],
+    now: f64,
+) -> Vec<TelemetryAlert> {
     let mut alerts = Vec::new();
     if let Some(pct) = host.mem_pct {
         if pct >= 93.0 {
@@ -252,13 +262,16 @@ pub fn evaluate_alerts(
                 message: format!("容器 {} 发生过 OOM 强杀", c.name),
             });
         }
-        if c.db_timeout_count > 0 {
+        if c.db_timeout_count > 0
+            && c.last_db_timeout_at
+                .is_some_and(|ts| (now - ts) <= DB_TIMEOUT_ALERT_WINDOW_S)
+        {
             alerts.push(TelemetryAlert {
                 level: "warn",
                 code: "eugen_db_timeout",
                 target: c.name.clone(),
                 message: format!(
-                    "容器 {} 出现 Eugen 战绩库写入超时（累计 {} 次）",
+                    "容器 {} 近 30 分钟内出现 Eugen 战绩库写入超时（启动以来累计 {} 次）",
                     c.name, c.db_timeout_count
                 ),
             });
@@ -334,13 +347,14 @@ pub async fn sample_telemetry(
     let now = now_epoch_f64();
     let mut containers = Vec::with_capacity(rooms.len());
     for (name, st_arc) in rooms {
-        let (running, observers_count, recent_conn_anomalies, db_timeout_count) = {
+        let (running, observers_count, recent_conn_anomalies, db_timeout_count, last_db_timeout_at) = {
             let st = st_arc.lock().await;
             (
                 st.server.container_running,
                 st.observers.len(),
                 st.recent_conn_anomalies(now, CONN_ANOMALY_WINDOW_S),
                 st.server.db_timeout_count,
+                st.server.last_db_timeout_at,
             )
         };
         let mut ct = ContainerTelemetry {
@@ -349,6 +363,7 @@ pub async fn sample_telemetry(
             observers_count,
             recent_conn_anomalies,
             db_timeout_count,
+            last_db_timeout_at,
             ..ContainerTelemetry::default()
         };
         if let Some(meta) = docker.telemetry_meta(&name).await {
@@ -363,7 +378,7 @@ pub async fn sample_telemetry(
         containers.push(ct);
     }
 
-    let alerts = evaluate_alerts(&host, &containers);
+    let alerts = evaluate_alerts_at(&host, &containers, now);
     TelemetrySnapshot {
         ok: true,
         sampled_at: now_epoch_rounded(),
@@ -433,20 +448,61 @@ mod tests {
             }],
             ..HostTelemetry::default()
         };
+        let now = 1_800_000_000.0;
         let containers = vec![ContainerTelemetry {
             name: "warno-server1".to_string(),
             running: true,
             oom_killed: true,
             recent_conn_anomalies: 7,
             db_timeout_count: 2,
+            last_db_timeout_at: Some(now - 60.0),
             ..ContainerTelemetry::default()
         }];
-        let alerts = evaluate_alerts(&host, &containers);
+        let alerts = evaluate_alerts_at(&host, &containers, now);
         let codes: Vec<&str> = alerts.iter().map(|a| a.code).collect();
         assert!(codes.contains(&"host_mem_high"));
         assert!(codes.contains(&"host_disk_low"));
         assert!(codes.contains(&"container_oom"));
         assert!(codes.contains(&"eugen_db_timeout"));
         assert!(codes.contains(&"conn_anomaly_spike"));
+    }
+
+    #[test]
+    fn eugen_db_timeout_alert_clears_after_window() {
+        let host = HostTelemetry::default();
+        let now = 1_800_000_000.0;
+
+        // 超过 30 分钟窗口（31 分钟前）：历史计数仍在，但自动消灯
+        let stale = vec![ContainerTelemetry {
+            name: "warno-server1".to_string(),
+            running: true,
+            db_timeout_count: 14,
+            last_db_timeout_at: Some(now - DB_TIMEOUT_ALERT_WINDOW_S - 60.0),
+            ..ContainerTelemetry::default()
+        }];
+        assert!(evaluate_alerts_at(&host, &stale, now).is_empty());
+
+        // 缺少时间戳：不误报
+        let no_ts = vec![ContainerTelemetry {
+            name: "warno-server2".to_string(),
+            running: true,
+            db_timeout_count: 5,
+            last_db_timeout_at: None,
+            ..ContainerTelemetry::default()
+        }];
+        assert!(evaluate_alerts_at(&host, &no_ts, now).is_empty());
+
+        // 窗口内（10 分钟前）：正常告警并保留历史累计计数
+        let recent = vec![ContainerTelemetry {
+            name: "warno-server3".to_string(),
+            running: true,
+            db_timeout_count: 9,
+            last_db_timeout_at: Some(now - 600.0),
+            ..ContainerTelemetry::default()
+        }];
+        let alerts = evaluate_alerts_at(&host, &recent, now);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].code, "eugen_db_timeout");
+        assert!(alerts[0].message.contains("累计 9 次"));
     }
 }

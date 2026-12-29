@@ -812,6 +812,7 @@ install_web_upgrade_trigger() {
       info "[dry-run] 将清理废弃的 /etc/sudoers.d/warno-web-upgrade"
     fi
     install_cleanup_timer
+    install_logrotate_config
     return 0
   fi
   if ! command -v systemctl >/dev/null 2>&1; then
@@ -892,6 +893,32 @@ EOF
     ok "已激活从节点升级服务（warno-upgrade.service / warno-upgrade-force.service）"
   fi
   install_cleanup_timer
+  install_logrotate_config
+}
+
+install_logrotate_config() {
+  if [[ $DRY_RUN -eq 1 ]]; then
+    info "[dry-run] 若存在 /etc/logrotate.d，将写入 /etc/logrotate.d/warno（自动轮转 /root/watchdog.log 与 /var/log/warno-agent-audit.log）"
+    return 0
+  fi
+  if [[ ! -d /etc/logrotate.d ]]; then
+    return 0
+  fi
+  local tmp_cfg="/etc/logrotate.d/.warno.tmp.$$"
+  cat > "$tmp_cfg" <<'EOF'
+/root/watchdog.log /var/log/warno-agent-audit.log {
+    weekly
+    rotate 4
+    maxsize 20M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+  chmod 0644 "$tmp_cfg" 2>/dev/null || true
+  mv -f "$tmp_cfg" /etc/logrotate.d/warno 2>/dev/null || rm -f "$tmp_cfg" 2>/dev/null || true
 }
 
 ensure_warno_binary() {
@@ -2170,6 +2197,7 @@ cmd_upgrade_apply() {
   install_web_upgrade_trigger
   if id -u warno-web >/dev/null 2>&1 && [[ -d "$WEB_DIR" ]]; then
     chown warno-web:warno-web "$WEB_DATA" "${WEB_DIR}/meta" 2>/dev/null || true
+    [[ -d "$WEB_DATA" ]] && chmod 0700 "$WEB_DATA" 2>/dev/null || true
     local own_target
     for own_target in "$WEB_DATA" "${WEB_DIR}/meta"; do
       [[ -d "$own_target" ]] || continue
@@ -2268,14 +2296,25 @@ doctor_report() {
   DOCTOR_WARNS=0
   step "WARNO Doctor 只读体检（零副作用）"
 
+  local has_web_role=0
+  if systemctl cat warno-web.service >/dev/null 2>&1; then
+    has_web_role=1
+  fi
+
   if [[ -x "$BIN_PATH" ]]; then
     local ver=""
     ver="$("$BIN_PATH" --version 2>/dev/null | head -n 1 || true)"
     d_ok "二进制存在: ${BIN_PATH}（${ver:-版本未知}）"
     echo "  ---- 调用 warno doctor ----"
-    if [[ -x "$BIN_PATH" ]]; then
+    if [[ $has_web_role -eq 1 ]]; then
       "$BIN_PATH" doctor \
         --db "$WEB_DB" \
+        --cert "$AGENT_CERT_FILE" \
+        --web-port "${WEB_PORT:-8765}" \
+        --agent-port "$AGENT_PORT" \
+        2>&1 | sed 's/^/  /' || d_warn "warno doctor 返回非零，请查看上方输出"
+    else
+      "$BIN_PATH" doctor \
         --cert "$AGENT_CERT_FILE" \
         --web-port "${WEB_PORT:-8765}" \
         --agent-port "$AGENT_PORT" \
@@ -2306,10 +2345,6 @@ doctor_report() {
     d_ok "warno-cleanup.timer 已启用且处于 active 状态（每日自动清理过期备份与临时残留）"
   else
     d_warn "warno-cleanup.timer 未启用或未处于 active 状态（可选：重新执行安装激活，或手动 sudo bash ${INSTALLER_SELF} cleanup-backups）"
-  fi
-  local has_web_role=0
-  if systemctl cat warno-web.service >/dev/null 2>&1 || id -u warno-web >/dev/null 2>&1; then
-    has_web_role=1
   fi
   if [[ $has_web_role -eq 1 ]]; then
     local trigger_unit
@@ -2350,7 +2385,9 @@ doctor_report() {
   fi
 
   echo "  ---- /opt/warno-web 权限边界 ----"
-  if [[ -d "$WEB_DIR" ]]; then
+  if [[ $has_web_role -eq 0 ]]; then
+    d_ok "仅从节点模式（未安装 warno-web），跳过 ${WEB_DIR} 权限检查"
+  elif [[ -d "$WEB_DIR" ]]; then
     local mode="unknown" cfg_mode="unknown" data_mode="unknown"
     mode="$(stat -c '%a' "$WEB_DIR" 2>/dev/null || echo unknown)"
     if [[ "$mode" == "751" ]]; then
@@ -2386,7 +2423,7 @@ doctor_report() {
   fi
 
   echo "  ---- Web /api/health ----"
-  if systemctl cat warno-web.service >/dev/null 2>&1 || [[ -d "$WEB_DIR" ]]; then
+  if [[ $has_web_role -eq 1 ]]; then
     local health_code="" web_port
     web_port="$(detect_web_port)"
     health_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 \
@@ -2397,7 +2434,7 @@ doctor_report() {
       d_fail "http://127.0.0.1:${web_port}/api/health 返回 ${health_code:-无响应}（应为 200）"
     fi
   else
-    d_warn "未安装 warno-web，跳过 /api/health 检查"
+    d_ok "仅从节点模式（未安装 warno-web），跳过 /api/health 检查"
   fi
 
   echo "  ---- 证书检查 ----"
@@ -2454,10 +2491,10 @@ doctor_report() {
   fi
 
   echo "  ---- 日志轮转 ----"
-  if compgen -G "/etc/logrotate.d/warno*" >/dev/null 2>&1 || [[ -f /etc/logrotate.d/nginx ]]; then
-    d_ok "发现 logrotate 轮转配置（/etc/logrotate.d/warno* 或 nginx）"
+  if compgen -G "/etc/logrotate.d/warno*" >/dev/null 2>&1; then
+    d_ok "发现 WARNO 专属日志轮转配置（/etc/logrotate.d/warno*）"
   else
-    d_warn "未发现 /etc/logrotate.d/warno* 或 nginx 轮转配置"
+    d_warn "未发现 /etc/logrotate.d/warno* 日志轮转配置（建议配置以防 watchdog.log / audit.log 持续增长）"
   fi
   if [[ -f /etc/docker/daemon.json ]] && grep -q 'max-size' /etc/docker/daemon.json 2>/dev/null; then
     d_ok "Docker 日志已配置 max-size 上限"

@@ -319,14 +319,18 @@ async fn run_doctor(args: DoctorArgs) -> i32 {
     let agent_listening = check_tcp_open(args.agent_port).await;
 
     let db_status = if let Some(ref p) = args.db {
-        match AuthDB::open(p) {
-            Ok(db) => match db.integrity_check() {
-                Ok(res) => {
-                    json!({ "ok": res == "ok", "integrity": res, "tables": db.list_tables().unwrap_or_default() })
-                }
+        if !p.is_file() {
+            json!({ "ok": true, "exists": false, "skipped": true })
+        } else {
+            match AuthDB::open(p) {
+                Ok(db) => match db.integrity_check() {
+                    Ok(res) => {
+                        json!({ "ok": res == "ok", "integrity": res, "tables": db.list_tables().unwrap_or_default() })
+                    }
+                    Err(e) => json!({ "ok": false, "error": e }),
+                },
                 Err(e) => json!({ "ok": false, "error": e }),
-            },
-            Err(e) => json!({ "ok": false, "error": e }),
+            }
         }
     } else {
         json!({ "checked": false })
@@ -382,7 +386,11 @@ async fn run_doctor(args: DoctorArgs) -> i32 {
             }
         );
         if args.db.is_some() {
-            println!("  - 数据库校验  : {}", db_status);
+            if db_status.get("skipped").and_then(|v| v.as_bool()) == Some(true) {
+                println!("  - 数据库校验  : 未发现数据库文件（只读体检已跳过，未创建）");
+            } else {
+                println!("  - 数据库校验  : {}", db_status);
+            }
         }
         if args.cert.is_some() {
             println!("  - TLS 证书    : {}", cert_status);
@@ -534,5 +542,28 @@ mod tests {
         assert_eq!(resolve_worker_threads(true, Some("99"), 8), 16);
         assert_eq!(resolve_worker_threads(true, Some("bad"), 8), 2);
         assert_eq!(resolve_worker_threads(true, Some("0"), 8), 2);
+    }
+
+    #[tokio::test]
+    async fn doctor_does_not_create_missing_db_or_parent_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_root = dir.path().join("no_such_web_dir");
+        let missing_db = missing_root.join("data").join("warno_web.db");
+
+        let code = run_doctor(DoctorArgs {
+            json: true,
+            db: Some(missing_db.clone()),
+            cert: None,
+            web_port: 65534,
+            agent_port: 65533,
+        })
+        .await;
+
+        assert_eq!(code, 0);
+        assert!(!missing_db.exists(), "doctor 绝不能在纯从节点创建空数据库");
+        assert!(
+            !missing_root.exists(),
+            "doctor 绝不能在纯从节点创建 /opt/warno-web 父目录"
+        );
     }
 }
