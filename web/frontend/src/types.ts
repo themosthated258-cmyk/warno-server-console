@@ -43,6 +43,7 @@ export interface Player {
   coalition: number | null;
   ready: boolean;
   hits?: number | null;
+  deck_sig?: string | null;
 }
 
 export interface BanDetail {
@@ -121,6 +122,24 @@ export interface BanSyncPersist {
   results?: Record<string, string>;
 }
 
+export interface DeckPinItem {
+  player_id: string;
+  player_name: string;
+  mode: "any_division" | "by_division";
+  target_division: number;
+  target_coalition: number | null;
+  division_name: string;
+  deck_code?: string;
+  lock_alliance: number | null;
+  scope?: string;
+  persistent?: boolean;
+  expires_at?: number | null;
+  created_at: number;
+  created_by: string;
+  conflict_alliance: boolean;
+  enforce_count: number;
+}
+
 export interface Room {
   id: string;
   site: string;
@@ -137,6 +156,8 @@ export interface Room {
   checked_at: number | null;
   updated_at: number;
   players: Player[];
+  /** 当前房间生效中的强制卡组锁摘要（实时经 SSE 推送，不含原始卡组码） */
+  deck_pins?: DeckPinItem[];
   /** 房间实时参数（variables.ini + RCON 实时值），房密已剔除 */
   settings?: Record<string, string | number>;
   /** 是否设置了房密（明文不外泄） */
@@ -507,6 +528,16 @@ export interface PlayerArchiveItem {
   ban: PlayerArchiveBan | null;
 }
 
+export interface PlayerDeckHistoryItem {
+  deck_code: string;
+  division_id: number | null;
+  division_name: string;
+  room_id: string;
+  first_seen_at: number;
+  last_seen_at: number;
+  seen_count: number;
+}
+
 export interface MatchHistoryItem {
   id: number;
   room_id: string;
@@ -594,9 +625,38 @@ export interface SiteTelemetryEntry {
   } | null;
 }
 
+export interface ObservabilityIssue {
+  req_id: string;
+  at: number;
+  method: string;
+  path: string;
+  status: number;
+  elapsed_ms: number;
+  kind: string;
+}
+
+export interface ObservabilitySnapshot {
+  window_size: number;
+  sample_count: number;
+  slow_threshold_ms: number;
+  total_requests: number;
+  err_4xx: number;
+  err_5xx: number;
+  err_4xx_rate_pct: number;
+  err_5xx_rate_pct: number;
+  slow_count: number;
+  avg_ms: number;
+  p50_ms: number;
+  p95_ms: number;
+  p99_ms: number;
+  max_ms: number;
+  recent_issues: ObservabilityIssue[];
+}
+
 export interface TelemetryResponse {
   ok: boolean;
   sites: Record<string, SiteTelemetryEntry>;
+  observability?: ObservabilitySnapshot;
 }
 
 export interface DataSyncCheckResponse {
@@ -774,4 +834,50 @@ export interface WhatsNewResponse {
   data_headline: string;
   data_changelog_markdown: string;
   data_changelog_generated_at: string | null;
+}
+
+export interface RegistryStatus {
+  enabled: boolean;
+  site_alias: string;
+  effective_alias: string;
+  endpoint_url: string;
+  registered: boolean;
+  node_id: string;
+  degraded: boolean;
+  last_error: string;
+  last_sync_at: number | null;
+  last_sync_count: number;
+  total_synced: number;
+  consecutive_fails: number;
+  privacy_fields: string[];
+  excluded_fields: string[];
+}
+
+export interface RegistryLookupCandidate {
+  steam64?: string;
+  eugnet_id?: string;
+  servers_count: number;
+  last_seen_at: number;
+}
+
+export interface RegistrySighting {
+  eugnet_id: string;
+  steam64: string;
+  name: string;
+  site_alias: string;
+  last_seen_at: number;
+}
+
+export interface RegistryLookupResponse {
+  ok: boolean;
+  enabled?: boolean;
+  disabled?: boolean;
+  degraded?: boolean;
+  error?: string;
+  found: boolean;
+  server_count: number;
+  steam64_candidates: RegistryLookupCandidate[];
+  eugnet_candidates: RegistryLookupCandidate[];
+  aliases: string[];
+  sightings: RegistrySighting[];
 }

@@ -15,6 +15,7 @@ import { api } from "../api";
 import { useAppState } from "../composables/useAppState";
 import type {
   MatchHistoryItem,
+  ObservabilitySnapshot,
   SiteTelemetryEntry,
   StatsOverviewResponse,
 } from "../types";
@@ -25,6 +26,7 @@ const { maps, divisions, roomDisplayName } = useAppState();
 const loading = ref(false);
 const errorMsg = ref("");
 const sites = ref<Record<string, SiteTelemetryEntry>>({});
+const observability = ref<ObservabilitySnapshot | null>(null);
 const overview = ref<StatsOverviewResponse | null>(null);
 const matches = ref<MatchHistoryItem[]>([]);
 const lastRefreshedAt = ref<number>(0);
@@ -52,6 +54,7 @@ async function loadTelemetryOnly(live = false) {
   try {
     const res = await api.telemetry(live ? { live: true } : undefined);
     sites.value = res.sites || {};
+    if (res.observability) observability.value = res.observability;
     lastRefreshedAt.value = Math.floor(Date.now() / 1000);
     errorMsg.value = "";
   } catch (e: any) {
@@ -70,6 +73,7 @@ async function loadAll(opts: { live?: boolean } = {}) {
     ]);
     if (telRes.status === "fulfilled") {
       sites.value = telRes.value.sites || {};
+      if (telRes.value.observability) observability.value = telRes.value.observability;
       lastRefreshedAt.value = Math.floor(Date.now() / 1000);
     } else {
       errorMsg.value = (telRes.reason as any)?.message || "读取节点遥测失败";
@@ -280,6 +284,67 @@ onUnmounted(() => {
         </div>
         <div class="kpi-meta">{{ totalAlerts > 0 ? "条阈值告警待关注" : "全部节点指标健康" }}</div>
       </article>
+    </section>
+
+    <!-- API 接口延迟心率与错误率（仅管理员登录可见，公开 /api/health 零暴露） -->
+    <section v-if="observability" class="surface-card card-pad mb-5 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="section-heading">主控 API 延迟心率与错误率</h2>
+          <p class="section-sub text-xs">
+            固定滑动窗口最近 {{ observability.sample_count }} / {{ observability.window_size }} 次 API 请求（仅管理员可见；出错弹窗自动附带追踪单号）
+          </p>
+        </div>
+        <span
+          class="status-tag mono"
+          :class="observability.err_5xx_rate_pct > 1 || observability.p95_ms > 500 ? 'is-warn' : 'is-ok'"
+        >
+          5xx {{ observability.err_5xx_rate_pct }}% · 慢请求 {{ observability.slow_count }}
+        </span>
+      </div>
+      <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+        <div class="surface-subtle card-pad-sm">
+          <div class="text-xs text-[var(--ink-2)]">P50 中位延迟</div>
+          <div class="mt-1 text-lg font-semibold mono text-[var(--ink)] tabular-nums">{{ observability.p50_ms }} ms</div>
+        </div>
+        <div class="surface-subtle card-pad-sm">
+          <div class="text-xs text-[var(--ink-2)]">P95 延迟</div>
+          <div class="mt-1 text-lg font-semibold mono tabular-nums" :class="observability.p95_ms > 500 ? 'text-[var(--warn)]' : 'text-[var(--ink)]'">
+            {{ observability.p95_ms }} ms
+          </div>
+        </div>
+        <div class="surface-subtle card-pad-sm">
+          <div class="text-xs text-[var(--ink-2)]">P99 尾延迟</div>
+          <div class="mt-1 text-lg font-semibold mono tabular-nums" :class="observability.p99_ms > 1000 ? 'text-[var(--pact)]' : 'text-[var(--ink)]'">
+            {{ observability.p99_ms }} ms
+          </div>
+        </div>
+        <div class="surface-subtle card-pad-sm">
+          <div class="text-xs text-[var(--ink-2)]">累计 5xx / 4xx</div>
+          <div class="mt-1 text-lg font-semibold mono text-[var(--ink)] tabular-nums">
+            {{ observability.err_5xx }} / {{ observability.err_4xx }}
+          </div>
+        </div>
+        <div class="surface-subtle card-pad-sm">
+          <div class="text-xs text-[var(--ink-2)]">累计 API 请求</div>
+          <div class="mt-1 text-lg font-semibold mono text-[var(--ink)] tabular-nums">{{ observability.total_requests }}</div>
+        </div>
+      </div>
+      <div v-if="observability.recent_issues?.length" class="pt-2 border-t border-[var(--border)] space-y-1.5">
+        <div class="text-xs font-medium text-[var(--ink-2)]">最近慢请求 / 5xx 追踪单号（最新 {{ observability.recent_issues.length }} 条）</div>
+        <div class="max-h-36 overflow-y-auto space-y-1 text-xs mono">
+          <div
+            v-for="it in observability.recent_issues.slice(0, 8)"
+            :key="`${it.req_id}-${it.at}`"
+            class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-[var(--bg-subtle)]"
+          >
+            <span class="text-[var(--ink)]">{{ it.req_id }} · {{ it.method }} {{ it.path }}</span>
+            <span :class="it.status >= 500 ? 'text-[var(--pact)] font-semibold' : 'text-[var(--warn)]'">
+              HTTP {{ it.status }} · {{ it.elapsed_ms }}ms
+            </span>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- 节点硬件与容器遥测（1:1 .telemetry-nodes-grid） -->

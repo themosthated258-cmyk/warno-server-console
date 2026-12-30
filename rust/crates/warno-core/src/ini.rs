@@ -1,6 +1,5 @@
 //! 配置文件安全读写模块：`variables.ini`、`maps.txt`/`maps.ini`、`banned_clients.ini`、`admins.ini`、原子写盘与滚动备份。
 
-use chrono::Local;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +13,7 @@ use crate::eugen::{
     MAX_BAN_TS, check_eugen_hard_limit, check_variable_conflicts, is_known_server_var,
 };
 use crate::sync_util::StaticRegex;
+use crate::time_util::{local_from_system_time_parts, local_now_parts};
 use crate::{CoreError, CoreResult};
 
 pub static VALID_ROOM_RE: LazyLock<StaticRegex> =
@@ -509,8 +509,7 @@ pub fn backup_with_meta(
     let backup_dir = backup_dir_for(path);
     fs::create_dir_all(&backup_dir)?;
 
-    let now = Local::now();
-    let ts = now.format("%Y%m%d-%H%M%S").to_string();
+    let (now_ts, created_date, created_time, ts) = local_now_parts();
     let mut bak_name = format!("{base}.bak-{ts}");
     let mut bak_path = backup_dir.join(&bak_name);
     let mut n = 1usize;
@@ -535,9 +534,9 @@ pub fn backup_with_meta(
         file: bak_name.clone(),
         target: base.to_string(),
         kind: config_kind_for_filename(base).to_string(),
-        created_at: now.timestamp(),
-        created_date: now.format("%Y-%m-%d").to_string(),
-        created_time: now.format("%H:%M:%S").to_string(),
+        created_at: now_ts,
+        created_date,
+        created_time,
         actor: actor_clean.to_string(),
         action: action_clean.to_string(),
         size_bytes,
@@ -847,21 +846,10 @@ pub fn list_backups_with_diff(
             let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
             let mtime = meta.as_ref().and_then(|m| m.modified().ok());
             let (created_at, created_date, created_time) = match mtime {
-                Some(st) => {
-                    let dt: chrono::DateTime<Local> = st.into();
-                    (
-                        dt.timestamp(),
-                        dt.format("%Y-%m-%d").to_string(),
-                        dt.format("%H:%M:%S").to_string(),
-                    )
-                }
+                Some(st) => local_from_system_time_parts(st),
                 None => {
-                    let now = Local::now();
-                    (
-                        now.timestamp(),
-                        now.format("%Y-%m-%d").to_string(),
-                        now.format("%H:%M:%S").to_string(),
-                    )
+                    let (ts, d, t, _) = local_now_parts();
+                    (ts, d, t)
                 }
             };
             let target_owned = target.to_string();

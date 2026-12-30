@@ -556,6 +556,19 @@ impl AgentClient {
         .await
     }
 
+    pub async fn deckpins(&self, container: Option<&str>) -> Result<Value, AgentError> {
+        if let Some(c) = container {
+            let enc = percent_encode_component(c);
+            self.get_json(&format!("/deckpins?container={enc}")).await
+        } else {
+            self.get_json("/deckpins").await
+        }
+    }
+
+    pub async fn deckpin(&self, body: &Value) -> Result<Value, AgentError> {
+        self.post_json("/deckpin", body).await
+    }
+
     pub async fn get_maps(&self, container: &str) -> Result<Value, AgentError> {
         let enc = percent_encode_component(container);
         self.get_json(&format!("/maps?container={enc}")).await
@@ -948,4 +961,105 @@ pub async fn fetch_url_bytes(
         return Ok(bytes.to_vec());
     }
     Err("重定向次数过多".to_string())
+}
+
+/// 使用纯 Rust `webpki-roots` TLS 的轻量公网 JSON 请求（带严格硬超时与响应上限，用于公益社区速查库等外调）。
+pub async fn public_json_request(
+    method: Method,
+    url_str: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&Value>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<(u16, Value), String> {
+    let parsed = Url::parse(url_str.trim()).map_err(|e| format!("非法 URL: {e}"))?;
+    let is_https = match parsed.scheme() {
+        "https" => true,
+        "http" => false,
+        other => return Err(format!("不支持的协议: {other}")),
+    };
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL 缺少主机名".to_string())?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "URL 缺少端口".to_string())?;
+    let path_q = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
+    let host_hdr = if port == 80 || port == 443 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+
+    let body_bytes = match body {
+        Some(v) => Bytes::from(serde_json::to_vec(v).map_err(|e| e.to_string())?),
+        None => Bytes::new(),
+    };
+
+    let deadline = Instant::now() + timeout;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+
+    let mut sender = connect_public_sender(
+        is_https,
+        &host,
+        port,
+        remaining().max(Duration::from_millis(50)),
+    )
+    .await?;
+    tokio::time::timeout(remaining(), sender.ready())
+        .await
+        .map_err(|_| "连接就绪超时".to_string())?
+        .map_err(|e| format!("连接不可用: {e}"))?;
+
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(&path_q)
+        .header("Host", &host_hdr)
+        .header("User-Agent", "warno-web-rust/0.8.1")
+        .header("Accept", "application/json")
+        .header("Connection", "close");
+    if body.is_some() {
+        builder = builder.header("Content-Type", "application/json");
+    }
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder
+        .body(Full::new(body_bytes))
+        .map_err(|e| e.to_string())?;
+
+    let resp = tokio::time::timeout(remaining(), sender.send_request(req))
+        .await
+        .map_err(|_| "请求响应超时".to_string())?
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let cl = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+    if let Some(len) = cl
+        && len > max_bytes
+    {
+        return Err(format!("响应体超过上限（{len} > {max_bytes}）"));
+    }
+    let raw = tokio::time::timeout(remaining(), resp.into_body().collect())
+        .await
+        .map_err(|_| "读取响应体超时".to_string())?
+        .map_err(|e| e.to_string())?
+        .to_bytes();
+    if raw.len() > max_bytes {
+        return Err(format!("响应体超过上限（{} > {max_bytes}）", raw.len()));
+    }
+    let val = if raw.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&raw)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&raw).to_string() }))
+    };
+    Ok((status, val))
 }

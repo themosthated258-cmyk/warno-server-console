@@ -1,6 +1,5 @@
 //! 云端数据包发布（生成标准 `manifest.json` + SHA-256 清单 + 发布文件，对接 GitHub Releases / R2 / `warno web` 一键拉取）。
 
-use chrono::Utc;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::fs;
@@ -120,7 +119,7 @@ pub fn run_publish(args: PublishArgs) -> Result<(), String> {
         "schema": 1,
         "revision": revision,
         "data_version": data_version,
-        "generated_at": Utc::now().to_rfc3339(),
+        "generated_at": warno_core::time_util::utc_now_rfc3339(),
         "base_url": args.base_url.trim(),
         "file_count": manifest_files.len(),
         "files": manifest_files,

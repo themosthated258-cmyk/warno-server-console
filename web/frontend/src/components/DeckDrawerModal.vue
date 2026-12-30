@@ -7,17 +7,26 @@ import {
   ChevronRight,
   ClipboardPaste,
   Copy,
+  History,
+  Lock,
   Plus,
   RotateCcw,
   Search,
   Send,
   ShieldAlert,
   Trash2,
+  Unlock,
   X,
 } from "lucide-vue-next";
 import { api } from "../api";
 import { useAppState } from "../composables/useAppState";
-import type { DecodedDeck, DivisionCatalog, DivisionUnit, Player } from "../types";
+import type {
+  DecodedDeck,
+  DivisionCatalog,
+  DivisionUnit,
+  Player,
+  PlayerDeckHistoryItem,
+} from "../types";
 import SteamAvatar from "./SteamAvatar.vue";
 import UnitThumb from "./UnitThumb.vue";
 import VetIcon from "./VetIcon.vue";
@@ -38,7 +47,7 @@ const emit = defineEmits<{
   (e: "close"): void;
 }>();
 
-const { state, divisions, can, toast, confirmDialog, askConfirm, textOnly, ensureAllUnits, allUnits, effectiveImageBaseUrl, handleImageError } = useAppState();
+const { state, rooms, divisions, can, toast, confirmDialog, askConfirm, textOnly, ensureAllUnits, allUnits, effectiveImageBaseUrl, handleImageError } = useAppState();
 
 const CATEGORY_ORDER = ["Logistic", "Infantry", "Art", "Tanks", "Recons", "DCA", "Helis", "Planes"] as const;
 const CATEGORY_LABELS: Record<string, string> = {
@@ -96,6 +105,12 @@ const pasteInput = ref("");
 const pasteBusy = ref(false);
 const pasteError = ref("");
 
+const remoteDeckChangedNotice = ref(false);
+const pushUnverifiedCode = ref("");
+const showHistoryModal = ref(false);
+const historyLoading = ref(false);
+const historyItems = ref<PlayerDeckHistoryItem[]>([]);
+
 const dataVersion = computed(() => state.value.data_version || "v1");
 const canEdit = computed(() => can("deck_edit", props.room));
 watch(
@@ -113,12 +128,45 @@ function onDivImgError(ev: Event) {
 
 const unitNameById = computed(() => {
   const m = new Map<number, { name: string; price: number | null }>();
+  if (decoded.value?.cards) {
+    for (const c of decoded.value.cards) {
+      if (c.uid && c.name) m.set(c.uid, { name: c.name, price: c.price });
+      if (c.tid && c.tname) m.set(c.tid, { name: c.tname, price: c.tprice });
+    }
+  }
   for (const u of allUnits.value) m.set(u.id, { name: u.name, price: u.price });
   if (catalog.value) {
     for (const u of catalog.value.units) m.set(u.uid, { name: u.name, price: u.price });
   }
   return m;
 });
+
+const bannedDraftCount = computed(
+  () =>
+    draftCards.value.filter(
+      (c) => bannedSet.value.has(c.uid) || (c.tid > 0 && bannedSet.value.has(c.tid))
+    ).length
+);
+
+function removeAllBannedCards() {
+  const before = draftCards.value.length;
+  draftCards.value = draftCards.value.filter(
+    (c) => !bannedSet.value.has(c.uid) && !(c.tid > 0 && bannedSet.value.has(c.tid))
+  );
+  const removed = before - draftCards.value.length;
+  if (removed > 0) {
+    if (
+      selectedCardKey.value != null &&
+      !draftCards.value.some((c) => c.key === selectedCardKey.value)
+    ) {
+      selectedCardKey.value = null;
+    }
+    dirty.value = true;
+    previewCode.value = "";
+    editErrors.value = [];
+    toast(`已一键移除 ${removed} 张命中本房禁限黑名单的卡片`, "success");
+  }
+}
 
 const catalogUnitMap = computed(() => {
   const m = new Map<number, DivisionUnit>();
@@ -233,6 +281,7 @@ async function loadPlayerDeck(opts: { retryOnEmpty?: boolean } = {}) {
   editErrors.value = [];
   previewCode.value = "";
   dirty.value = false;
+  remoteDeckChangedNotice.value = false;
   // 全量单位表放后台静默预载，绝不阻塞首屏打开卡组
   void ensureAllUnits().catch(() => {});
   try {
@@ -534,6 +583,90 @@ async function validateDraft(): Promise<string | null> {
   }
 }
 
+async function pushCodeWithReceipt(code: string) {
+  if (!props.player) return;
+  pushing.value = true;
+  pushUnverifiedCode.value = "";
+  try {
+    const res = await api.pushDeck(props.room, props.player.id, code);
+    if (res.verified) {
+      toast(`已推送并确认 ${props.player.name} 实时生效`, "success");
+    } else {
+      pushUnverifiedCode.value = code;
+      toast(`指令已发出，但暂未收到游戏房新卡组回执，可点击一键重试`, "info");
+    }
+    await loadPlayerDeck();
+  } catch (e: any) {
+    pushUnverifiedCode.value = code;
+    toast(e?.message || "推送卡组失败", "error");
+  } finally {
+    pushing.value = false;
+  }
+}
+
+const pinning = ref(false);
+const lockAllianceChecked = ref(false);
+
+const activePlayerPins = computed(() => {
+  if (!props.player) return [];
+  const r = rooms.value.find((x) => x.id === props.room);
+  return (r?.deck_pins || []).filter((p) => p.player_id === props.player?.id);
+});
+
+async function validateAndPushWithPin(mode: "any_division" | "by_division") {
+  if (!props.player) return;
+  const code = await validateDraft();
+  if (!code) {
+    toast("卡组校验未通过，请先修正错误提示", "error");
+    return;
+  }
+  const targetCoal =
+    catalog.value?.coal === 0 || catalog.value?.coal === 1
+      ? (catalog.value.coal as 0 | 1)
+      : props.player.coalition === 0 || props.player.coalition === 1
+        ? (props.player.coalition as 0 | 1)
+        : null;
+  pinning.value = true;
+  try {
+    const res = await api.setDeckPin(props.room, {
+      player_id: props.player.id,
+      player_name: props.player.name,
+      deck_code: code,
+      mode,
+      lock_alliance: lockAllianceChecked.value ? targetCoal : null,
+    });
+    const modeText = mode === "any_division" ? "全锁定" : "按师锁定";
+    if (res.conflict_alliance) {
+      toast(
+        `已开启${modeText}，但玩家当前在对方阵营，已暂停强推（切回原阵营后自动恢复）`,
+        "info"
+      );
+    } else if (res.pushed) {
+      toast(`已推送并开启${modeText}（本局打完自动解锁）`, "success");
+    } else {
+      toast(`已开启${modeText}（将在玩家大厅切卡时自动拦截生效）`, "success");
+    }
+    await loadPlayerDeck({ retryOnEmpty: false });
+  } catch (e: any) {
+    toast(e?.message || "设置强制卡组锁失败", "error");
+  } finally {
+    pinning.value = false;
+  }
+}
+
+async function unlockPlayerPin(divisionId?: number) {
+  if (!props.player) return;
+  pinning.value = true;
+  try {
+    await api.removeDeckPin(props.room, props.player.id, divisionId);
+    toast(`已解除 ${props.player.name} 的强制卡组锁`, "success");
+  } catch (e: any) {
+    toast(e?.message || "解除锁失败", "error");
+  } finally {
+    pinning.value = false;
+  }
+}
+
 async function validateAndPush() {
   if (!props.player) return;
   const code = await validateDraft();
@@ -541,17 +674,35 @@ async function validateAndPush() {
     toast("卡组校验未通过，请先修正错误提示", "error");
     return;
   }
-  pushing.value = true;
+  await pushCodeWithReceipt(code);
+}
+
+async function openHistoryModal() {
+  if (!props.player) return;
+  showHistoryModal.value = true;
+  historyLoading.value = true;
   try {
-    await api.pushDeck(props.room, props.player.id, code);
-    toast(`已将修改后的卡组实时推送给 ${props.player.name}`, "success");
-    await new Promise((resolve) => setTimeout(resolve, 450));
-    await loadPlayerDeck();
+    const res = await api.statsPlayerDecks(props.player.id, 30);
+    historyItems.value = res.items || [];
   } catch (e: any) {
-    toast(e?.message || "推送卡组失败", "error");
+    historyItems.value = [];
+    toast(e?.message || "读取历史卡组失败", "error");
   } finally {
-    pushing.value = false;
+    historyLoading.value = false;
   }
+}
+
+async function loadHistoryDeckIntoDraft(item: PlayerDeckHistoryItem) {
+  pasteInput.value = item.deck_code;
+  showHistoryModal.value = false;
+  await importPastedCode();
+}
+
+function formatHistoryTime(ts: number): string {
+  if (!ts) return "—";
+  const d = new Date(ts * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 async function copyCode(text: string) {
@@ -626,8 +777,8 @@ async function pushPastedCodeDirect() {
     if (
       dec.hits > 0 &&
       !(await askConfirm({
-        title: "卡组命中保安黑名单",
-        message: `该卡组命中当前房卡组保安黑名单 ${dec.hits} 处，仍要直接推送给玩家吗？`,
+        title: "卡组命中禁限黑名单",
+        message: `该卡组命中当前房卡组禁限黑名单 ${dec.hits} 处，仍要直接推送给玩家吗？`,
         confirmText: "仍要推送",
         danger: true,
       }))
@@ -663,6 +814,21 @@ watch(
     if (before == null && now != null && !rawCode.value) {
       clearEmptyRetry();
       emptyRetryCount.value = 0;
+      loadPlayerDeck({ retryOnEmpty: false });
+    }
+  }
+);
+
+// 玩家大厅中途换卡组（含同师换卡）：监听 deck_sig 实时自动刷新，编辑中绝不强覆盖草稿
+watch(
+  () => props.player?.deck_sig,
+  (now, before) => {
+    if (!props.player || !now || !before || now === before || pushing.value || loading.value) {
+      return;
+    }
+    if (dirty.value) {
+      remoteDeckChangedNotice.value = true;
+    } else {
       loadPlayerDeck({ retryOnEmpty: false });
     }
   }
@@ -797,7 +963,23 @@ onUnmounted(() => {
           {{ copied ? "已复制" : "复制代码" }}
         </button>
 
+        <button
+          type="button"
+          class="surface-control inline-flex items-center gap-1.5 rounded-lg hover:bg-[var(--bg-hover)] px-3 py-2 text-xs font-medium text-[var(--ink)] cursor-pointer transition"
+          @click="openHistoryModal"
+        >
+          <History class="w-3.5 h-3.5 text-[var(--ink-2)]" />历史卡组
+        </button>
+
         <template v-if="canEdit">
+          <button
+            v-if="bannedDraftCount > 0"
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-[var(--pact-soft)] hover:bg-[var(--pact)] hover:text-white px-3 py-2 text-xs font-semibold text-[var(--pact)] cursor-pointer transition"
+            @click="removeAllBannedCards"
+          >
+            <ShieldAlert class="w-3.5 h-3.5" />一键删禁卡 (×{{ bannedDraftCount }})
+          </button>
           <button
             type="button"
             class="surface-control inline-flex items-center gap-1.5 rounded-lg hover:bg-[var(--bg-hover)] px-3 py-2 text-xs font-medium text-[var(--ink)] cursor-pointer transition"
@@ -823,14 +1005,133 @@ onUnmounted(() => {
           </button>
           <button
             type="button"
-            :disabled="validating || pushing || !draftCards.length"
-            class="inline-flex items-center gap-1.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] disabled:opacity-40 px-4 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer transition"
+            :disabled="validating || pushing || pinning || !draftCards.length"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] disabled:opacity-40 px-3.5 py-2 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer transition"
             @click="validateAndPush"
           >
             <Send class="w-3.5 h-3.5" />
-            {{ pushing ? "推送中..." : "校验并实时推送给玩家" }}
+            {{ pushing ? "推送中..." : "仅推送一次" }}
           </button>
+          <button
+            type="button"
+            :disabled="validating || pushing || pinning || !draftCards.length"
+            title="强制锁死这套卡组：大厅内玩家改任何师或卡组都会立刻被推回这套（跨阵营默认暂停提示；本局打完自动解锁）"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-[var(--pact)] hover:opacity-90 disabled:opacity-40 px-3.5 py-2 text-xs font-semibold text-white cursor-pointer transition"
+            @click="validateAndPushWithPin('any_division')"
+          >
+            <Lock class="w-3.5 h-3.5" />
+            {{ pinning ? "锁定中..." : "推并锁死这套" }}
+          </button>
+          <button
+            type="button"
+            :disabled="validating || pushing || pinning || !draftCards.length"
+            title="按师锁定：玩家换玩其他合法师放行，只要切回当前师就立刻强制推回这套（本局打完自动解锁）"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-[var(--nato)] hover:opacity-90 disabled:opacity-40 px-3.5 py-2 text-xs font-semibold text-white cursor-pointer transition"
+            @click="validateAndPushWithPin('by_division')"
+          >
+            <Lock class="w-3.5 h-3.5" />
+            {{ pinning ? "锁定中..." : "推并仅锁该师" }}
+          </button>
+          <label
+            class="inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-[var(--bg-subtle)] text-[11px] text-[var(--ink-2)] cursor-pointer select-none"
+            title="勾选后，开启强制卡组锁时也会在大厅内同步锁定该玩家阵营，防止切边规避"
+          >
+            <input v-model="lockAllianceChecked" type="checkbox" class="rounded cursor-pointer" />
+            <span>同时锁阵营</span>
+          </label>
         </template>
+      </div>
+    </div>
+
+    <!-- 当前生效中的强制卡组锁状态横幅 -->
+    <div
+      v-if="activePlayerPins.length"
+      class="rounded-2xl px-5 py-3 text-xs flex flex-wrap items-center justify-between gap-2"
+      :class="
+        activePlayerPins.some((p) => p.conflict_alliance)
+          ? 'bg-[var(--pact-soft)] text-[var(--pact)]'
+          : 'bg-[var(--nato-soft)] text-[var(--nato)]'
+      "
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <Lock class="w-4 h-4 shrink-0" />
+        <span class="font-semibold">当前已强制锁卡组：</span>
+        <span
+          v-for="pin in activePlayerPins"
+          :key="`${pin.mode}-${pin.target_division}`"
+          class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[var(--bg-surface)] text-[var(--ink)] border border-[var(--border)]"
+        >
+          <span>{{ pin.mode === "any_division" ? "全锁定" : "按师锁定" }}</span>
+          <span class="text-[var(--ink-2)]">· {{ pin.division_name }}</span>
+          <span v-if="pin.lock_alliance != null" class="text-[10px] font-medium text-[var(--nato)]">
+            · 锁{{ pin.lock_alliance === 0 ? "北约" : "华约" }}
+          </span>
+          <span v-if="pin.conflict_alliance" class="text-[10px] font-semibold text-[var(--pact)]">
+            · 跨阵营暂停中
+          </span>
+          <span v-if="pin.enforce_count > 0" class="font-mono text-[10px] text-[var(--ink-3)]">
+            拦截×{{ pin.enforce_count }}
+          </span>
+          <button
+            v-if="canEdit"
+            type="button"
+            :disabled="pinning"
+            class="ml-1 inline-flex items-center gap-0.5 text-[11px] font-semibold text-[var(--pact)] hover:underline cursor-pointer bg-transparent border-0 p-0"
+            @click="unlockPlayerPin(pin.mode === 'by_division' ? pin.target_division : undefined)"
+          >
+            <Unlock class="w-3 h-3" />解锁
+          </button>
+        </span>
+      </div>
+      <span class="text-[11px] opacity-80">开局后自动静默，本局打完自动解锁</span>
+    </div>
+
+    <!-- 玩家换卡组实时提醒横幅（仅编辑中不覆盖草稿时显示） -->
+    <div
+      v-if="remoteDeckChangedNotice"
+      class="rounded-2xl bg-[var(--warn-soft)] px-5 py-3 text-xs text-[var(--warn)] flex flex-wrap items-center justify-between gap-2"
+    >
+      <span>玩家刚刚在大厅更换了线上卡组，当前已保留你的未推送草稿。</span>
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          class="surface-control rounded-lg px-3 py-1 text-xs font-medium text-[var(--ink)] cursor-pointer"
+          @click="remoteDeckChangedNotice = false"
+        >
+          保留草稿
+        </button>
+        <button
+          type="button"
+          class="rounded-lg bg-[var(--cta-bg)] px-3 py-1 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer"
+          @click="loadPlayerDeck({ retryOnEmpty: false })"
+        >
+          同步最新卡组
+        </button>
+      </div>
+    </div>
+
+    <!-- 推送回执未确认提示 + 一键重试 -->
+    <div
+      v-if="pushUnverifiedCode && canEdit"
+      class="rounded-2xl bg-[var(--warn-soft)] px-5 py-3 text-xs text-[var(--warn)] flex flex-wrap items-center justify-between gap-2"
+    >
+      <span>上次推送指令已发送，但游戏房暂未回显新卡组（可能玩家刚切卡或网络抖动）。</span>
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          class="surface-control rounded-lg px-3 py-1 text-xs text-[var(--ink)] cursor-pointer"
+          @click="pushUnverifiedCode = ''"
+        >
+          忽略
+        </button>
+        <button
+          type="button"
+          :disabled="pushing"
+          class="rounded-lg bg-[var(--cta-bg)] px-3 py-1 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer disabled:opacity-40"
+          @click="pushCodeWithReceipt(pushUnverifiedCode)"
+        >
+          {{ pushing ? "重试中..." : "一键重试推送" }}
+        </button>
       </div>
     </div>
 
@@ -1489,6 +1790,71 @@ onUnmounted(() => {
             <Send class="w-3.5 h-3.5" />
             直接校验并推送给玩家
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ========== 4. 90 天历史卡组弹窗 ========== -->
+    <div
+      v-if="showHistoryModal"
+      class="modal-backdrop fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+      @click.self="showHistoryModal = false"
+    >
+      <div class="modal-panel surface-card w-full max-w-2xl max-h-[80vh] rounded-2xl flex flex-col overflow-hidden">
+        <div class="shrink-0 px-5 py-4 border-b border-[var(--border)] bg-[var(--bg-subtle)] flex items-center justify-between">
+          <div class="text-sm font-semibold text-[var(--ink)] flex items-center gap-2">
+            <History class="w-4 h-4 text-[var(--ink-2)]" />
+            <span>{{ player.name }} 的 90 天历史卡组（{{ historyItems.length }}）</span>
+          </div>
+          <button
+            type="button"
+            class="rounded-lg p-1 text-[var(--ink-2)] hover:text-[var(--ink)] cursor-pointer"
+            @click="showHistoryModal = false"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+        <div class="flex-1 min-h-0 overflow-y-auto p-4 space-y-2.5">
+          <div v-if="historyLoading" class="py-10 text-center text-xs text-[var(--ink-3)]">正在加载历史卡组...</div>
+          <div v-else-if="!historyItems.length" class="py-10 text-center text-xs text-[var(--ink-3)]">
+            暂无 90 天历史卡组记录（玩家携带卡组进房后自动去重沉淀）
+          </div>
+          <div
+            v-for="h in historyItems"
+            :key="h.deck_code"
+            class="surface-subtle rounded-xl p-3 flex flex-wrap items-center justify-between gap-2.5"
+          >
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex items-center gap-2 flex-wrap text-xs">
+                <span class="font-semibold text-[var(--ink)]">
+                  {{ h.division_name || (h.division_id ? `师 #${h.division_id}` : "未知师") }}
+                </span>
+                <span class="font-mono text-[11px] text-[var(--ink-2)]">×{{ h.seen_count }} 次</span>
+                <span class="text-[11px] text-[var(--ink-3)]">{{ formatHistoryTime(h.last_seen_at) }}</span>
+                <span v-if="h.room_id" class="font-mono text-[11px] text-[var(--ink-3)]">{{ h.room_id }}</span>
+              </div>
+              <div class="font-mono text-[11px] text-[var(--ink-3)] truncate" :title="h.deck_code">
+                {{ h.deck_code }}
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="surface-control rounded-lg px-2.5 py-1.5 text-xs text-[var(--ink)] cursor-pointer hover:bg-[var(--bg-hover)]"
+                @click="copyCode(h.deck_code)"
+              >
+                复制码
+              </button>
+              <button
+                v-if="canEdit"
+                type="button"
+                class="rounded-lg bg-[var(--cta-bg)] px-2.5 py-1.5 text-xs font-semibold text-[var(--cta-fg)] cursor-pointer hover:bg-[var(--cta-hover)]"
+                @click="loadHistoryDeckIntoDraft(h)"
+              >
+                导入查看
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </div>

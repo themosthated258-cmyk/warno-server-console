@@ -6,18 +6,17 @@ use axum::extract::State as AxumState;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::any;
-use chrono::{DateTime, Utc};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as HyperBuilder;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -28,7 +27,7 @@ use tower::ServiceExt;
 use warno_core::crypto::{
     cert_der_sha256_fingerprint, generate_self_signed_cert, pem_cert_to_der, redact_detail,
 };
-use warno_core::deck::guard_filter;
+use warno_core::deck::{guard_filter, parse_deck};
 use warno_core::eugen::{MAX_RCON_LEN, READONLY_RCON_HEADS};
 use warno_core::ini::{VALID_ROOM_RE, delete_backup, list_backups_with_diff, restore_backup};
 use warno_core::rcon::RconClient;
@@ -45,8 +44,11 @@ use crate::ops::{
     op_unban_dir, save_empty_restart_cfg, save_guard_cfg, should_empty_restart,
     validate_guard_entry, validate_ids,
 };
-use crate::parser::parse_line;
-use crate::state::{AGENT_BUILD, AGENT_VERSION, RoomState, SharedStates, now_epoch_f64};
+use crate::parser::{AlliancePushJob, GuardPushJob, parse_line};
+use crate::state::{
+    AGENT_BUILD, AGENT_VERSION, DeckPin, PinMode, RoomState, SharedStates, now_epoch_f64,
+    now_epoch_rounded,
+};
 use crate::telemetry::{TelemetrySnapshot, snapshot_to_json, spawn_telemetry_loop};
 
 pub const HTTP_IDLE_TIMEOUT_S: u64 = 90;
@@ -68,7 +70,8 @@ pub static AGENT_INSTANCE_ID: LazyLock<String> = LazyLock::new(|| {
     rand::rngs::OsRng.fill_bytes(&mut buf);
     hex::encode(buf)
 });
-pub static AGENT_STARTED_AT: LazyLock<i64> = LazyLock::new(|| Utc::now().timestamp());
+pub static AGENT_STARTED_AT: LazyLock<i64> =
+    LazyLock::new(warno_core::time_util::utc_now_timestamp);
 
 #[derive(Clone)]
 pub struct AppCtx {
@@ -88,6 +91,7 @@ pub struct AppCtx {
     pub log_wakes: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     pub last_upgrade_trigger: Arc<StdMutex<Option<Instant>>>,
     pub upgrade_log_path: Option<PathBuf>,
+    pub inotify_active: Arc<AtomicBool>,
     /// POST 请求体整体读取超时（默认 `BODY_READ_TIMEOUT_S`；回归测试可注入更短值）。
     pub body_read_timeout: Duration,
 }
@@ -121,6 +125,7 @@ impl AppCtx {
             log_wakes: Arc::new(StdMutex::new(HashMap::new())),
             last_upgrade_trigger: Arc::new(StdMutex::new(None)),
             upgrade_log_path: None,
+            inotify_active: Arc::new(AtomicBool::new(false)),
             body_read_timeout: Duration::from_secs(BODY_READ_TIMEOUT_S),
         }
     }
@@ -305,7 +310,7 @@ fn read_upgrade_log(override_path: Option<&Path>, max_lines: usize) -> Value {
     let updated_at = fs::metadata(p)
         .ok()
         .and_then(|m| m.modified().ok())
-        .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
+        .and_then(warno_core::time_util::utc_from_system_time_rfc3339);
     let mut bytes = Vec::new();
     if let Ok(mut f) = fs::File::open(p) {
         let start = byte_len.saturating_sub(UPGRADE_LOG_TAIL_BYTES);
@@ -500,9 +505,15 @@ async fn handle_health(ctx: &AppCtx) -> Response<Body> {
     };
     let mut containers = serde_json::Map::new();
     let mut total_mismatches = 0u64;
+    let mut active_pins = 0usize;
+    let mut pin_pushes = 0u64;
+    let mut pin_retry_fails = 0u64;
     for (name, st_arc) in rooms {
         let st = st_arc.lock().await;
         total_mismatches += st.roster_mismatches;
+        active_pins += st.deck_pins.len();
+        pin_pushes += st.guard_stats.pin_push;
+        pin_retry_fails += st.guard_stats.pin_retry_fail;
         let uptime_s = (now_epoch_f64() - st.started_at).max(0.0).round() as u64;
         containers.insert(
             name,
@@ -510,6 +521,7 @@ async fn handle_health(ctx: &AppCtx) -> Response<Body> {
                 "lines": st.line_count,
                 "log_ok": st.log_ok,
                 "uptime_s": uptime_s,
+                "active_pins": st.deck_pins.len(),
             }),
         );
     }
@@ -517,6 +529,12 @@ async fn handle_health(ctx: &AppCtx) -> Response<Body> {
     let sp_ok = *lock_unpoisoned(&ctx.selfprobe_ok);
     let sp_fails = *lock_unpoisoned(&ctx.selfprobe_fails);
     let alerts_count = ctx.telemetry.lock().map(|t| t.alerts.len()).unwrap_or(0);
+    let log_watch_mode = if cfg!(target_os = "linux") && ctx.inotify_active.load(Ordering::Relaxed)
+    {
+        "inotify"
+    } else {
+        "poll"
+    };
     json_resp(
         200,
         json!({
@@ -529,6 +547,10 @@ async fn handle_health(ctx: &AppCtx) -> Response<Body> {
             "selfprobe_fails": sp_fails,
             "roster_mismatches": total_mismatches,
             "telemetry_alerts": alerts_count,
+            "log_watch_mode": log_watch_mode,
+            "active_pins": active_pins,
+            "pin_pushes": pin_pushes,
+            "pin_retry_fails": pin_retry_fails,
             "upgrade_capable": agent_upgrade_capable(),
             "force_upgrade_capable": agent_force_upgrade_capable(),
             "instance_id": AGENT_INSTANCE_ID.as_str(),
@@ -834,6 +856,28 @@ async fn handle_get(
             }
             json_resp(200, json!({ "ok": true, "config": cfg }))
         }
+        "/deckpins" => {
+            if let Some(name) = query.get("container").filter(|s| !s.is_empty()) {
+                let Some(st_arc) = ctx.states.read().await.get(name.as_str()).cloned() else {
+                    return json_resp(
+                        404,
+                        json!({ "ok": false, "error": format!("未知容器 {name}") }),
+                    );
+                };
+                let pins = { st_arc.lock().await.deck_pins.clone() };
+                return json_resp(200, json!({ "ok": true, "container": name, "pins": pins }));
+            }
+            let rooms: Vec<(String, Arc<Mutex<RoomState>>)> = {
+                let g = ctx.states.read().await;
+                g.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            };
+            let mut all = serde_json::Map::new();
+            for (name, st_arc) in rooms {
+                let pins = { st_arc.lock().await.deck_pins.clone() };
+                all.insert(name, json!(pins));
+            }
+            json_resp(200, json!({ "ok": true, "pins": all }))
+        }
         "/emptyrestart" => {
             let enabled = *lock_unpoisoned(&ctx.empty_restart_enabled);
             json_resp(
@@ -909,12 +953,12 @@ async fn handle_get(
                 "endpoints": [
                     "GET /health", "GET /servers", "GET /state", "GET /states",
                     "GET /events", "GET /log", "GET /debug", "GET /maps",
-                    "GET /variables", "GET /deckguard", "GET /emptyrestart",
+                    "GET /variables", "GET /deckguard", "GET /deckpins", "GET /emptyrestart",
                     "GET /backups", "GET /upgrade-log",
                     "POST /ban", "POST /unban", "POST /ban-sync", "POST /admins",
                     "POST /maps", "POST /vars (410)", "POST /variables", "POST /rcon",
                     "POST /bans", "POST /restart", "POST /audit", "POST /deckguard",
-                    "POST /emptyrestart", "POST /meta", "POST /backups/restore",
+                    "POST /deckpin", "POST /emptyrestart", "POST /meta", "POST /backups/restore",
                     "POST /backups/delete", "POST /upgrade"
                 ]
             }),
@@ -1548,6 +1592,327 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                 json!({ "ok": true, "action": "deckguard", "container": room }),
             )
         }
+        "/deckpin" => {
+            let room = body.get("container").and_then(Value::as_str).unwrap_or("");
+            let Some(st_arc) = ctx.states.read().await.get(room).cloned() else {
+                return json_resp(
+                    400,
+                    json!({ "ok": false, "error": format!("未知房间: {room}") }),
+                );
+            };
+            let action = body
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("set")
+                .trim()
+                .to_ascii_lowercase();
+            let actor = body
+                .get("actor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(who)
+                .to_string();
+            if matches!(action.as_str(), "remove" | "delete" | "clear") {
+                let player_id = body
+                    .get("player_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or(if action == "clear" { "*" } else { "" });
+                if player_id.is_empty() {
+                    return json_resp(400, json!({ "ok": false, "error": "缺少 player_id" }));
+                }
+                let division_id = body
+                    .get("division_id")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let (removed, pins) = {
+                    let mut st = st_arc.lock().await;
+                    let n = st.remove_deck_pins(player_id, division_id);
+                    if n > 0 {
+                        st.emit(
+                            "deck_pin_removed",
+                            format!("管理员解除 {n} 条强制卡组锁"),
+                            vec![
+                                ("player_id", json!(player_id)),
+                                ("removed", json!(n)),
+                                ("actor", json!(actor)),
+                            ],
+                        );
+                    }
+                    (n, st.deck_pins.clone())
+                };
+                ctx.bump_rev();
+                ctx.audit.record(
+                    "deckpin_remove",
+                    json!({ "from": who, "actor": actor, "room": room, "player_id": player_id, "division_id": division_id, "removed": removed }),
+                );
+                return json_resp(
+                    200,
+                    json!({
+                        "ok": true,
+                        "action": "deckpin",
+                        "container": room,
+                        "removed": removed,
+                        "pins": pins,
+                    }),
+                );
+            }
+            if action != "set" {
+                return json_resp(
+                    400,
+                    json!({ "ok": false, "error": format!("未知 action: {action}") }),
+                );
+            }
+            let player_id = body
+                .get("player_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if player_id.is_empty() || !player_id.bytes().all(|b| b.is_ascii_digit()) {
+                return json_resp(
+                    400,
+                    json!({ "ok": false, "error": "player_id 必须为纯数字 EugNetId" }),
+                );
+            }
+            let deck_code = body
+                .get("deck_code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if deck_code.is_empty() || deck_code.len() > MAX_RCON_LEN {
+                return json_resp(400, json!({ "ok": false, "error": "deck_code 无效或过长" }));
+            }
+            let parsed = match parse_deck(deck_code) {
+                Ok(p) => p,
+                Err(e) => {
+                    return json_resp(
+                        400,
+                        json!({ "ok": false, "error": format!("卡组码无法解码: {e}") }),
+                    );
+                }
+            };
+            let mode = match body
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("any_division")
+                .trim()
+            {
+                "any_division" => PinMode::AnyDivision,
+                "by_division" => PinMode::ByDivision,
+                other => {
+                    return json_resp(
+                        400,
+                        json!({ "ok": false, "error": format!("mode 仅支持 any_division/by_division，收到: {other}") }),
+                    );
+                }
+            };
+            let lock_alliance = match body.get("lock_alliance") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_i64() {
+                    Some(0) => Some(0),
+                    Some(1) => Some(1),
+                    _ => {
+                        return json_resp(
+                            400,
+                            json!({ "ok": false, "error": "lock_alliance 仅支持 null / 0(北约) / 1(华约)" }),
+                        );
+                    }
+                },
+            };
+            let scope = body
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("room")
+                .to_string();
+            let persistent = body
+                .get("persistent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let expires_at = body.get("expires_at").and_then(Value::as_f64);
+            let (div_meta, _) = ctx.meta.snapshot_maps();
+            let target_coalition = div_meta.get(&parsed.division).and_then(|m| m.coal);
+            if let (Some(la), Some(tc)) = (lock_alliance, target_coalition)
+                && la != tc
+            {
+                return json_resp(
+                    400,
+                    json!({ "ok": false, "error": "锁阵营方向与目标卡组所属阵营不一致" }),
+                );
+            }
+            let division_name = body
+                .get("division_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("师 #{}", parsed.division));
+
+            // 写入锁状态并决定是否需要在大厅内立即执行首推
+            let (pin_saved, immediate_alliance, immediate_deck, conflict_alliance, cached_link) = {
+                let mut st = st_arc.lock().await;
+                let player_name = body
+                    .get("player_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        st.players
+                            .get(player_id)
+                            .map(|p| p.name.clone())
+                            .filter(|n| !n.is_empty())
+                    })
+                    .unwrap_or_else(|| player_id.to_string());
+                let (player_online, player_div, player_coal) = st
+                    .players
+                    .get(player_id)
+                    .map(|p| (p.online, p.division, p.coalition))
+                    .unwrap_or((false, None, None));
+                let in_lobby = st.is_lobby_phase();
+                let mut conflict = false;
+                let mut imm_alliance = None;
+                let mut imm_deck = None;
+                if in_lobby && player_online {
+                    if let Some(target_all) = lock_alliance
+                        && player_coal != Some(target_all)
+                    {
+                        imm_alliance = Some(target_all);
+                    }
+                    let effective_coal = lock_alliance.or(player_coal);
+                    if mode == PinMode::AnyDivision
+                        && let (Some(tc), Some(ec)) = (target_coalition, effective_coal)
+                        && tc != ec
+                    {
+                        conflict = true;
+                    } else if mode == PinMode::AnyDivision
+                        || (mode == PinMode::ByDivision && player_div == Some(parsed.division))
+                    {
+                        imm_deck = Some(deck_code.to_string());
+                    }
+                }
+                let pin = DeckPin {
+                    player_id: player_id.to_string(),
+                    player_name,
+                    mode,
+                    target_division: parsed.division,
+                    target_coalition,
+                    deck_code: deck_code.to_string(),
+                    division_name,
+                    lock_alliance,
+                    scope,
+                    persistent,
+                    expires_at,
+                    created_at: now_epoch_rounded(),
+                    created_by: actor.clone(),
+                    conflict_alliance: conflict,
+                    enforce_count: 0,
+                };
+                st.upsert_deck_pin(pin.clone());
+                st.emit(
+                    "deck_pin_set",
+                    format!(
+                        "管理员锁定玩家 {} 卡组（{}）",
+                        pin.player_name,
+                        if mode == PinMode::AnyDivision {
+                            "全锁定"
+                        } else {
+                            "按师锁定"
+                        }
+                    ),
+                    vec![
+                        ("player_id", json!(player_id)),
+                        ("mode", json!(mode)),
+                        ("division", json!(parsed.division)),
+                        ("lock_alliance", json!(lock_alliance)),
+                        ("actor", json!(actor)),
+                    ],
+                );
+                (pin, imm_alliance, imm_deck, conflict, st.rcon_link.clone())
+            };
+
+            let mut pushed = false;
+            let mut push_error: Option<String> = None;
+            if immediate_alliance.is_some() || immediate_deck.is_some() {
+                let link_opt = if let Some(l) = cached_link {
+                    Some(l)
+                } else if let Some(ep) = ctx.docker.rcon_endpoint(room).await {
+                    let c = Arc::new(RconClient::new(
+                        ep.host,
+                        ep.port,
+                        ep.password,
+                        Duration::from_secs(2),
+                        true,
+                    ));
+                    st_arc.lock().await.rcon_link = Some(c.clone());
+                    Some(c)
+                } else {
+                    None
+                };
+                if let Some(link) = link_opt {
+                    if let Some(target_all) = immediate_alliance {
+                        let cmd = format!("setpvar {player_id} PlayerAlliance {target_all}");
+                        if send_rcon_with_retry(&link, &cmd).await.is_ok() {
+                            st_arc
+                                .lock()
+                                .await
+                                .last_alliance_pushed
+                                .insert(player_id.to_string(), target_all);
+                        }
+                    }
+                    if let Some(code_to_push) = immediate_deck {
+                        let cmd = format!("setpvar {player_id} PlayerDeckContent {code_to_push}");
+                        match send_rcon_with_retry(&link, &cmd).await {
+                            Ok(_) => {
+                                pushed = true;
+                                let mut st = st_arc.lock().await;
+                                st.last_pushed
+                                    .insert(player_id.to_string(), code_to_push.clone());
+                            }
+                            Err(e) => {
+                                push_error = Some(e);
+                                let mut st = st_arc.lock().await;
+                                st.guard_stats.pin_retry_fail =
+                                    st.guard_stats.pin_retry_fail.saturating_add(1);
+                            }
+                        }
+                    }
+                    ctx.wake_room_log(room);
+                }
+            }
+            ctx.bump_rev();
+            let pins = { st_arc.lock().await.deck_pins.clone() };
+            ctx.audit.record(
+                "deckpin_set",
+                json!({
+                    "from": who,
+                    "actor": actor,
+                    "room": room,
+                    "player_id": player_id,
+                    "mode": mode,
+                    "division": parsed.division,
+                    "lock_alliance": lock_alliance,
+                    "pushed": pushed,
+                    "conflict_alliance": conflict_alliance,
+                    "push_error": push_error,
+                }),
+            );
+            json_resp(
+                200,
+                json!({
+                    "ok": true,
+                    "action": "deckpin",
+                    "container": room,
+                    "pin": pin_saved,
+                    "pushed": pushed,
+                    "conflict_alliance": conflict_alliance,
+                    "push_error": push_error,
+                    "pins": pins,
+                }),
+            )
+        }
         "/emptyrestart" => {
             let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
                 return json_resp(400, json!({ "ok": false, "error": "enabled 必须是布尔" }));
@@ -1688,7 +2053,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
             404,
             json!({
                 "ok": false,
-                "error": "未知写接口。支持 /ban /unban /ban-sync /admins /maps /vars /variables /rcon /bans /restart /audit /deckguard /emptyrestart /meta /backups/restore /backups/delete"
+                "error": "未知写接口。支持 /ban /unban /ban-sync /admins /maps /vars /variables /rcon /bans /restart /audit /deckguard /deckpin /emptyrestart /meta /backups/restore /backups/delete"
             }),
         ),
     }
@@ -1746,6 +2111,73 @@ pub fn load_or_generate_tls(
 // ============================================================
 //  容器日志追踪、RCON 轮询与后台守护协程
 // ============================================================
+
+/// 强制卡组/禁限回推 RCON 重试（最多 3 次，间隔 100ms），避免单次偶发抖动丢推。
+async fn send_rcon_with_retry(link: &Arc<RconClient>, cmd: &str) -> Result<String, String> {
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match link.command(cmd).await {
+            Ok(resp) => return Ok(resp),
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Linux 下使用内核 `inotify` 监听容器日志所在目录（防 logrotate/truncate 换 inode 失效），
+/// 一旦写入立即毫秒级唤醒日志读取循环；失败时静默降级为 100-250ms 兜底轮询。
+#[cfg(target_os = "linux")]
+fn spawn_dir_inotify_watcher(
+    log_path: &Path,
+    wake: Arc<Notify>,
+    active_flag: Arc<AtomicBool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    use futures_util::StreamExt;
+    use inotify::{Inotify, WatchMask};
+
+    let parent_dir = log_path.parent()?.to_path_buf();
+    let target_name = log_path.file_name().map(|n| n.to_os_string());
+    let inotify = Inotify::init().ok()?;
+    let mask = WatchMask::MODIFY | WatchMask::CREATE | WatchMask::MOVED_TO | WatchMask::CLOSE_WRITE;
+    if inotify.watches().add(&parent_dir, mask).is_err() {
+        return None;
+    }
+    let buf = [0u8; 4096];
+    let Ok(mut stream) = inotify.into_event_stream(buf) else {
+        return None;
+    };
+    active_flag.store(true, Ordering::Relaxed);
+    Some(tokio::spawn(async move {
+        while let Some(ev_res) = stream.next().await {
+            match ev_res {
+                Ok(ev) => {
+                    let matches = match (&target_name, ev.name) {
+                        (Some(expected), Some(actual)) => actual == expected.as_os_str(),
+                        _ => true,
+                    };
+                    if matches {
+                        wake.notify_one();
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_dir_inotify_watcher(
+    _log_path: &Path,
+    _wake: Arc<Notify>,
+    _active_flag: Arc<AtomicBool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    None
+}
 
 pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
     tokio::spawn(async move {
@@ -1866,11 +2298,24 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
             }
         });
 
-        // 自适应日志增量追踪循环（支持写操作后通过 log_wake 瞬时唤醒）
+        // 自适应日志增量追踪循环（Linux 下优先 inotify 目录监听毫秒级唤醒 + 250ms 兜底心跳）
         let log_wake = ctx.room_log_wake(&room);
+        let mut inotify_watched_path: Option<PathBuf> = None;
+        let mut inotify_handle: Option<tokio::task::JoinHandle<()>> = None;
+        let mut pid_push_hist: HashMap<String, VecDeque<Instant>> = HashMap::new();
         let mut last_activity = Instant::now();
         let mut last_container_check = Instant::now();
         loop {
+            if log_path != inotify_watched_path {
+                if let Some(h) = inotify_handle.take() {
+                    h.abort();
+                }
+                inotify_watched_path = log_path.clone();
+                if let Some(ref lp) = log_path {
+                    inotify_handle =
+                        spawn_dir_inotify_watcher(lp, log_wake.clone(), ctx.inotify_active.clone());
+                }
+            }
             let mut got_new = false;
             let tail_batch = if let Some(ref p) = log_path {
                 let p_c = p.clone();
@@ -1900,7 +2345,9 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
                 && !lines.is_empty()
             {
                 got_new = true;
-                let mut jobs = Vec::new();
+                // 同批次按 pid 合并去重：玩家高频刷切卡组时，只对每人保留最后一条目标任务
+                let mut guard_jobs: IndexMap<String, GuardPushJob> = IndexMap::new();
+                let mut alliance_jobs: IndexMap<String, AlliancePushJob> = IndexMap::new();
                 let mut roster_changed = false;
                 let mut has_material_event = false;
                 {
@@ -1921,37 +2368,108 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
                         if matches!(out.kind, Some("player_join" | "player_leave")) {
                             roster_changed = true;
                         }
+                        if let Some(ajob) = out.alliance_push {
+                            alliance_jobs.insert(ajob.pid.clone(), ajob);
+                        }
                         if let Some(job) = out.guard_push {
-                            jobs.push(job);
+                            guard_jobs.insert(job.pid.clone(), job);
                         }
                     }
                 }
                 if roster_changed {
                     roster_notify.notify_one();
                 }
-                if has_material_event || !jobs.is_empty() {
+                if has_material_event || !guard_jobs.is_empty() || !alliance_jobs.is_empty() {
                     ctx.bump_rev();
                 }
-                // 锁外异步执行卡组保安 RCON 回推
-                for job in jobs {
-                    let cmd = format!("setpvar {} PlayerDeckContent {}", job.pid, job.new_code);
-                    if let Ok(resp) = job.rcon_link.command(&cmd).await {
-                        {
-                            let mut st = st_arc.lock().await;
-                            st.last_pushed.insert(job.pid.clone(), job.new_code);
+                // 先执行锁阵营回推（若有）
+                for (_, ajob) in alliance_jobs {
+                    let cmd = format!(
+                        "setpvar {} PlayerAlliance {}",
+                        ajob.pid, ajob.target_alliance
+                    );
+                    match send_rcon_with_retry(&ajob.rcon_link, &cmd).await {
+                        Ok(resp) => {
+                            st_arc
+                                .lock()
+                                .await
+                                .last_alliance_pushed
+                                .insert(ajob.pid.clone(), ajob.target_alliance);
+                            ctx.audit.record(
+                                "pin_alliance_push",
+                                json!({ "room": ajob.room, "player": ajob.pid, "alliance": ajob.target_alliance, "resp": resp }),
+                            );
                         }
-                        let banned_ids = job
-                            .banned
-                            .iter()
-                            .filter_map(|b| u32::try_from(b.id).ok())
-                            .collect();
-                        let names = ctx.meta.unit_names_snapshot();
-                        let removed =
-                            guard_filter(&job.orig_code, &banned_ids, Some(&names)).removed;
-                        ctx.audit.record(
-                            "guard_push",
-                            json!({ "room": job.room, "player": job.pid, "removed": removed, "resp": resp }),
-                        );
+                        Err(e) => {
+                            {
+                                let mut st = st_arc.lock().await;
+                                st.guard_stats.pin_retry_fail =
+                                    st.guard_stats.pin_retry_fail.saturating_add(1);
+                            }
+                            ctx.audit.record(
+                                "pin_alliance_push_failed",
+                                json!({ "room": ajob.room, "player": ajob.pid, "error": e }),
+                            );
+                        }
+                    }
+                }
+                // 锁外异步执行强制卡组/禁限 RCON 回推（带单人温和防刷限流 + 3 次重试）
+                for (_, job) in guard_jobs {
+                    let now_inst = Instant::now();
+                    let hist = pid_push_hist.entry(job.pid.clone()).or_default();
+                    while hist
+                        .front()
+                        .is_some_and(|t| now_inst.duration_since(*t) > Duration::from_secs(1))
+                    {
+                        hist.pop_front();
+                    }
+                    if hist.len() >= 5 {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    hist.push_back(Instant::now());
+
+                    let cmd = format!("setpvar {} PlayerDeckContent {}", job.pid, job.new_code);
+                    match send_rcon_with_retry(&job.rcon_link, &cmd).await {
+                        Ok(resp) => {
+                            {
+                                let mut st = st_arc.lock().await;
+                                st.last_pushed.insert(job.pid.clone(), job.new_code);
+                            }
+                            if job.is_pin {
+                                ctx.audit.record(
+                                    "pin_push",
+                                    json!({ "room": job.room, "player": job.pid, "resp": resp }),
+                                );
+                            } else {
+                                let banned_ids = job
+                                    .banned
+                                    .iter()
+                                    .filter_map(|b| u32::try_from(b.id).ok())
+                                    .collect();
+                                let names = ctx.meta.unit_names_snapshot();
+                                let removed =
+                                    guard_filter(&job.orig_code, &banned_ids, Some(&names)).removed;
+                                ctx.audit.record(
+                                    "guard_push",
+                                    json!({ "room": job.room, "player": job.pid, "removed": removed, "resp": resp }),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if job.is_pin {
+                                let mut st = st_arc.lock().await;
+                                st.guard_stats.pin_retry_fail =
+                                    st.guard_stats.pin_retry_fail.saturating_add(1);
+                            }
+                            ctx.audit.record(
+                                if job.is_pin {
+                                    "pin_push_failed"
+                                } else {
+                                    "guard_push_failed"
+                                },
+                                json!({ "room": job.room, "player": job.pid, "error": e }),
+                            );
+                        }
                     }
                 }
             }
@@ -1978,17 +2496,17 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
             }
             let idle = last_activity.elapsed();
             let sleep_ms = if idle > Duration::from_secs(30) {
-                600
+                250
             } else if idle > Duration::from_secs(5) {
-                350
+                180
             } else {
-                200
+                100
             };
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
                 _ = log_wake.notified() => {
-                    // 给游戏容器短暂落盘时间后立即读日志，并重置为高频窗口
-                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    // 给容器短暂批量落盘窗口（10ms）后立即读日志，并重置为高频窗口
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                     last_activity = Instant::now();
                 }
             }

@@ -69,13 +69,26 @@ jobs:
         working-directory: rust
         run: cargo fmt --all -- --check
 
-      - name: Clippy
+      - name: Clippy (all targets)
         working-directory: rust
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Workspace unit tests
+      - name: Clippy (strict production crates)
+        working-directory: rust
+        run: cargo clippy -p warno-core -p warno-agent -p warno-web -p warno-cli --lib --bins -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::todo -D clippy::unimplemented
+
+      - name: Workspace unit tests (debug)
         working-directory: rust
         run: cargo test --workspace -- --test-threads=1
+
+      - name: Workspace unit tests (release)
+        working-directory: rust
+        run: cargo test --workspace --release -- --test-threads=1
+
+      - name: Dependency audit (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --manifest-path rust/Cargo.toml check
 
   tools-scripts:
     name: Tools & Changelog Unit Tests

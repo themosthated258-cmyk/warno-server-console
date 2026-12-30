@@ -1,6 +1,5 @@
 //! 内置看门狗（对齐 `watchdog/warno_watchdog.sh v2.2`，直读 `/proc/net/tcp(6)` 零子进程防误杀）。
 
-use chrono::Local;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
@@ -75,7 +74,7 @@ fn load_env_map(path: &Path) -> HashMap<String, String> {
 fn wlog(msg: &str) {
     println!(
         "{} [warno-watchdog] {msg}",
-        Local::now().format("%Y-%m-%d %H:%M:%S")
+        warno_core::time_util::local_now_ymd_hms()
     );
 }
 
@@ -310,7 +309,7 @@ async fn do_restart(docker: &DockerClient, cfg: &WatchdogConfig, name: &str, why
     let last_file = cfg.state_dir.join(format!("{name}.last"));
     let day_file = cfg.state_dir.join(format!("{name}.day"));
     let now = now_epoch_f64() as u64;
-    let today = Local::now().format("%Y-%m-%d").to_string();
+    let today = warno_core::time_util::local_now_ymd();
 
     if let Ok(s) = fs::read_to_string(&last_file)
         && let Ok(last_ts) = s.trim().parse::<u64>()

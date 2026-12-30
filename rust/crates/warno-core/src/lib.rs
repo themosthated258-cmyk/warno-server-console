@@ -9,6 +9,7 @@ pub mod ini;
 pub mod models;
 pub mod rcon;
 pub mod sync_util;
+pub mod time_util;
 
 /// 核心库统一错误类型。
 #[derive(Debug, thiserror::Error)]

@@ -326,7 +326,181 @@ impl OpsBridge {
             return Err(AgentError::http(400, None, "卡组码不合法或过长"));
         }
         let cmd = format!("setpvar {pid_t} PlayerDeckContent {code_t}");
-        self.rcon(room, &cmd, "deck_edit", user, ip).await
+        let mut res = self.rcon(room, &cmd, "deck_edit", user, ip).await?;
+
+        // 推送后短轮询核对游戏房是否已回显目标卡组码（最多 ~1s，给明确生效回执）
+        let mut verified = false;
+        let mut actual_code = String::new();
+        if let Ok((_canon, bare, cli)) = self.resolve(room) {
+            for _ in 0..4 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if let Ok(st) = cli.state(&bare, false).await
+                    && let Some(arr) = st.get("online_players").and_then(Value::as_array)
+                    && let Some(p) = arr
+                        .iter()
+                        .find(|x| x.get("id").and_then(Value::as_str) == Some(pid_t))
+                {
+                    actual_code = p
+                        .get("deck")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if actual_code == code_t {
+                        verified = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Value::Object(ref mut m) = res {
+            m.insert("verified".to_string(), Value::Bool(verified));
+            m.insert("actual_code".to_string(), Value::String(actual_code));
+        }
+        Ok(res)
+    }
+
+    pub async fn get_deck_pins(&self, room: &str) -> Result<Value, AgentError> {
+        let (canon, bare, cli) = self.resolve(room)?;
+        let mut res = cli.deckpins(Some(&bare)).await?;
+        if let Value::Object(ref mut m) = res {
+            m.insert("room".to_string(), Value::String(canon));
+        }
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_deck_pin(
+        &self,
+        room: &str,
+        pid: &str,
+        deck_code: &str,
+        mode: &str,
+        lock_alliance: Option<i64>,
+        player_name: Option<&str>,
+        scope: Option<&str>,
+        persistent: bool,
+        expires_at: Option<f64>,
+        user: Option<&AuthUser>,
+        ip: &str,
+    ) -> Result<Value, AgentError> {
+        let pid_t = pid.trim();
+        let code_t = deck_code.trim();
+        if !VALID_ID_RE.is_match(pid_t) {
+            return Err(AgentError::http(400, None, "玩家 ID 不合法"));
+        }
+        if code_t.is_empty() || code_t.contains(['\r', '\n', '\0']) || code_t.len() > MAX_RCON_LEN {
+            return Err(AgentError::http(400, None, "卡组码不合法或过长"));
+        }
+        let mode_t = match mode.trim() {
+            "" | "any_division" => "any_division",
+            "by_division" => "by_division",
+            _ => return Err(AgentError::http(400, None, "锁定模式无效")),
+        };
+        if let Some(a) = lock_alliance
+            && a != 0
+            && a != 1
+        {
+            return Err(AgentError::http(
+                400,
+                None,
+                "锁阵营参数仅支持 0(北约) / 1(华约)",
+            ));
+        }
+        let division_name = {
+            let eng = read_unpoisoned(&self.deck_engine);
+            eng.decode_deck(code_t, &HashSet::new())
+                .ok()
+                .map(|d| d.div_name)
+                .filter(|s| !s.is_empty())
+        };
+        let (canon, bare, cli) = self.resolve(room)?;
+        let actor = user.map(|u| u.username.as_str()).unwrap_or("");
+        let role = user.map(|u| u.role.as_str()).unwrap_or("");
+        let payload = json!({
+            "action": "set",
+            "container": bare,
+            "player_id": pid_t,
+            "player_name": player_name.unwrap_or(""),
+            "deck_code": code_t,
+            "division_name": division_name.unwrap_or_default(),
+            "mode": mode_t,
+            "lock_alliance": lock_alliance,
+            "scope": scope.unwrap_or("room"),
+            "persistent": persistent,
+            "expires_at": expires_at,
+            "actor": actor,
+        });
+        let mut res = cli.deckpin(&payload).await?;
+        self.store.poke_room(&canon);
+        if let Some(ref db) = self.db {
+            db.log_audit(
+                actor,
+                role,
+                ip,
+                "deck_pin_set",
+                &canon,
+                pid_t,
+                &json!({
+                    "mode": mode_t,
+                    "lock_alliance": lock_alliance,
+                    "pushed": res.get("pushed").and_then(Value::as_bool).unwrap_or(false),
+                    "conflict_alliance": res.get("conflict_alliance").and_then(Value::as_bool).unwrap_or(false),
+                }),
+                true,
+                "ok",
+            );
+        }
+        if let Value::Object(ref mut m) = res {
+            m.insert("room".to_string(), Value::String(canon));
+        }
+        Ok(res)
+    }
+
+    pub async fn remove_deck_pin(
+        &self,
+        room: &str,
+        pid: &str,
+        division_id: Option<u32>,
+        user: Option<&AuthUser>,
+        ip: &str,
+    ) -> Result<Value, AgentError> {
+        let pid_t = pid.trim();
+        if pid_t != "*" && !VALID_ID_RE.is_match(pid_t) {
+            return Err(AgentError::http(400, None, "玩家 ID 不合法"));
+        }
+        let (canon, bare, cli) = self.resolve(room)?;
+        let actor = user.map(|u| u.username.as_str()).unwrap_or("");
+        let role = user.map(|u| u.role.as_str()).unwrap_or("");
+        let payload = json!({
+            "action": "remove",
+            "container": bare,
+            "player_id": pid_t,
+            "division_id": division_id,
+            "actor": actor,
+        });
+        let mut res = cli.deckpin(&payload).await?;
+        self.store.poke_room(&canon);
+        if let Some(ref db) = self.db {
+            db.log_audit(
+                actor,
+                role,
+                ip,
+                "deck_pin_remove",
+                &canon,
+                pid_t,
+                &json!({
+                    "division_id": division_id,
+                    "removed": res.get("removed").and_then(Value::as_u64).unwrap_or(0),
+                }),
+                true,
+                "ok",
+            );
+        }
+        if let Value::Object(ref mut m) = res {
+            m.insert("room".to_string(), Value::String(canon));
+        }
+        Ok(res)
     }
 
     pub async fn setting(

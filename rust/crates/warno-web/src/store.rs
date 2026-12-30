@@ -1,6 +1,7 @@
 //! 房间状态聚合、400 条环形事件队列、多节点独立轮询与密码跨通道同步（对齐 `web/warno_web.py`）。
 
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -193,6 +194,16 @@ pub fn project_room(room: &Value) -> Value {
                     {
                         pm.insert("steam_id".to_string(), Value::String(s64.to_string()));
                     }
+                    if let Some(dk) = pm.get("deck").and_then(Value::as_str) {
+                        let trimmed = dk.trim();
+                        if !trimmed.is_empty() {
+                            let digest = Sha256::digest(trimmed.as_bytes());
+                            pm.insert(
+                                "deck_sig".to_string(),
+                                Value::String(hex::encode(&digest[..6])),
+                            );
+                        }
+                    }
                     pm.remove("ip");
                     pm.remove("deck");
                     pm.remove("steam64");
@@ -348,6 +359,7 @@ pub fn public_room_json(site_id: &str, cname: &str, raw: &Value) -> Value {
                 "coalition": pm.get("coalition").cloned().unwrap_or(Value::Null),
                 "ready": pm.get("ready").and_then(Value::as_bool).unwrap_or(false),
                 "hits": pm.get("hits").cloned().unwrap_or(Value::Null),
+                "deck_sig": pm.get("deck_sig").cloned().unwrap_or(Value::Null),
             }));
         }
     }
@@ -408,6 +420,29 @@ pub fn public_room_json(site_id: &str, cname: &str, raw: &Value) -> Value {
         .unwrap_or(Value::Null);
     let observers_count = json_i64(raw.get("observers_count"), 0);
     let recent_conn_anomalies = json_i64(raw.get("recent_conn_anomalies"), 0);
+    // 强制锁卡组摘要（不含原始 deck_code，保证与玩家卡组隐私口径一致，仅用于大厅徽章与总表实时刷新）
+    let mut deck_pins = Vec::new();
+    if let Some(arr) = raw.get("deck_pins").and_then(Value::as_array) {
+        for item in arr {
+            let Some(pm) = item.as_object() else { continue };
+            deck_pins.push(json!({
+                "player_id": pm.get("player_id").cloned().unwrap_or(Value::Null),
+                "player_name": pm.get("player_name").cloned().unwrap_or(Value::Null),
+                "mode": pm.get("mode").cloned().unwrap_or(Value::Null),
+                "target_division": pm.get("target_division").cloned().unwrap_or(Value::Null),
+                "target_coalition": pm.get("target_coalition").cloned().unwrap_or(Value::Null),
+                "division_name": pm.get("division_name").cloned().unwrap_or(Value::Null),
+                "lock_alliance": pm.get("lock_alliance").cloned().unwrap_or(Value::Null),
+                "scope": pm.get("scope").cloned().unwrap_or_else(|| json!("room")),
+                "persistent": pm.get("persistent").and_then(Value::as_bool).unwrap_or(false),
+                "expires_at": pm.get("expires_at").cloned().unwrap_or(Value::Null),
+                "created_at": pm.get("created_at").cloned().unwrap_or(Value::Null),
+                "created_by": pm.get("created_by").cloned().unwrap_or(Value::Null),
+                "conflict_alliance": pm.get("conflict_alliance").and_then(Value::as_bool).unwrap_or(false),
+                "enforce_count": pm.get("enforce_count").cloned().unwrap_or_else(|| json!(0)),
+            }));
+        }
+    }
 
     json!({
         "id": format!("{site_id}/{cname}"),
@@ -425,6 +460,7 @@ pub fn public_room_json(site_id: &str, cname: &str, raw: &Value) -> Value {
         "checked_at": raw.get("rcon_at").cloned().unwrap_or(Value::Null),
         "updated_at": now_epoch(),
         "players": players,
+        "deck_pins": deck_pins,
         "settings": Value::Object(safe_settings),
         "password_set": pw_set,
         "boot_count": boot_count,
@@ -1277,6 +1313,7 @@ fn ingest_rooms_into_stats(
     eng: &DeckEngine,
     stats: &StatsDB,
     player_cache: &mut HashMap<String, (String, String, Option<u32>, f64)>,
+    deck_cache: &mut HashMap<String, (String, f64)>,
     match_trackers: &mut HashMap<String, ActiveMatchTracker>,
 ) {
     let now = now_epoch();
@@ -1343,6 +1380,22 @@ fn ingest_rooms_into_stats(
                             now,
                         ),
                     );
+                }
+
+                // 1b) 沉淀 90 天去重历史卡组（仅存原始卡组字符串，卡组变动或距上次 >= 300s 才写盘）
+                let deck_code = p.get("deck").and_then(Value::as_str).unwrap_or("").trim();
+                if !deck_code.is_empty() {
+                    let should_write_deck = match deck_cache.get(eid) {
+                        None => true,
+                        Some((old_code, last_w)) => {
+                            old_code != deck_code || (now - *last_w >= 300.0)
+                        }
+                    };
+                    if should_write_deck {
+                        let _ = stats
+                            .record_player_deck(eid, deck_code, div_id, div_name, &room_id, now);
+                        deck_cache.insert(eid.to_string(), (deck_code.to_string(), now));
+                    }
                 }
             }
         }
@@ -1443,6 +1496,7 @@ pub fn spawn_site_pollers(
             let mut last_telemetry_at = std::time::Instant::now() - Duration::from_secs(60);
             let mut player_cache: HashMap<String, (String, String, Option<u32>, f64)> =
                 HashMap::new();
+            let mut deck_cache: HashMap<String, (String, f64)> = HashMap::new();
             let mut match_trackers: HashMap<String, ActiveMatchTracker> = HashMap::new();
             loop {
                 let wait_s = if last_rev.is_some() { 5 } else { 0 };
@@ -1482,6 +1536,7 @@ pub fn spawn_site_pollers(
                                     &eng_guard,
                                     st_db,
                                     &mut player_cache,
+                                    &mut deck_cache,
                                     &mut match_trackers,
                                 );
                             }

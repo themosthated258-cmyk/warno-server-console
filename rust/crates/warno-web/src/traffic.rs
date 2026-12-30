@@ -1,6 +1,5 @@
 //! 内存出站流量统计（对齐 `web/traffic.py`，UTC+8 日期桶，最多留 31 天）。
 
-use chrono::{FixedOffset, Utc};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -18,11 +17,7 @@ fn now_epoch() -> f64 {
 }
 
 fn today_cn() -> String {
-    if let Some(tz) = FixedOffset::east_opt(8 * 3600) {
-        Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string()
-    } else {
-        Utc::now().format("%Y-%m-%d").to_string()
-    }
+    warno_core::time_util::beijing_today_ymd()
 }
 
 fn round2(v: f64) -> f64 {

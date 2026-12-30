@@ -2,6 +2,7 @@
 name = "warno-web"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 warno-core = { path = "../warno-core" }
@@ -15,7 +16,6 @@ hex.workspace = true
 sha2.workspace = true
 rand.workspace = true
 subtle.workspace = true
-chrono.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 futures-util.workspace = true

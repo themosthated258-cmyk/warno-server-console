@@ -2,7 +2,6 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use chrono::Utc;
 use futures_util::stream::{self, StreamExt};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -305,7 +304,7 @@ impl DataSyncManager {
                 }
 
                 // 1) 备份旧文件
-                let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+                let ts = warno_core::time_util::utc_now_compact();
                 let tx_prefix = &tx_id_owned[..8];
                 let bak_name = format!("bak-{ts}-{tx_prefix}");
                 let bak_dir = mgr.backups_root().join(&bak_name);
@@ -409,7 +408,7 @@ impl DataSyncManager {
                         g.changed_images_count = 0;
                         g.estimated_download_bytes = 0;
                     }
-                    g.checked_at = Some(Utc::now().to_rfc3339());
+                    g.checked_at = Some(warno_core::time_util::utc_now_rfc3339());
                     g.error = None;
                 }
 
@@ -643,7 +642,7 @@ impl DataSyncManager {
             })
             .unwrap_or_default();
         let notice = DataUpdateNotice {
-            checked_at: Some(Utc::now().to_rfc3339()),
+            checked_at: Some(warno_core::time_util::utc_now_rfc3339()),
             has_update,
             current_version: self.store.data_version(),
             remote_version,
@@ -690,7 +689,7 @@ impl DataSyncManager {
         if feed_url.is_empty() {
             let cur = self.store.data_version();
             let mut g = self.update_notice.lock().unwrap_or_else(|e| e.into_inner());
-            g.checked_at = Some(Utc::now().to_rfc3339());
+            g.checked_at = Some(warno_core::time_util::utc_now_rfc3339());
             g.has_update = false;
             g.current_version = cur;
             g.error = None;
@@ -704,7 +703,7 @@ impl DataSyncManager {
                     .update_notice
                     .lock()
                     .unwrap_or_else(|err| err.into_inner());
-                g.checked_at = Some(Utc::now().to_rfc3339());
+                g.checked_at = Some(warno_core::time_util::utc_now_rfc3339());
                 g.current_version = cur;
                 g.error = Some(e);
                 g.clone()
@@ -893,7 +892,7 @@ impl DataSyncManager {
                 job_id: hex::encode(buf),
                 feed_url: feed_url.clone(),
                 stage: "checking".to_string(),
-                started_at: Some(Utc::now().to_rfc3339()),
+                started_at: Some(warno_core::time_util::utc_now_rfc3339()),
                 finished_at: None,
                 remote_version: String::new(),
                 total_files: 0,
@@ -931,7 +930,7 @@ impl DataSyncManager {
                     mgr.update_job(|g| {
                         g.state = "done".to_string();
                         g.stage = "done".to_string();
-                        g.finished_at = Some(Utc::now().to_rfc3339());
+                        g.finished_at = Some(warno_core::time_util::utc_now_rfc3339());
                         if !ver.is_empty() {
                             g.remote_version = ver.clone();
                         }
@@ -949,7 +948,7 @@ impl DataSyncManager {
                     mgr.update_job(|g| {
                         g.state = "error".to_string();
                         g.stage = "error".to_string();
-                        g.finished_at = Some(Utc::now().to_rfc3339());
+                        g.finished_at = Some(warno_core::time_util::utc_now_rfc3339());
                         g.message = format!("热更失败：{e}");
                         g.error = Some(e);
                     });

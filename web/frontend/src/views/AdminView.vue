@@ -273,8 +273,43 @@ const filterSource = ref("");
 const auditItems = ref<AuditLogItem[]>([]);
 const rconItems = ref<RconHistoryItem[]>([]);
 const traffic = ref<TrafficSnapshot | null>(null);
+const observability = ref<import("../types").ObservabilitySnapshot | null>(null);
+const registryStatus = ref<import("../types").RegistryStatus | null>(null);
+const registryAliasInput = ref("");
+const registrySaving = ref(false);
 
-// 配置快照与回滚（保安黑名单 / 地图轮换池 / 账号权限 / 永久配置 variables.ini / 封禁名单）
+async function loadRegistryStatus() {
+  try {
+    const res = await api.adminRegistry();
+    registryStatus.value = res.registry;
+    registryAliasInput.value = res.registry.site_alias || "";
+  } catch {
+    // 非超管或暂不可达时静默
+  }
+}
+
+async function saveRegistryConfig(nextEnabled?: boolean) {
+  if (!registryStatus.value) return;
+  registrySaving.value = true;
+  try {
+    const res = await api.updateAdminRegistry({
+      enabled: nextEnabled ?? registryStatus.value.enabled,
+      site_alias: registryAliasInput.value.trim(),
+    });
+    registryStatus.value = res.registry;
+    registryAliasInput.value = res.registry.site_alias || "";
+    toast(
+      res.registry.enabled ? "已开启并保存公益社区玩家速查库配置" : "已关闭公益社区玩家速查库（零外网请求）",
+      "success"
+    );
+  } catch (e: any) {
+    toast(e?.message || "保存公益速查库配置失败", "error");
+  } finally {
+    registrySaving.value = false;
+  }
+}
+
+// 配置快照与回滚（禁限黑名单 / 地图轮换池 / 账号权限 / 永久配置 variables.ini / 封禁名单）
 const snapshots = ref<ConfigSnapshotItem[]>([]);
 const snapFilterScope = ref<"" | "guard" | "rotation" | "users" | "variables" | "bans">("");
 const snapCreateScope = ref<"guard" | "rotation" | "users" | "variables" | "bans">("guard");
@@ -287,7 +322,7 @@ const backupModalOpen = ref(false);
 const backupRoomId = ref("");
 
 const SNAP_SCOPE_LABELS: Record<string, string> = {
-  guard: "卡组保安",
+  guard: "卡组禁限",
   rotation: "地图轮换池",
   users: "账号权限",
   variables: "永久配置 (variables.ini)",
@@ -458,6 +493,7 @@ async function loadTraffic() {
   try {
     const res = await api.traffic();
     traffic.value = res.traffic;
+    observability.value = res.observability ?? null;
   } catch (e: any) {
     toast(e?.message || "读取流量统计失败", "error");
   }
@@ -583,6 +619,7 @@ watch(adminSubTab, (tab) => {
   if (tab === "sync") {
     void refreshSyncStatus();
     void refreshDataUpdateNotice(false);
+    void loadRegistryStatus();
   }
 });
 
@@ -603,6 +640,7 @@ onMounted(() => {
   loadTraffic();
   refreshSyncStatus();
   refreshDataUpdateNotice(false);
+  loadRegistryStatus();
   document.addEventListener("keydown", onKeydown);
 });
 
@@ -887,7 +925,7 @@ onUnmounted(() => {
           <div>
             <h2 class="text-sm font-semibold text-[var(--ink)]">配置快照与一键回滚</h2>
             <p class="text-xs text-[var(--ink-2)] mt-0.5">
-              每次修改「卡组保安 / 地图轮换池 / 账号权限 / 永久配置 (variables.ini) / 封禁名单」前都会自动留存快照（每类保留最近 30 份，自动留存 7 天，过期自动清理）；「永久配置」回滚仅写回 variables.ini，「封禁名单」回滚仅写回 banned_clients.ini，均不自动重启房间（其余快照也绝不触碰 variables.ini）。
+              每次修改「卡组禁限 / 地图轮换池 / 账号权限 / 永久配置 (variables.ini) / 封禁名单」前都会自动留存快照（每类保留最近 30 份，自动留存 7 天，过期自动清理）；「永久配置」回滚仅写回 variables.ini，「封禁名单」回滚仅写回 banned_clients.ini，均不自动重启房间（其余快照也绝不触碰 variables.ini）。
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-1.5">
@@ -913,7 +951,7 @@ onUnmounted(() => {
             v-model="snapCreateScope"
             class="surface-control rounded-lg px-3 py-1.5 text-xs text-[var(--ink)]"
           >
-            <option value="guard">卡组保安黑名单</option>
+            <option value="guard">卡组禁限黑名单</option>
             <option value="rotation">地图轮换池</option>
             <option value="variables">永久配置 (variables.ini)</option>
             <option value="bans">封禁名单 (banned_clients.ini)</option>
@@ -958,7 +996,7 @@ onUnmounted(() => {
             <button
               v-for="opt in [
                 { k: '', l: '全部' },
-                { k: 'guard', l: '卡组保安' },
+                { k: 'guard', l: '卡组禁限' },
                 { k: 'rotation', l: '地图轮换池' },
                 { k: 'variables', l: '永久配置 (variables.ini)' },
                 { k: 'bans', l: '封禁名单' },
@@ -1035,7 +1073,7 @@ onUnmounted(() => {
               </tr>
               <tr v-if="!snapshots.length">
                 <td colspan="6" class="px-4 py-10 text-center text-[var(--ink-3)]">
-                  暂无配置快照（修改保安/轮换池/账号/永久配置/封禁名单时会自动保存，也可在上方手动拍快照）
+                  暂无配置快照（修改卡组禁限/轮换池/账号/永久配置/封禁名单时会自动保存，也可在上方手动拍快照）
                 </td>
               </tr>
             </tbody>
@@ -1069,6 +1107,15 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <div v-if="observability" class="surface-card rounded-2xl p-5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-sm font-semibold text-[var(--ink)]">API 延迟心率与错误率（近 {{ observability.sample_count }} 次）</h3>
+          <span class="font-mono text-xs text-[var(--ink-2)]">
+            P50 {{ observability.p50_ms }}ms · P95 {{ observability.p95_ms }}ms · P99 {{ observability.p99_ms }}ms · 5xx {{ observability.err_5xx_rate_pct }}%
+          </span>
+        </div>
+      </div>
+
       <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
         <div class="surface-card rounded-2xl p-5 space-y-2.5">
           <h3 class="text-sm font-semibold text-[var(--ink)]">按类型分布</h3>
@@ -1088,6 +1135,70 @@ onUnmounted(() => {
     </div>
 
     <div v-if="adminSubTab === 'sync'" class="space-y-4">
+      <!-- 公益社区玩家速查库开关与隐私明示 -->
+      <div v-if="registryStatus" class="surface-card rounded-2xl p-5 space-y-3.5">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div class="space-y-1">
+            <div class="flex items-center gap-2 flex-wrap">
+              <h2 class="text-sm font-semibold text-[var(--ink)]">公益社区玩家速查库（跨服 EugNet ↔ Steam64 对照）</h2>
+              <span
+                class="status-tag"
+                :class="!registryStatus.enabled ? 'is-neutral' : registryStatus.degraded ? 'is-warn' : 'is-ok'"
+              >
+                {{
+                  !registryStatus.enabled
+                    ? "已关闭（0 外网请求）"
+                    : registryStatus.degraded
+                    ? "已降级（不影响本机）"
+                    : "已开启 · 正常"
+                }}
+              </span>
+            </div>
+            <p class="text-xs text-[var(--ink-2)]">
+              仅共享 5 项公开信息（EugNet ID、Steam64、玩家昵称、下方公开代号、最后出现时间），<strong>绝不上传玩家 IP、卡组码或私密房间名</strong>。每台服务器使用独立随机节点凭据，24 小时变更去重，可随时一键关闭。
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="registryStatus.enabled"
+            :disabled="registrySaving"
+            class="switch-btn shrink-0"
+            :class="registryStatus.enabled ? 'is-on' : ''"
+            @click="saveRegistryConfig(!registryStatus.enabled)"
+          >
+            <span class="switch-thumb" />
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2.5 text-xs">
+          <input
+            v-model="registryAliasInput"
+            type="text"
+            maxlength="48"
+            placeholder="公开站点代号（留空自动显示匿名代号，如 服主#a3f9，绝不上报真实房间名）"
+            class="surface-control flex-1 min-w-[260px] rounded-xl px-3.5 py-2 text-xs text-[var(--ink)] placeholder-[var(--ink-3)] focus:outline-none"
+          />
+          <button
+            type="button"
+            :disabled="registrySaving"
+            class="btn btn-primary"
+            @click="saveRegistryConfig()"
+          >
+            {{ registrySaving ? "保存中..." : "保存公开代号" }}
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-[var(--ink-3)]">
+          <span>当前对外代号：{{ registryStatus.effective_alias }}</span>
+          <span>累计增量同步：{{ registryStatus.total_synced }} 条</span>
+          <span v-if="registryStatus.last_sync_at">最近同步：{{ fmtTs(registryStatus.last_sync_at) }}</span>
+          <span v-if="registryStatus.degraded && registryStatus.last_error" class="text-[var(--warn)]">
+            降级原因：{{ registryStatus.last_error }}
+          </span>
+        </div>
+      </div>
+
       <div class="surface-card rounded-2xl p-5 space-y-4">
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div>

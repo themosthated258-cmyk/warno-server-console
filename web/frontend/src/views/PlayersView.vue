@@ -64,6 +64,29 @@ const hideEmpty = ref(false);
 const search = ref("");
 const busyKey = ref("");
 
+const playerPinMap = computed(() => {
+  const m = new Map<string, NonNullable<typeof currentRoom.value>["deck_pins"]>();
+  for (const pin of currentRoom.value?.deck_pins || []) {
+    const arr = m.get(pin.player_id) || [];
+    arr.push(pin);
+    m.set(pin.player_id, arr);
+  }
+  return m;
+});
+
+function pinBadgeTitle(pid: string): string {
+  const pins = playerPinMap.value.get(pid);
+  if (!pins || !pins.length) return "";
+  return pins
+    .map((pin) => {
+      const m = pin.mode === "any_division" ? "全锁定" : "按师锁定";
+      const all = pin.lock_alliance != null ? ` · 锁${pin.lock_alliance === 0 ? "北约" : "华约"}` : "";
+      const c = pin.conflict_alliance ? " · 跨阵营暂停中" : "";
+      return `${m}：${pin.division_name}${all}${c}`;
+    })
+    .join("；") + "（点击查看或解锁）";
+}
+
 const roomSectionTabs = computed<Array<{ key: LobbySideTab; label: string; show: boolean }>>(() => {
   const c = currentRoom.value?.id;
   const raw: Array<{ key: LobbySideTab; label: string; show: boolean }> = [
@@ -72,7 +95,7 @@ const roomSectionTabs = computed<Array<{ key: LobbySideTab; label: string; show:
     { key: "maps", label: "地图池", show: true },
     { key: "settings", label: "实时参数", show: true },
     { key: "variables", label: "永久配置", show: can("config_edit", c) || can("room_ops", c) },
-    { key: "guard", label: "卡组保安", show: true },
+    { key: "guard", label: "卡组禁限", show: true },
     { key: "rcon", label: "RCON", show: can("rcon", c) },
     { key: "bans", label: "封禁名单", show: can("ban", c) },
   ];
@@ -261,7 +284,7 @@ const SIDE_TAB_LABELS: Record<string, string> = {
   maps: "地图池",
   settings: "实时参数 (RCON)",
   variables: "永久配置 (INI)",
-  guard: "保安",
+  guard: "禁限",
   rcon: "RCON",
   bans: "封禁",
 };
@@ -721,7 +744,7 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <!-- 全宽单排 Apple 分段控制台（阵营玩家 / 离线操作 / 地图池 / 实时参数 / 永久配置 / 卡组保安 / RCON / 封禁名单） -->
+    <!-- 全宽单排 Apple 分段控制台（阵营玩家 / 离线操作 / 地图池 / 实时参数 / 永久配置 / 卡组禁限 / RCON / 封禁名单） -->
     <div class="overflow-x-auto pb-0.5">
       <div class="segmented-track min-w-max" role="tablist" aria-label="房间控制分段">
         <button
@@ -858,6 +881,20 @@ onUnmounted(() => {
                       <span v-if="(p.hits || 0) > 0" class="status-tag is-danger">
                         禁卡×{{ p.hits }}
                       </span>
+                      <button
+                        v-if="playerPinMap.has(p.id)"
+                        type="button"
+                        class="inline-flex items-center justify-center rounded px-1 py-0.5 cursor-pointer border-0"
+                        :class="
+                          playerPinMap.get(p.id)?.some((x) => x.conflict_alliance)
+                            ? 'bg-[var(--pact-soft)] text-[var(--pact)]'
+                            : 'bg-[var(--nato-soft)] text-[var(--nato)]'
+                        "
+                        :title="pinBadgeTitle(p.id)"
+                        @click="emit('open-deck', { room: currentRoom.id, player: p })"
+                      >
+                        <Lock class="w-3 h-3" />
+                      </button>
                     </div>
                     <div class="flex items-center gap-2 flex-wrap mt-1 text-xs text-[var(--ink-2)]">
                       <button
@@ -993,6 +1030,20 @@ onUnmounted(() => {
                       <span v-if="(p.hits || 0) > 0" class="status-tag is-danger">
                         禁卡×{{ p.hits }}
                       </span>
+                      <button
+                        v-if="playerPinMap.has(p.id)"
+                        type="button"
+                        class="inline-flex items-center justify-center rounded px-1 py-0.5 cursor-pointer border-0"
+                        :class="
+                          playerPinMap.get(p.id)?.some((x) => x.conflict_alliance)
+                            ? 'bg-[var(--pact-soft)] text-[var(--pact)]'
+                            : 'bg-[var(--nato-soft)] text-[var(--nato)]'
+                        "
+                        :title="pinBadgeTitle(p.id)"
+                        @click="emit('open-deck', { room: currentRoom.id, player: p })"
+                      >
+                        <Lock class="w-3 h-3" />
+                      </button>
                     </div>
                     <div class="flex items-center gap-2 flex-wrap mt-1 text-xs text-[var(--ink-2)]">
                       <button
@@ -1196,6 +1247,20 @@ onUnmounted(() => {
                       <div class="min-w-0">
                         <div class="flex items-center gap-1.5 flex-wrap">
                           <span class="font-medium text-sm text-[var(--ink)]">{{ p.name }}</span>
+                          <button
+                            v-if="playerPinMap.has(p.id)"
+                            type="button"
+                            class="inline-flex items-center justify-center rounded px-1 py-0.5 cursor-pointer border-0"
+                            :class="
+                              playerPinMap.get(p.id)?.some((x) => x.conflict_alliance)
+                                ? 'bg-[var(--pact-soft)] text-[var(--pact)]'
+                                : 'bg-[var(--nato-soft)] text-[var(--nato)]'
+                            "
+                            :title="pinBadgeTitle(p.id)"
+                            @click="emit('open-deck', { room: currentRoom.id, player: p })"
+                          >
+                            <Lock class="w-3 h-3" />
+                          </button>
                           <span
                             v-if="p.original_name && p.original_name !== p.name"
                             class="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] text-[var(--ink-3)]"
@@ -1416,7 +1481,7 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <!-- 其余全宽房控页签（地图池 / 实时参数 / 永久配置 / 卡组保安 / RCON / 封禁名单） -->
+    <!-- 其余全宽房控页签（地图池 / 实时参数 / 永久配置 / 卡组禁限 / RCON / 封禁名单） -->
     <LobbyControlPanel v-else :hide-tabs="true" />
 
     <!-- 改名弹窗（含原始名字展示 & 一键还原原名） -->

@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   FileText,
   History,
+  Lock,
   Map as MapIcon,
   Plus,
   RefreshCw,
@@ -20,6 +21,7 @@ import {
   Terminal,
   Trash2,
   Undo2,
+  Unlock,
   X,
   Zap,
 } from "lucide-vue-next";
@@ -91,7 +93,7 @@ const tabs = computed<Array<{ key: LobbySideTab; label: string; show: boolean }>
     { key: "maps", label: "地图池", show: true },
     { key: "settings", label: "实时参数", show: true },
     { key: "variables", label: "永久配置", show: can("config_edit", c) || can("room_ops", c) },
-    { key: "guard", label: "保安", show: true },
+    { key: "guard", label: "禁限", show: true },
     { key: "rcon", label: "RCON", show: can("rcon", c) },
     { key: "bans", label: "封禁", show: can("ban", c) },
   ];
@@ -471,9 +473,25 @@ async function doRestart() {
   }
 }
 
-// ---- 卡组保安 ----
+// ---- 卡组禁限 ----
 const guardLoading = ref(false);
 const guardSaving = ref(false);
+const pinRemovingKey = ref("");
+const activeRoomPins = computed(() => currentRoom.value?.deck_pins || []);
+
+async function removeRoomPin(playerId: string, divisionId?: number) {
+  if (!currentRoom.value) return;
+  const key = `${playerId}:${divisionId ?? "*"}`;
+  pinRemovingKey.value = key;
+  try {
+    await api.removeDeckPin(currentRoom.value.id, playerId, divisionId);
+    toast(playerId === "*" ? "已清空本房全部强制卡组锁" : "已解除该玩家的强制卡组锁", "success");
+  } catch (e: any) {
+    toast(e?.message || "解除锁失败", "error");
+  } finally {
+    pinRemovingKey.value = "";
+  }
+}
 const guardEnabled = ref(false);
 const guardBanned = ref<GuardUnit[]>([]);
 const unitSearch = ref("");
@@ -555,11 +573,11 @@ async function saveGuard() {
       lastRescan.value = res.rescan || null;
     }
     toast(
-      res.enabled ? `已保存并回推 ${pushedCount} 名玩家卡组` : "保安配置已保存（当前已关闭）",
+      res.enabled ? `已保存并回推 ${pushedCount} 名玩家卡组` : "禁限配置已保存（当前已关闭）",
       "success"
     );
   } catch (e: any) {
-    toast(e?.message || "保存保安配置失败", "error");
+    toast(e?.message || "保存禁限配置失败", "error");
   } finally {
     guardSaving.value = false;
   }
@@ -602,7 +620,7 @@ const currentRconLogs = computed(() => {
 
 const SOURCE_LABELS: Record<string, string> = {
   action: "一键操作",
-  guard: "保安回推",
+  guard: "禁限回推",
   deck_edit: "卡组推送",
   console: "控制台",
   variables: "永久配置同步",
@@ -2271,14 +2289,14 @@ onMounted(async () => {
         </template>
       </template>
 
-      <!-- 3. 卡组保安 -->
+      <!-- 3. 卡组禁限 -->
       <template v-else-if="activeSubTab === 'guard'">
         <div class="grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-6">
         <div class="space-y-4 min-w-0">
         <div class="flex items-center justify-between gap-2 pb-3 border-b border-[var(--border)]">
           <div>
             <div class="font-semibold text-[var(--ink)] flex items-center gap-1.5">
-              <ShieldCheck class="w-4 h-4 text-[var(--ok)]" />自动合规卡组保安
+              <ShieldCheck class="w-4 h-4 text-[var(--ok)]" />自动合规卡组禁限
             </div>
             <div class="text-[11px] text-[var(--ink-2)] mt-0.5">保存后全房复扫并自动回推</div>
           </div>
@@ -2411,6 +2429,74 @@ onMounted(async () => {
           <div class="font-semibold flex items-center gap-1">
             <CheckCircle2 class="w-3.5 h-3.5" />
             扫描 {{ lastRescan.scanned }} 人，回推 {{ lastRescan.pushed?.length || 0 }} 人
+          </div>
+        </div>
+
+        <!-- 本房强制锁卡组总表 -->
+        <div class="pt-4 mt-2 border-t border-[var(--border)] space-y-3">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div>
+              <div class="font-semibold text-[var(--ink)] flex items-center gap-1.5">
+                <Lock class="w-4 h-4 text-[var(--nato)]" />
+                本房强制锁卡组总表（{{ activeRoomPins.length }}）
+              </div>
+              <div class="text-[11px] text-[var(--ink-2)] mt-0.5">
+                在玩家卡组抽屉里开启；开局后静默零干扰，本局打完自动解锁
+              </div>
+            </div>
+            <button
+              v-if="activeRoomPins.length && can('deck_edit', currentRoom.id)"
+              type="button"
+              :disabled="pinRemovingKey === '*:*'"
+              class="btn btn-sm btn-danger"
+              @click="removeRoomPin('*')"
+            >
+              <Unlock class="w-3.5 h-3.5" />清空本房全部锁
+            </button>
+          </div>
+
+          <div v-if="activeRoomPins.length" class="space-y-2">
+            <div
+              v-for="pin in activeRoomPins"
+              :key="`${pin.player_id}-${pin.mode}-${pin.target_division}`"
+              class="surface-subtle px-3 py-2.5 flex items-center justify-between gap-3 flex-wrap"
+            >
+              <div class="min-w-0 space-y-1">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <strong class="text-xs text-[var(--ink)]">{{ pin.player_name }}</strong>
+                  <span class="font-mono text-[11px] text-[var(--ink-3)]">#{{ pin.player_id }}</span>
+                  <span
+                    class="status-tag"
+                    :class="pin.mode === 'any_division' ? 'is-pact' : 'is-nato'"
+                  >
+                    {{ pin.mode === "any_division" ? "全锁定" : "按师锁定" }}
+                  </span>
+                  <span v-if="pin.lock_alliance != null" class="status-tag is-neutral">
+                    锁{{ pin.lock_alliance === 0 ? "北约" : "华约" }}
+                  </span>
+                  <span v-if="pin.conflict_alliance" class="status-tag is-danger">
+                    跨阵营暂停中
+                  </span>
+                </div>
+                <div class="text-[11px] text-[var(--ink-2)] flex items-center gap-2 flex-wrap">
+                  <span>目标：{{ pin.division_name }}</span>
+                  <span class="font-mono text-[var(--ink-3)]">· 拦截 ×{{ pin.enforce_count }}</span>
+                  <span v-if="pin.created_by" class="text-[var(--ink-3)]">· 操作人 {{ pin.created_by }}</span>
+                </div>
+              </div>
+              <button
+                v-if="can('deck_edit', currentRoom.id)"
+                type="button"
+                :disabled="pinRemovingKey === `${pin.player_id}:${pin.mode === 'by_division' ? pin.target_division : '*'}`"
+                class="btn btn-sm btn-subtle shrink-0"
+                @click="removeRoomPin(pin.player_id, pin.mode === 'by_division' ? pin.target_division : undefined)"
+              >
+                <Unlock class="w-3.5 h-3.5" />解锁
+              </button>
+            </div>
+          </div>
+          <div v-else class="text-[11px] text-[var(--ink-3)]">
+            当前房间没有生效中的强制卡组锁
           </div>
         </div>
       </template>

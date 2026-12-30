@@ -82,7 +82,7 @@ const PERM_LABELS_DEFAULT: Record<PermKey, string> = {
   moderate: "踢出 / 跳边 / 改名",
   ban: "封禁 / 解封管理",
   room_ops: "换图 / 设置 / 重启房间",
-  guard: "卡组保安黑名单",
+  guard: "卡组禁限黑名单",
   deck_edit: "实时卡组编辑推送",
   rcon: "RCON 控制台指令",
   config_edit: "永久配置 (variables.ini)",

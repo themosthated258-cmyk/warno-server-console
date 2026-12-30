@@ -1,6 +1,5 @@
 //! 控制台程序新版自动巡检（GitHub Releases）与升级命令提示。
 
-use chrono::{DateTime, Utc};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
@@ -161,7 +160,7 @@ pub fn read_local_upgrade_log_from_path(p: &Path, max_lines: usize) -> Value {
     let updated_at = std::fs::metadata(p)
         .ok()
         .and_then(|m| m.modified().ok())
-        .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
+        .and_then(warno_core::time_util::utc_from_system_time_rfc3339);
     let mut bytes = Vec::new();
     if let Ok(mut f) = File::open(p) {
         let start = byte_len.saturating_sub(UPGRADE_LOG_TAIL_BYTES);
@@ -406,7 +405,7 @@ pub fn parse_github_release_json(
         release_name,
         release_notes,
         published_at,
-        checked_at: Utc::now().to_rfc3339(),
+        checked_at: warno_core::time_util::utc_now_rfc3339(),
         upgrade_command: DEFAULT_UPGRADE_COMMAND.to_string(),
         error: None,
     })
@@ -708,7 +707,7 @@ impl AppUpdateManager {
     }
 
     async fn sync_installed_release_after_success(&self, notice: &AppUpdateNotice) {
-        let now = Utc::now().to_rfc3339();
+        let now = warno_core::time_util::utc_now_rfc3339();
         if normalize_version(&notice.latest_version) == normalize_version(&self.current_version) {
             let notes = InstalledReleaseNotes {
                 version: self.current_version.clone(),
@@ -795,7 +794,7 @@ impl AppUpdateManager {
                 release_name: String::new(),
                 release_notes: String::new(),
                 published_at: String::new(),
-                checked_at: Utc::now().to_rfc3339(),
+                checked_at: warno_core::time_util::utc_now_rfc3339(),
                 upgrade_command: DEFAULT_UPGRADE_COMMAND.to_string(),
                 error: Some(err),
             },

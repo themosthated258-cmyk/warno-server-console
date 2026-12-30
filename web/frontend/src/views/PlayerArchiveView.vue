@@ -1,11 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { Ban, Check, Copy, Lock, RefreshCw, Search, Unlock, Users, X } from "lucide-vue-next";
+import { Ban, Check, Copy, Globe, History, Lock, RefreshCw, Search, Unlock, Users, X } from "lucide-vue-next";
 import { api } from "../api";
 import SteamAvatar from "../components/SteamAvatar.vue";
 import { useAppState } from "../composables/useAppState";
 import { prefetchAvatars } from "../composables/useAvatars";
-import type { PlayerArchiveItem } from "../types";
+import type {
+  DecodedDeck,
+  PlayerArchiveItem,
+  PlayerDeckHistoryItem,
+  RegistryLookupResponse,
+} from "../types";
 
 const { divisions, isAdminPlus, toast } = useAppState();
 
@@ -17,6 +22,76 @@ const totalPlayers = ref(0);
 const items = ref<PlayerArchiveItem[]>([]);
 const copiedKey = ref("");
 const nowSec = ref(Math.floor(Date.now() / 1000));
+const expandedDecks = ref<Record<string, PlayerDeckHistoryItem[] | undefined>>({});
+const loadingDecks = ref<Record<string, boolean>>({});
+const decodedPreview = ref<Record<string, DecodedDeck | undefined>>({});
+const decodingKey = ref("");
+
+// 跨服公益社区速查（Cloudflare 免费库，仅 5 项公开字段，零 IP / 零卡组）
+const registryQuery = ref("");
+const registryLoading = ref(false);
+const registryResult = ref<RegistryLookupResponse | null>(null);
+
+async function runRegistryLookup(preset?: string) {
+  const raw = (preset ?? registryQuery.value).trim();
+  if (!raw) {
+    toast("请输入 EugNet ID 或 17 位 Steam64", "error");
+    return;
+  }
+  if (preset != null) registryQuery.value = raw;
+  const isSteam = /^7656\d{13}$/.test(raw);
+  const isEugnet = /^\d{1,20}$/.test(raw);
+  if (!isSteam && !isEugnet) {
+    toast("仅支持纯数字 EugNet ID 或 7656 开头的 17 位 Steam64", "error");
+    return;
+  }
+  registryLoading.value = true;
+  try {
+    registryResult.value = await api.registryLookup(
+      isSteam ? { steam64: raw } : { eugnet_id: raw }
+    );
+  } catch (e: any) {
+    toast(e?.message || "跨服公益速查失败", "error");
+  } finally {
+    registryLoading.value = false;
+  }
+}
+
+async function togglePlayerDecks(eid: string) {
+  if (expandedDecks.value[eid] !== undefined) {
+    const next = { ...expandedDecks.value };
+    delete next[eid];
+    expandedDecks.value = next;
+    return;
+  }
+  loadingDecks.value = { ...loadingDecks.value, [eid]: true };
+  try {
+    const res = await api.statsPlayerDecks(eid, 20);
+    expandedDecks.value = { ...expandedDecks.value, [eid]: res.items || [] };
+  } catch (e: any) {
+    toast(e?.message || "读取历史卡组失败", "error");
+  } finally {
+    loadingDecks.value = { ...loadingDecks.value, [eid]: false };
+  }
+}
+
+async function previewHistoryDeck(code: string) {
+  if (decodedPreview.value[code]) {
+    const next = { ...decodedPreview.value };
+    delete next[code];
+    decodedPreview.value = next;
+    return;
+  }
+  decodingKey.value = code;
+  try {
+    const dec = await api.decodeDeck(code, []);
+    decodedPreview.value = { ...decodedPreview.value, [code]: dec };
+  } catch (e: any) {
+    toast(e?.message || "解析历史卡组失败", "error");
+  } finally {
+    if (decodingKey.value === code) decodingKey.value = "";
+  }
+}
 
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 let tickTimer: ReturnType<typeof setInterval> | null = null;
@@ -201,6 +276,99 @@ onUnmounted(() => {
       </span>
     </section>
 
+    <!-- 跨服公益社区速查（多服交叉印证 EugNet ↔ Steam64，不含 IP 与卡组） -->
+    <section class="surface-card card-pad mb-4 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <Globe class="w-4 h-4 text-[var(--nato)] shrink-0" />
+          <span class="text-sm font-semibold text-[var(--ink)]">跨服公益社区速查（EugNet ↔ Steam64 交叉印证）</span>
+        </div>
+        <span class="text-[11px] text-[var(--ink-3)]">仅汇总公开 ID/昵称/服主公开代号/活跃时间 · 零 IP · 零卡组</span>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <input
+          v-model="registryQuery"
+          type="text"
+          placeholder="输入被封玩家的 EugNet ID 或 17 位 Steam64 对照跨服记录..."
+          class="field-input flex-1 min-w-[240px] max-w-xl font-mono text-xs"
+          @keyup.enter="runRegistryLookup()"
+        />
+        <button
+          type="button"
+          class="btn btn-primary"
+          :disabled="registryLoading || !registryQuery.trim()"
+          @click="runRegistryLookup()"
+        >
+          <Search class="w-3.5 h-3.5" />
+          <span>{{ registryLoading ? "查询中..." : "跨服速查" }}</span>
+        </button>
+        <button
+          v-if="registryResult"
+          type="button"
+          class="btn btn-subtle"
+          @click="registryResult = null"
+        >
+          收起结果
+        </button>
+      </div>
+
+      <div v-if="registryResult" class="rounded-xl bg-[var(--bg-subtle)] p-3 text-xs space-y-2.5">
+        <div v-if="registryResult.disabled" class="text-[var(--ink-2)]">
+          当前节点已在「系统管理 → 数据与程序更新」中关闭公益社区速查库同步，未发起任何外网请求。
+        </div>
+        <div v-else-if="registryResult.degraded" class="text-[var(--warn)]">
+          {{ registryResult.error || "公益速查库暂不可达，已静默降级（不影响本机功能）。" }}
+        </div>
+        <div v-else-if="!registryResult.found" class="text-[var(--ink-2)]">
+          社区公益库暂未收录该玩家在其他服务器的出现记录。
+        </div>
+        <template v-else>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="status-tag is-ok">共 {{ registryResult.server_count }} 个社区服印证</span>
+            <span
+              v-for="cand in registryResult.steam64_candidates"
+              :key="cand.steam64"
+              class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] font-mono"
+            >
+              <span>Steam64: {{ cand.steam64 }}</span>
+              <span class="text-[10px] text-[var(--ok)]">({{ cand.servers_count }}服)</span>
+              <button
+                type="button"
+                class="text-[10px] text-[var(--nato)] hover:underline cursor-pointer bg-transparent border-0 p-0"
+                @click="copyValue(cand.steam64 || '', 'Steam64', `reg-${cand.steam64}`)"
+              >
+                复制
+              </button>
+            </span>
+            <span
+              v-for="cand in registryResult.eugnet_candidates"
+              :key="cand.eugnet_id"
+              class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] font-mono"
+            >
+              <span>EugNet: {{ cand.eugnet_id }}</span>
+              <span class="text-[10px] text-[var(--ok)]">({{ cand.servers_count }}服)</span>
+            </span>
+          </div>
+          <div v-if="registryResult.aliases.length" class="text-[var(--ink-2)]">
+            曾用名：{{ registryResult.aliases.join(" / ") }}
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-1.5 max-h-48 overflow-y-auto">
+            <div
+              v-for="(s, idx) in registryResult.sightings"
+              :key="idx"
+              class="rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 border border-[var(--border)] flex items-center justify-between gap-2"
+            >
+              <div class="min-w-0 truncate">
+                <strong class="text-[var(--ink)]">{{ s.site_alias }}</strong>
+                <span class="text-[var(--ink-2)]"> · {{ s.name || "未知昵称" }}</span>
+              </div>
+              <span class="font-mono text-[10px] text-[var(--ink-3)] shrink-0">{{ formatTs(s.last_seen_at) }}</span>
+            </div>
+          </div>
+        </template>
+      </div>
+    </section>
+
     <div v-if="errorMsg" class="alert-banner is-danger mb-4">
       {{ errorMsg }}
     </div>
@@ -322,6 +490,98 @@ onUnmounted(() => {
             </span>
           </div>
           <div v-else class="section-sub text-xs">暂无师团记录</div>
+        </div>
+
+        <div class="space-y-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn btn-subtle !py-1 !px-2.5 text-xs inline-flex items-center gap-1.5"
+              :disabled="loadingDecks[p.eugnet_id]"
+              @click="togglePlayerDecks(p.eugnet_id)"
+            >
+              <History class="w-3.5 h-3.5" />
+              <span>
+                {{
+                  loadingDecks[p.eugnet_id]
+                    ? "加载历史卡组..."
+                    : expandedDecks[p.eugnet_id] !== undefined
+                    ? "收起 90 天历史卡组"
+                    : "查看 90 天历史卡组"
+                }}
+              </span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-subtle !py-1 !px-2.5 text-xs inline-flex items-center gap-1.5"
+              @click="runRegistryLookup(p.eugnet_id)"
+            >
+              <Globe class="w-3.5 h-3.5" />
+              <span>跨服对照 Steam64</span>
+            </button>
+          </div>
+
+          <div
+            v-if="expandedDecks[p.eugnet_id] !== undefined"
+            class="rounded-xl bg-[var(--bg-subtle)] p-2.5 space-y-2 max-h-60 overflow-y-auto"
+          >
+            <div v-if="!expandedDecks[p.eugnet_id]?.length" class="text-xs text-[var(--ink-3)]">
+              暂无 90 天历史卡组记录
+            </div>
+            <div
+              v-for="dk in expandedDecks[p.eugnet_id]"
+              :key="dk.deck_code"
+              class="rounded-lg bg-[var(--bg-surface)] p-2 space-y-1.5 text-xs border border-[var(--border)]"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-1.5">
+                <div class="min-w-0 flex items-center gap-1.5 flex-wrap">
+                  <span class="font-semibold text-[var(--ink)]">
+                    {{ dk.division_id ? divLabel(dk.division_id, dk.division_name) : (dk.division_name || "未知师") }}
+                  </span>
+                  <span class="mono text-[11px] text-[var(--ink-3)]">×{{ dk.seen_count }} · {{ formatTs(dk.last_seen_at) }}</span>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    class="surface-control rounded px-2 py-0.5 text-[11px] text-[var(--ink)] cursor-pointer"
+                    @click="copyValue(dk.deck_code, '卡组代码', `dk-${dk.deck_code.slice(0, 12)}`)"
+                  >
+                    复制码
+                  </button>
+                  <button
+                    type="button"
+                    class="surface-control rounded px-2 py-0.5 text-[11px] text-[var(--ink)] cursor-pointer"
+                    :disabled="decodingKey === dk.deck_code"
+                    @click="previewHistoryDeck(dk.deck_code)"
+                  >
+                    {{ decodingKey === dk.deck_code ? "解析中..." : decodedPreview[dk.deck_code] ? "收起明细" : "解析查看" }}
+                  </button>
+                </div>
+              </div>
+              <div
+                v-if="decodedPreview[dk.deck_code]"
+                class="pt-1 border-t border-[var(--border)] text-[11px] text-[var(--ink-2)] space-y-1"
+              >
+                <div v-if="!decodedPreview[dk.deck_code]?.ok" class="text-[var(--pact)]">
+                  {{ decodedPreview[dk.deck_code]?.error || "解析失败" }}
+                </div>
+                <template v-else>
+                  <div class="mono text-[var(--ink)]">
+                    AP {{ decodedPreview[dk.deck_code]?.ap_used }}/{{ decodedPreview[dk.deck_code]?.ap_max }} · 共 {{ decodedPreview[dk.deck_code]?.cards?.length || 0 }} 张卡
+                  </div>
+                  <div class="flex flex-wrap gap-1">
+                    <span
+                      v-for="c in decodedPreview[dk.deck_code]?.cards || []"
+                      :key="`${c.index}-${c.uid}`"
+                      class="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px]"
+                    >
+                      {{ c.name }}<template v-if="c.tid && c.tname">+{{ c.tname }}</template>
+                    </span>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="pt-3 border-t border-[var(--border)] space-y-2.5 mt-auto">

@@ -2,6 +2,7 @@
 name = "warno-cli"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "warno"
@@ -11,7 +12,6 @@ path = "src/main.rs"
 warno-core = { path = "../warno-core" }
 warno-agent = { path = "../warno-agent" }
 warno-web = { path = "../warno-web" }
-chrono.workspace = true
 clap.workspace = true
 hex.workspace = true
 rand.workspace = true

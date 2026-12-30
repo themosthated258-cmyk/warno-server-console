@@ -1119,3 +1119,38 @@ async fn slow_body_read_returns_408_and_does_not_block_other_requests() {
     assert_eq!(health2.status, 200);
     assert_eq!(shutdown_and_join(shutdown, handle).await, 0);
 }
+
+#[tokio::test]
+async fn request_id_header_and_observability_auth_isolation() {
+    let temp = TempDir::new().expect("tempdir");
+    let mut cfg = base_config(&temp, free_port());
+    cfg.db_path = Some(temp.path().join("warno_web.db"));
+    let (addr, shutdown, handle) = start_server(cfg).await;
+
+    let health = http_request(addr, "GET", "/api/health", &[], b"").await;
+    assert_eq!(health.status, 200);
+    let req_id = health
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-request-id"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    assert!(!req_id.is_empty(), "/api/health 必须返回 X-Request-Id");
+    let hbody: serde_json::Value = serde_json::from_slice(&health.body).expect("health json");
+    assert!(
+        hbody.get("observability").is_none() && hbody.get("p95_ms").is_none(),
+        "/api/health 不得暴露内部延迟指标: {hbody}"
+    );
+
+    let obs_unauth = http_request(addr, "GET", "/api/admin/observability", &[], b"").await;
+    assert_eq!(obs_unauth.status, 401, "未登录访问观测接口必须返回 401");
+    let req_id2 = obs_unauth
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-request-id"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    assert!(!req_id2.is_empty() && req_id2 != req_id);
+
+    assert_eq!(shutdown_and_join(shutdown, handle).await, 0);
+}

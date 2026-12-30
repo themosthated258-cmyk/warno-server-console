@@ -1,6 +1,5 @@
 //! 战术数值导出器（对齐 `tools/export_tactical_data.py` 全部 6 份数据集 + `diff_summary.json` + `manifest.json`）。
 
-use chrono::Utc;
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -2037,7 +2036,7 @@ pub fn run_export(args: ExportArgs) -> Result<(), String> {
 
     let manifest = json!({
         "revision": rev,
-        "generated_at": Utc::now().to_rfc3339(),
+        "generated_at": warno_core::time_util::utc_now_rfc3339(),
         "source_zip": args.zip_path.to_string_lossy(),
         "gru_per_meter": GRU_PER_M,
         "counts": {

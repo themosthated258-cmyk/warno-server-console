@@ -639,7 +639,7 @@ pub async fn run_probe(image_filter: &str, explicit: &[String], full: bool, json
         "ok": true,
         "probe_version": PROBE_VERSION,
         "agent_version": AGENT_VERSION,
-        "generated_at": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        "generated_at": warno_core::time_util::local_now_ymd_hms(),
         "image_filter": image_filter,
         "summary": { "containers": reports.len(), "critical": crit, "warn": warn, "ok": ok },
         "containers": reports,

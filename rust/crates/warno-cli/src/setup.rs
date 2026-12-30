@@ -1,7 +1,6 @@
 //! `install-service`（全自定义路径 + 覆盖前自动备份）与礼貌型 `setup` 交互式部署向导。
 //! 设计原则：小白裸机一步到位，老手已有 Nginx/Caddy/1Panel/自定义目录绝不侵入、绝不覆盖。
 
-use chrono::Local;
 use clap::Args;
 use rand::RngCore;
 use std::fs;
@@ -348,7 +347,7 @@ pub fn write_file_with_backup(path: &Path, content: &str) -> io::Result<Option<P
         fs::create_dir_all(parent)?;
     }
     let backup = if path.exists() {
-        let ts = Local::now().format("%Y%m%d-%H%M%S");
+        let ts = warno_core::time_util::local_now_compact();
         let fname = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())

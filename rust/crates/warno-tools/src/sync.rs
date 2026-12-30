@@ -2,7 +2,6 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use chrono::Utc;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request};
@@ -423,7 +422,7 @@ fn build_shared_exports(
     let manifest = json!({
         "revision": rev,
         "data_version": data_version,
-        "generated_at": Utc::now().to_rfc3339(),
+        "generated_at": warno_core::time_util::utc_now_rfc3339(),
         "units_count": data.units.len(),
         "divisions_count": data.divisions.len(),
         "playable_divisions_count": playable_cnt,
@@ -575,7 +574,7 @@ pub fn run_sync(args: SyncArgs) -> Result<(), String> {
     let data_manifest = json!({
         "revision": rev,
         "data_version": data_version,
-        "generated_at": Utc::now().to_rfc3339(),
+        "generated_at": warno_core::time_util::utc_now_rfc3339(),
         "counts": {
             "units": game_data.units.len(),
             "divisions": game_data.divisions.len(),

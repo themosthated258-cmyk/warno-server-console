@@ -146,7 +146,7 @@ function eventBadge(kind: string): { cls: string; text: string } {
     case "phase":
       return { cls: "is-ok", text: "阶段" };
     case "guard_update":
-      return { cls: "is-danger", text: "保安" };
+      return { cls: "is-danger", text: "禁限" };
     case "join":
       return { cls: "is-ok", text: "进房" };
     case "leave":
@@ -672,7 +672,7 @@ watch(
             </div>
           </div>
           <div v-if="!recentLogs.length" class="section-sub text-center py-8">
-            等待玩家进出、换图或保安事件推送…
+             等待玩家进出、换图或禁限事件推送…
           </div>
         </div>
       </aside>

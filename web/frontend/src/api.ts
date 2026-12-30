@@ -21,8 +21,10 @@ import type {
   GuardUnit,
   MapItem,
   MatchHistoryItem,
+  ObservabilitySnapshot,
   PermKey,
   PlayerArchiveItem,
+  PlayerDeckHistoryItem,
   RconHistoryItem,
   RoleKey,
   RoomBackupItem,
@@ -42,11 +44,19 @@ export class ApiError extends Error {
   status: number;
   retryAfter?: number;
   details?: unknown;
-  constructor(message: string, status: number, retryAfter?: number, details?: unknown) {
+  requestId?: string;
+  constructor(
+    message: string,
+    status: number,
+    retryAfter?: number,
+    details?: unknown,
+    requestId?: string
+  ) {
     super(message);
     this.status = status;
     this.retryAfter = retryAfter;
     this.details = details;
+    this.requestId = requestId;
   }
 }
 
@@ -88,10 +98,18 @@ async function req<T>(url: string, init: RequestInit = {}): Promise<T> {
       onUnauthorized();
     }
     const retryAfter = resp.headers.get("Retry-After");
-    const msg =
+    const requestId = resp.headers.get("X-Request-Id") || undefined;
+    const rawMsg =
       (data && (data.error || (Array.isArray(data.errors) ? data.errors.join("；") : ""))) ||
       `请求失败 (${resp.status})`;
-    throw new ApiError(msg, resp.status, retryAfter ? Number(retryAfter) : undefined, data);
+    const msg = requestId ? `${rawMsg} [单号: ${requestId}]` : rawMsg;
+    throw new ApiError(
+      msg,
+      resp.status,
+      retryAfter ? Number(retryAfter) : undefined,
+      data,
+      requestId
+    );
   }
   return data as T;
 }
@@ -183,9 +201,56 @@ export const api = {
     }>(`/api/rooms/${encodeURIComponent(room)}/deck/${encodeURIComponent(playerId)}`),
 
   pushDeck: (room: string, player_id: string, deck_code: string) =>
-    req<{ ok: boolean; command: string; reply: string }>(
+    req<{
+      ok: boolean;
+      command: string;
+      reply: string;
+      verified?: boolean;
+      actual_code?: string;
+    }>(
       `/api/rooms/${encodeURIComponent(room)}/deck-push`,
       { method: "POST", body: JSON.stringify({ player_id, deck_code }) }
+    ),
+
+  roomPins: (room: string) =>
+    req<{ ok: boolean; room: string; pins: import("./types").DeckPinItem[] }>(
+      `/api/rooms/${encodeURIComponent(room)}/pins`
+    ),
+
+  setDeckPin: (
+    room: string,
+    payload: {
+      player_id: string;
+      player_name?: string;
+      deck_code: string;
+      mode: "any_division" | "by_division";
+      lock_alliance?: 0 | 1 | null;
+      scope?: "room" | "cluster";
+      persistent?: boolean;
+      expires_at?: number | null;
+    }
+  ) =>
+    req<{
+      ok: boolean;
+      pin: import("./types").DeckPinItem;
+      pushed: boolean;
+      conflict_alliance: boolean;
+      push_error?: string | null;
+      pins: import("./types").DeckPinItem[];
+    }>(`/api/rooms/${encodeURIComponent(room)}/deck-pin`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  removeDeckPin: (room: string, player_id: string, division_id?: number) =>
+    req<{ ok: boolean; removed: number; pins: import("./types").DeckPinItem[] }>(
+      `/api/rooms/${encodeURIComponent(room)}/deck-unpin`,
+      {
+        method: "POST",
+        body: JSON.stringify(
+          division_id != null ? { player_id, division_id } : { player_id }
+        ),
+      }
     ),
 
   kick: (room: string, player_id: string) =>
@@ -442,7 +507,13 @@ export const api = {
     return req<{ ok: boolean; items: RconHistoryItem[] }>(`/api/admin/rcon-history?${q.toString()}`);
   },
 
-  traffic: () => req<{ ok: boolean; traffic: TrafficSnapshot }>("/api/admin/traffic"),
+  traffic: () =>
+    req<{ ok: boolean; traffic: TrafficSnapshot; observability?: ObservabilitySnapshot }>(
+      "/api/admin/traffic"
+    ),
+
+  observability: () =>
+    req<{ ok: boolean; observability: ObservabilitySnapshot }>("/api/admin/observability"),
 
   listSnapshots: (params: { scope?: string; room?: string; limit?: number } = {}) => {
     const q = new URLSearchParams();
@@ -523,6 +594,29 @@ export const api = {
       `/api/stats/players?${q.toString()}`
     );
   },
+
+  statsPlayerDecks: (eugnetId: string, limit = 30) =>
+    req<{ ok: boolean; eugnet_id: string; items: PlayerDeckHistoryItem[] }>(
+      `/api/stats/players/${encodeURIComponent(eugnetId)}/decks?limit=${limit}`
+    ),
+
+  registryLookup: (params: { eugnet_id?: string; steam64?: string }) => {
+    const q = new URLSearchParams();
+    if (params.eugnet_id) q.set("eugnet_id", params.eugnet_id);
+    if (params.steam64) q.set("steam64", params.steam64);
+    return req<import("./types").RegistryLookupResponse>(
+      `/api/stats/registry/lookup?${q.toString()}`
+    );
+  },
+
+  adminRegistry: () =>
+    req<{ ok: boolean; registry: import("./types").RegistryStatus }>("/api/admin/registry"),
+
+  updateAdminRegistry: (payload: { enabled?: boolean; site_alias?: string }) =>
+    req<{ ok: boolean; registry: import("./types").RegistryStatus }>("/api/admin/registry", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   statsMatches: (params: { room?: string; limit?: number } = {}) => {
     const q = new URLSearchParams();

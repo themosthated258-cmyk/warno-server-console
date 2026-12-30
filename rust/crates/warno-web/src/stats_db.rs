@@ -15,6 +15,9 @@ use warno_core::sync_util::lock_unpoisoned;
 use crate::db::{LegacyBanRecord, LegacyPlayerProfile, now_epoch};
 
 pub const DEFAULT_RETENTION_DAYS: u64 = 90;
+pub const MAX_NEW_DECKS_PER_PLAYER_DAY: i64 = 50;
+pub const MAX_TOTAL_PLAYER_DECKS: i64 = 200_000;
+const MAX_DECK_CODE_LEN: usize = 4096;
 const MAX_ALIASES_PER_PLAYER: usize = 30;
 const MAX_DIVISIONS_PER_PLAYER: usize = 120;
 
@@ -115,7 +118,23 @@ impl StatsDB {
                 steam64 TEXT PRIMARY KEY,
                 avatar_url TEXT NOT NULL,
                 fetched_at REAL NOT NULL
-            );",
+            );
+
+            CREATE TABLE IF NOT EXISTS player_decks (
+                eugnet_id TEXT NOT NULL,
+                deck_code TEXT NOT NULL,
+                division_id INTEGER,
+                division_name TEXT NOT NULL DEFAULT '',
+                room_id TEXT NOT NULL DEFAULT '',
+                first_seen_at REAL NOT NULL,
+                last_seen_at REAL NOT NULL,
+                seen_count INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (eugnet_id, deck_code)
+            );
+            CREATE INDEX IF NOT EXISTS idx_player_decks_eid_seen
+                ON player_decks(eugnet_id, last_seen_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_player_decks_seen
+                ON player_decks(last_seen_at);",
         )
         .map_err(|e| format!("初始化统计表失败: {e}"))?;
 
@@ -161,7 +180,23 @@ impl StatsDB {
                 steam64 TEXT PRIMARY KEY,
                 avatar_url TEXT NOT NULL,
                 fetched_at REAL NOT NULL
-            );",
+            );
+
+            CREATE TABLE IF NOT EXISTS player_decks (
+                eugnet_id TEXT NOT NULL,
+                deck_code TEXT NOT NULL,
+                division_id INTEGER,
+                division_name TEXT NOT NULL DEFAULT '',
+                room_id TEXT NOT NULL DEFAULT '',
+                first_seen_at REAL NOT NULL,
+                last_seen_at REAL NOT NULL,
+                seen_count INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (eugnet_id, deck_code)
+            );
+            CREATE INDEX IF NOT EXISTS idx_player_decks_eid_seen
+                ON player_decks(eugnet_id, last_seen_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_player_decks_seen
+                ON player_decks(last_seen_at);",
         )
         .map_err(|e| format!("初始化内存统计表失败: {e}"))?;
         Ok(Self {
@@ -956,6 +991,142 @@ impl StatsDB {
         }))
     }
 
+    /// 记录玩家 90 天去重历史卡组（仅存原始卡组字符串，展示时按需解码；带单人单日防刷上限）。
+    pub fn record_player_deck(
+        &self,
+        eugnet_id: &str,
+        deck_code: &str,
+        division_id: Option<u32>,
+        division_name: &str,
+        room_id: &str,
+        seen_at: f64,
+    ) -> Result<bool, String> {
+        let eid = eugnet_id.trim();
+        let code = deck_code.trim();
+        if eid.is_empty()
+            || code.is_empty()
+            || code.len() > MAX_DECK_CODE_LEN
+            || code.contains(['\r', '\n', '\0'])
+        {
+            return Ok(false);
+        }
+        let div_id_i64 = division_id.map(i64::from);
+        let div_name = division_name.trim();
+        let room = room_id.trim();
+        let conn = lock_unpoisoned(&self.conn);
+        let updated = conn
+            .execute(
+                "UPDATE player_decks
+                 SET last_seen_at = MAX(last_seen_at, ?3),
+                     room_id = CASE WHEN ?4 != '' THEN ?4 ELSE room_id END,
+                     division_id = COALESCE(?5, division_id),
+                     division_name = CASE WHEN ?6 != '' THEN ?6 ELSE division_name END,
+                     seen_count = seen_count + 1
+                 WHERE eugnet_id = ?1 AND deck_code = ?2",
+                params![eid, code, seen_at, room, div_id_i64, div_name],
+            )
+            .map_err(|e| e.to_string())?;
+        if updated > 0 {
+            return Ok(true);
+        }
+        let day_cutoff = seen_at - 86400.0;
+        let recent_new: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM player_decks WHERE eugnet_id = ?1 AND first_seen_at >= ?2",
+                params![eid, day_cutoff],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if recent_new >= MAX_NEW_DECKS_PER_PLAYER_DAY {
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO player_decks
+             (eugnet_id, deck_code, division_id, division_name, room_id, first_seen_at, last_seen_at, seen_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 1)",
+            params![eid, code, div_id_i64, div_name, room, seen_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// 按最近使用时间倒序查询某玩家的 90 天历史卡组列表。
+    pub fn list_player_decks(&self, eugnet_id: &str, limit: usize) -> Result<Vec<Value>, String> {
+        let eid = eugnet_id.trim();
+        if eid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lim = limit.clamp(1, 100) as i64;
+        let conn = lock_unpoisoned(&self.conn);
+        let mut stmt = conn
+            .prepare(
+                "SELECT deck_code, division_id, division_name, room_id, first_seen_at, last_seen_at, seen_count
+                 FROM player_decks
+                 WHERE eugnet_id = ?1
+                 ORDER BY last_seen_at DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![eid, lim], |r| {
+                Ok(json!({
+                    "deck_code": r.get::<_, String>(0)?,
+                    "division_id": r.get::<_, Option<i64>>(1)?,
+                    "division_name": r.get::<_, String>(2)?,
+                    "room_id": r.get::<_, String>(3)?,
+                    "first_seen_at": r.get::<_, f64>(4)?,
+                    "last_seen_at": r.get::<_, f64>(5)?,
+                    "seen_count": r.get::<_, i64>(6)?,
+                }))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for item in rows.flatten() {
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn player_decks_count(&self) -> i64 {
+        let conn = lock_unpoisoned(&self.conn);
+        conn.query_row("SELECT COUNT(*) FROM player_decks", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    /// 读取近期活跃玩家的 4 项公开字段（`eugnet_id / steam64 / current_name / last_seen_at`）供公益社区速查库增量同步。
+    /// 绝不读取 `last_ip` 或 `player_decks`。
+    pub fn recent_players_for_registry(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::registry_sync::RegistryPlayerRow>, String> {
+        let conn = lock_unpoisoned(&self.conn);
+        let lim = limit.clamp(1, 500) as i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT eugnet_id, steam64, current_name, last_seen_at
+                 FROM players_profile
+                 WHERE eugnet_id != ''
+                 ORDER BY last_seen_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![lim], |r| {
+                Ok(crate::registry_sync::RegistryPlayerRow {
+                    eugnet_id: r.get::<_, String>(0)?,
+                    steam64: r.get::<_, String>(1)?,
+                    name: r.get::<_, String>(2)?,
+                    last_seen_at: r.get::<_, f64>(3)?.round() as i64,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for item in rows.flatten() {
+            out.push(item);
+        }
+        Ok(out)
+    }
+
     pub fn prune_older_than_days(&self, retention_days: u64) -> Result<(), String> {
         let cutoff = now_epoch() - (retention_days.max(1) as f64) * 86400.0;
         let conn = lock_unpoisoned(&self.conn);
@@ -967,6 +1138,23 @@ impl StatsDB {
             "DELETE FROM occupancy_samples WHERE ts < ?1",
             params![cutoff],
         );
+        let _ = conn.execute(
+            "DELETE FROM player_decks WHERE last_seen_at < ?1",
+            params![cutoff],
+        );
+        let total_decks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM player_decks", [], |r| r.get(0))
+            .unwrap_or(0);
+        if total_decks > MAX_TOTAL_PLAYER_DECKS {
+            let excess = total_decks - MAX_TOTAL_PLAYER_DECKS;
+            let _ = conn.execute(
+                "DELETE FROM player_decks
+                 WHERE rowid IN (
+                     SELECT rowid FROM player_decks ORDER BY last_seen_at ASC LIMIT ?1
+                 )",
+                params![excess],
+            );
+        }
         let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
         Ok(())
     }
@@ -1092,5 +1280,68 @@ mod tests {
         assert_eq!(ov["total_matches"], 1);
         assert_eq!(ov["top_maps"][0]["map"], "_2x3_TwoWays_CONQ");
         assert_eq!(ov["occupancy"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn player_decks_dedup_90d_retention_and_rate_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StatsDB::open(&dir.path().join("warno_stats.db")).unwrap();
+        let now = now_epoch();
+
+        assert!(
+            db.record_player_deck(
+                "p1",
+                "FhCodeA",
+                Some(11),
+                "第3装甲师",
+                "VPS1/warno-server1",
+                now - 600.0
+            )
+            .unwrap()
+        );
+        assert!(
+            db.record_player_deck(
+                "p1",
+                "FhCodeA",
+                Some(11),
+                "第3装甲师",
+                "VPS1/warno-server2",
+                now - 10.0
+            )
+            .unwrap()
+        );
+        assert!(
+            db.record_player_deck(
+                "p1",
+                "FhOld95d",
+                Some(12),
+                "旧师",
+                "VPS1/warno-server1",
+                now - 95.0 * 86400.0
+            )
+            .unwrap()
+        );
+        db.prune_older_than_days(90).unwrap();
+
+        let list = db.list_player_decks("p1", 20).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["deck_code"], "FhCodeA");
+        assert_eq!(list[0]["seen_count"], 2);
+        assert_eq!(list[0]["room_id"], "VPS1/warno-server2");
+
+        for i in 0..(MAX_NEW_DECKS_PER_PLAYER_DAY + 5) {
+            let _ = db
+                .record_player_deck(
+                    "spammer",
+                    &format!("FhSpam{i}"),
+                    Some(11),
+                    "3rd",
+                    "VPS1/r1",
+                    now,
+                )
+                .unwrap();
+        }
+        let spam_list = db.list_player_decks("spammer", 100).unwrap();
+        assert_eq!(spam_list.len() as i64, MAX_NEW_DECKS_PER_PLAYER_DAY);
     }
 }

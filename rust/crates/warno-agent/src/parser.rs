@@ -12,7 +12,7 @@ use warno_core::sync_util::StaticRegex;
 use crate::ops::{AuditLogger, MetaStore, apply_maps_ini_to_state, apply_settings_ini_to_state};
 use crate::state::{
     BanRecord, DECK_EMPTY_GRACE_S, MAX_BANS, MAX_OBSERVERS, MAX_OFFLINE_PLAYERS, MAX_RAW_LINES,
-    MAX_RCON_LOG, Observer, PRUNE_EVERY, Player, RawLogLine, RconLogEntry, RoomState,
+    MAX_RCON_LOG, Observer, PRUNE_EVERY, PinMode, Player, RawLogLine, RconLogEntry, RoomState,
     engine_phase_alias, iso_to_epoch, now_epoch_f64, now_epoch_rounded, reason_text,
 };
 
@@ -234,7 +234,75 @@ pub fn sync_deck_state(p: &mut Player, val: &str, at: f64, div_meta: &HashMap<u3
     }
 }
 
-/// 卡组保安判定：回扫/关闭/回声一律不推；非可玩师/modded/元表缺失先于 `noop` 返回 `skip_strat`。
+/// 强制卡组锁判定结果（优先级高于普通禁卡黑名单，防互打死循环）。
+#[derive(Debug, PartialEq, Eq)]
+pub enum PinDecision {
+    /// 未命中任何强制卡组锁，交由普通禁卡黑名单判定。
+    None,
+    /// 非大厅阶段或回扫期静默跳过（开局后绝不发任何 RCON）。
+    Silent,
+    /// 玩家当前卡组已与锁定的目标一致，跳过普通禁卡黑名单防互打。
+    Matched,
+    /// 全锁定遇跨阵营（且未开锁阵营）：暂停强推并标记冲突提示。
+    ConflictAlliance,
+    /// 命中强制锁，需要立即回推目标卡组码。
+    Push(String),
+}
+
+pub fn maybe_enforce_deck_pin(st: &mut RoomState, pid: &str, code: &str) -> PinDecision {
+    if st.suppress_events || st.historical || !st.is_lobby_phase() {
+        return PinDecision::Silent;
+    }
+    let now = now_epoch_f64();
+    let player_coal = st.players.get(pid).and_then(|p| p.coalition);
+    let parsed_div = parse_deck(code).ok().map(|d| d.division);
+
+    // 1) 优先检查全锁定（AnyDivision）
+    if let Some(pin) = st
+        .deck_pins
+        .iter_mut()
+        .find(|p| p.player_id == pid && p.mode == PinMode::AnyDivision && !p.is_expired(now))
+    {
+        if let (Some(tc), Some(pc)) = (pin.target_coalition, player_coal)
+            && tc != pc
+            && pin.lock_alliance.is_none()
+        {
+            pin.conflict_alliance = true;
+            return PinDecision::ConflictAlliance;
+        }
+        pin.conflict_alliance = false;
+        if code.trim() == pin.deck_code.trim() {
+            return PinDecision::Matched;
+        }
+        pin.enforce_count = pin.enforce_count.saturating_add(1);
+        let target = pin.deck_code.clone();
+        st.guard_stats.pin_push = st.guard_stats.pin_push.saturating_add(1);
+        return PinDecision::Push(target);
+    }
+
+    // 2) 检查按师锁定（ByDivision）：仅切回指定师团时强推
+    if let Some(div) = parsed_div
+        && let Some(pin) = st.deck_pins.iter_mut().find(|p| {
+            p.player_id == pid
+                && p.mode == PinMode::ByDivision
+                && p.target_division == div
+                && !p.is_expired(now)
+        })
+    {
+        pin.conflict_alliance = false;
+        if code.trim() == pin.deck_code.trim() {
+            return PinDecision::Matched;
+        }
+        pin.enforce_count = pin.enforce_count.saturating_add(1);
+        let target = pin.deck_code.clone();
+        st.guard_stats.pin_push = st.guard_stats.pin_push.saturating_add(1);
+        return PinDecision::Push(target);
+    }
+
+    PinDecision::None
+}
+
+/// 卡组禁限判定：回扫/关闭/回声一律不推；非可玩师/modded/元表缺失先于 `noop` 返回 `skip_strat`。
 pub fn maybe_guard(
     st: &mut RoomState,
     pid: &str,
@@ -242,7 +310,7 @@ pub fn maybe_guard(
     div_meta: &HashMap<u32, DivisionMeta>,
     unit_names: &HashMap<u32, String>,
 ) -> (&'static str, Option<String>) {
-    if st.suppress_events || st.historical {
+    if st.suppress_events || st.historical || !st.is_lobby_phase() {
         return ("backfill", None);
     }
     if !st.guard.enabled {
@@ -283,7 +351,7 @@ pub fn maybe_guard(
     }
 }
 
-/// 锁外待执行的 RCON 保安回推任务。
+/// 锁外待执行的 RCON 禁限/强制锁卡组回推任务。
 pub struct GuardPushJob {
     pub rcon_link: Arc<RconClient>,
     pub room: String,
@@ -291,12 +359,22 @@ pub struct GuardPushJob {
     pub orig_code: String,
     pub new_code: String,
     pub banned: Vec<BannedUnit>,
+    pub is_pin: bool,
+}
+
+/// 锁外待执行的 RCON 锁阵营回推任务（仅大厅等候期且管理员显式开启锁阵营时触发）。
+pub struct AlliancePushJob {
+    pub rcon_link: Arc<RconClient>,
+    pub room: String,
+    pub pid: String,
+    pub target_alliance: i64,
 }
 
 pub struct ParseOutcome {
     #[allow(dead_code)]
     pub kind: Option<&'static str>,
     pub guard_push: Option<GuardPushJob>,
+    pub alliance_push: Option<AlliancePushJob>,
 }
 
 /// 解析单行日志（同步持锁更新状态；网络 I/O 留给调用方锁外执行）。
@@ -313,6 +391,7 @@ pub fn parse_line(
         return ParseOutcome {
             kind: None,
             guard_push: None,
+            alliance_push: None,
         };
     }
     let at = iso_to_epoch(ts).unwrap_or_else(now_epoch_rounded);
@@ -338,6 +417,7 @@ pub fn parse_line(
 
     let mut matched_kind: Option<&'static str> = None;
     let mut guard_push: Option<GuardPushJob> = None;
+    let mut alliance_push: Option<AlliancePushJob> = None;
 
     for rule in RULES.iter() {
         let Some(caps) = rule.regex.captures(line) else {
@@ -347,6 +427,9 @@ pub fn parse_line(
             "player_join" => {
                 let id = caps.name("id").map(|m| m.as_str()).unwrap_or("");
                 let ip = caps.name("ip").map(|m| m.as_str()).unwrap_or("");
+                // 玩家重进房间立即清空防回声缓存（保留 deck_pins 锁），杜绝退房重进漏推一次
+                st.last_pushed.remove(id);
+                st.last_alliance_pushed.remove(id);
                 let suppress = st.suppress_events;
                 let p = st.ensure_player(id);
                 if !ip.is_empty() {
@@ -436,14 +519,76 @@ pub fn parse_line(
                         p.ready = val == "1";
                     }
                     "PlayerAlliance" => {
-                        let p = st.ensure_player(&id);
-                        p.last_seen = now_epoch_f64();
-                        if val == "0" || val == "1" {
-                            let coal_val = val.parse::<i64>().unwrap_or(0);
-                            if at >= p.deck_at {
-                                p.coalition = Some(coal_val);
+                        let (coal_opt, cur_deck) = {
+                            let p = st.ensure_player(&id);
+                            p.last_seen = now_epoch_f64();
+                            if val == "0" || val == "1" {
+                                let coal_val = val.parse::<i64>().unwrap_or(0);
+                                if at >= p.deck_at {
+                                    p.coalition = Some(coal_val);
+                                }
+                                p.alliance_at = p.alliance_at.max(at);
+                                (Some(coal_val), p.deck.clone())
+                            } else {
+                                (None, p.deck.clone())
                             }
-                            p.alliance_at = p.alliance_at.max(at);
+                        };
+                        if let Some(coal_val) = coal_opt
+                            && !st.suppress_events
+                            && !st.historical
+                            && st.is_lobby_phase()
+                        {
+                            let now = now_epoch_f64();
+                            let locked_alliance = st
+                                .deck_pins
+                                .iter()
+                                .find(|p| p.player_id == id && !p.is_expired(now))
+                                .and_then(|p| p.lock_alliance);
+                            if let Some(target_a) = locked_alliance
+                                && coal_val != target_a
+                                && let Some(link) = st.rcon_link.clone()
+                            {
+                                alliance_push = Some(AlliancePushJob {
+                                    rcon_link: link,
+                                    room: st.container.clone(),
+                                    pid: id.clone(),
+                                    target_alliance: target_a,
+                                });
+                            } else {
+                                // 未锁阵营：玩家换去对面阵营则标记冲突暂停；换回原阵营则立刻恢复强推
+                                let mut resume_code: Option<String> = None;
+                                if let Some(pin) = st.deck_pins.iter_mut().find(|p| {
+                                    p.player_id == id
+                                        && p.mode == PinMode::AnyDivision
+                                        && !p.is_expired(now)
+                                }) && let Some(tc) = pin.target_coalition
+                                {
+                                    if tc != coal_val {
+                                        pin.conflict_alliance = true;
+                                    } else {
+                                        pin.conflict_alliance = false;
+                                        if cur_deck.trim() != pin.deck_code.trim() {
+                                            pin.enforce_count = pin.enforce_count.saturating_add(1);
+                                            resume_code = Some(pin.deck_code.clone());
+                                        }
+                                    }
+                                }
+                                if let (Some(target_code), Some(link)) =
+                                    (resume_code, st.rcon_link.clone())
+                                {
+                                    st.guard_stats.pin_push =
+                                        st.guard_stats.pin_push.saturating_add(1);
+                                    guard_push = Some(GuardPushJob {
+                                        rcon_link: link,
+                                        room: st.container.clone(),
+                                        pid: id.clone(),
+                                        orig_code: cur_deck,
+                                        new_code: target_code,
+                                        banned: Vec::new(),
+                                        is_pin: true,
+                                    });
+                                }
+                            }
                         }
                     }
                     "PlayerDeckContent" => {
@@ -461,33 +606,56 @@ pub fn parse_line(
                             }
                         };
                         if !skip {
-                            let (act, nc) = maybe_guard(st, &id, &val, &div_meta, &unit_names);
-                            if act == "push"
-                                && let (Some(link), Some(new_code)) = (st.rcon_link.clone(), nc)
-                            {
-                                guard_push = Some(GuardPushJob {
-                                    rcon_link: link,
-                                    room: st.container.clone(),
-                                    pid: id,
-                                    orig_code: val,
-                                    new_code,
-                                    banned: st.guard.banned.clone(),
-                                });
-                            } else if matches!(
-                                act,
-                                "degrade_complex"
-                                    | "degrade_emptied"
-                                    | "skip_strat"
-                                    | "skip_invalid"
-                            ) {
-                                audit.record(
-                                    &format!("guard_{act}"),
-                                    json!({
-                                        "room": st.container,
-                                        "player": id,
-                                        "division": division,
-                                    }),
-                                );
+                            match maybe_enforce_deck_pin(st, &id, &val) {
+                                PinDecision::Push(target_code) => {
+                                    if let Some(link) = st.rcon_link.clone() {
+                                        guard_push = Some(GuardPushJob {
+                                            rcon_link: link,
+                                            room: st.container.clone(),
+                                            pid: id,
+                                            orig_code: val,
+                                            new_code: target_code,
+                                            banned: Vec::new(),
+                                            is_pin: true,
+                                        });
+                                    }
+                                }
+                                PinDecision::Matched
+                                | PinDecision::ConflictAlliance
+                                | PinDecision::Silent => {}
+                                PinDecision::None => {
+                                    let (act, nc) =
+                                        maybe_guard(st, &id, &val, &div_meta, &unit_names);
+                                    if act == "push"
+                                        && let (Some(link), Some(new_code)) =
+                                            (st.rcon_link.clone(), nc)
+                                    {
+                                        guard_push = Some(GuardPushJob {
+                                            rcon_link: link,
+                                            room: st.container.clone(),
+                                            pid: id,
+                                            orig_code: val,
+                                            new_code,
+                                            banned: st.guard.banned.clone(),
+                                            is_pin: false,
+                                        });
+                                    } else if matches!(
+                                        act,
+                                        "degrade_complex"
+                                            | "degrade_emptied"
+                                            | "skip_strat"
+                                            | "skip_invalid"
+                                    ) {
+                                        audit.record(
+                                            &format!("guard_{act}"),
+                                            json!({
+                                                "room": st.container,
+                                                "player": id,
+                                                "division": division,
+                                            }),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -514,36 +682,58 @@ pub fn parse_line(
                             sync_deck_state(p, &d_code, at, &div_meta);
                             p.division
                         };
-                        // rcon_cmd 是回推本体，绝不触发 maybe_guard 防回声死循环
+                        // rcon_cmd 是回推本体，绝不触发 maybe_enforce_deck_pin / maybe_guard 防回声死循环
                         if rule.kind == "client_req" {
-                            let (act, nc) =
-                                maybe_guard(st, &d_pid, &d_code, &div_meta, &unit_names);
-                            if act == "push"
-                                && let (Some(link), Some(new_code)) = (st.rcon_link.clone(), nc)
-                            {
-                                guard_push = Some(GuardPushJob {
-                                    rcon_link: link,
-                                    room: st.container.clone(),
-                                    pid: d_pid,
-                                    orig_code: d_code,
-                                    new_code,
-                                    banned: st.guard.banned.clone(),
-                                });
-                            } else if matches!(
-                                act,
-                                "degrade_complex"
-                                    | "degrade_emptied"
-                                    | "skip_strat"
-                                    | "skip_invalid"
-                            ) {
-                                audit.record(
-                                    &format!("guard_{act}"),
-                                    json!({
-                                        "room": st.container,
-                                        "player": d_pid,
-                                        "division": division,
-                                    }),
-                                );
+                            match maybe_enforce_deck_pin(st, &d_pid, &d_code) {
+                                PinDecision::Push(target_code) => {
+                                    if let Some(link) = st.rcon_link.clone() {
+                                        guard_push = Some(GuardPushJob {
+                                            rcon_link: link,
+                                            room: st.container.clone(),
+                                            pid: d_pid,
+                                            orig_code: d_code,
+                                            new_code: target_code,
+                                            banned: Vec::new(),
+                                            is_pin: true,
+                                        });
+                                    }
+                                }
+                                PinDecision::Matched
+                                | PinDecision::ConflictAlliance
+                                | PinDecision::Silent => {}
+                                PinDecision::None => {
+                                    let (act, nc) =
+                                        maybe_guard(st, &d_pid, &d_code, &div_meta, &unit_names);
+                                    if act == "push"
+                                        && let (Some(link), Some(new_code)) =
+                                            (st.rcon_link.clone(), nc)
+                                    {
+                                        guard_push = Some(GuardPushJob {
+                                            rcon_link: link,
+                                            room: st.container.clone(),
+                                            pid: d_pid,
+                                            orig_code: d_code,
+                                            new_code,
+                                            banned: st.guard.banned.clone(),
+                                            is_pin: false,
+                                        });
+                                    } else if matches!(
+                                        act,
+                                        "degrade_complex"
+                                            | "degrade_emptied"
+                                            | "skip_strat"
+                                            | "skip_invalid"
+                                    ) {
+                                        audit.record(
+                                            &format!("guard_{act}"),
+                                            json!({
+                                                "room": st.container,
+                                                "player": d_pid,
+                                                "division": division,
+                                            }),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -571,6 +761,9 @@ pub fn parse_line(
                     .unwrap_or("")
                     .to_string();
                 let ip = caps.name("ip").map(|m| m.as_str()).unwrap_or("");
+                // 离房时清空防回声缓存，但保留 deck_pins 直到本局结束或手动解锁
+                st.last_pushed.remove(&id);
+                st.last_alliance_pushed.remove(&id);
                 let reason = caps
                     .name("reason")
                     .map(|m| m.as_str())
@@ -795,6 +988,7 @@ pub fn parse_line(
             "server_boot" => {
                 st.server.boot_count += 1;
                 st.drop_online();
+                st.clear_ephemeral_pins();
                 st.server.settings.clear();
                 st.server.password_set = false;
                 st.server.password_plain.clear();
@@ -811,10 +1005,7 @@ pub fn parse_line(
                     .map(|m| m.as_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let cur = match st.server.game_state {
-                    Some(gs) if warno_core_phase_known(gs) => Some(gs),
-                    _ => engine_phase_alias(&name).or(st.server.game_state),
-                };
+                let cur = engine_phase_alias(&name).or(st.server.game_state);
                 if let Some(state_code) = cur {
                     st.set_phase(state_code, Some(&name), "phase-line");
                 }
@@ -911,11 +1102,8 @@ pub fn parse_line(
     ParseOutcome {
         kind: matched_kind,
         guard_push,
+        alliance_push,
     }
-}
-
-const fn warno_core_phase_known(gs: i64) -> bool {
-    matches!(gs, 0 | 51 | 52 | 53 | 101)
 }
 
 #[cfg(test)]
@@ -1099,5 +1287,186 @@ mod tests {
             parse_line(&mut st, l, None, &meta, &audit, None);
         }
         assert_eq!(st.recent_conn_anomalies(now_epoch_f64(), 60.0), 3);
+    }
+
+    #[test]
+    fn deck_pin_dual_modes_alliance_conflict_and_match_lifecycle() {
+        use crate::state::{DeckPin, PinMode};
+        use warno_core::deck::{DeckCard, ParsedDeck, serialize_deck};
+
+        let dir = tempfile::tempdir().unwrap();
+        let meta = MetaStore::load(dir.path().join("meta"));
+        let audit = AuditLogger::new(dir.path().join("audit.log"));
+        let mut st = RoomState::new("warno-server1");
+        st.rcon_link = Some(Arc::new(RconClient::new(
+            "127.0.0.1",
+            1,
+            "pw",
+            std::time::Duration::from_secs(2),
+            false,
+        )));
+        st.server.game_state = Some(0); // Lobby
+
+        let div7_good = serialize_deck(&ParsedDeck {
+            version: 3,
+            modded: 0,
+            division: 7,
+            cards: vec![DeckCard {
+                uid: 100,
+                tid: 0,
+                xp: 0,
+            }],
+            xp_w: 2,
+            unit_w: 11,
+            header_raw: String::new(),
+            tail: "00001".to_string(),
+        });
+        let div7_bad = serialize_deck(&ParsedDeck {
+            version: 3,
+            modded: 0,
+            division: 7,
+            cards: vec![DeckCard {
+                uid: 200,
+                tid: 0,
+                xp: 1,
+            }],
+            xp_w: 2,
+            unit_w: 11,
+            header_raw: String::new(),
+            tail: "00001".to_string(),
+        });
+        let div99_other = serialize_deck(&ParsedDeck {
+            version: 3,
+            modded: 0,
+            division: 99,
+            cards: vec![DeckCard {
+                uid: 300,
+                tid: 0,
+                xp: 0,
+            }],
+            xp_w: 2,
+            unit_w: 11,
+            header_raw: String::new(),
+            tail: "00001".to_string(),
+        });
+
+        // 1) 模式 B：按师锁定（只锁第 7 师），换去 99 师放行，切回 7 师秒拦
+        st.upsert_deck_pin(DeckPin {
+            player_id: "1001".to_string(),
+            player_name: "Test".to_string(),
+            mode: PinMode::ByDivision,
+            target_division: 7,
+            target_coalition: Some(0),
+            deck_code: div7_good.clone(),
+            division_name: "7th Inf".to_string(),
+            lock_alliance: None,
+            scope: "room".to_string(),
+            persistent: false,
+            expires_at: None,
+            created_at: now_epoch_f64(),
+            created_by: "admin".to_string(),
+            conflict_alliance: false,
+            enforce_count: 0,
+        });
+        let out_other = parse_line(
+            &mut st,
+            &format!("Client 1001 variable PlayerDeckContent set to \"{div99_other}\""),
+            None,
+            &meta,
+            &audit,
+            None,
+        );
+        assert!(out_other.guard_push.is_none(), "按师锁定不应拦其他师");
+        let out_hit = parse_line(
+            &mut st,
+            &format!("Client 1001 variable PlayerDeckContent set to \"{div7_bad}\""),
+            None,
+            &meta,
+            &audit,
+            None,
+        );
+        assert_eq!(
+            out_hit.guard_push.as_ref().map(|j| j.new_code.as_str()),
+            Some(div7_good.as_str())
+        );
+
+        // 2) 退房重进清空 last_pushed 但保留锁
+        st.last_pushed.insert("1001".to_string(), div7_good.clone());
+        parse_line(
+            &mut st,
+            "Disconnecting client 1001 with IP 1.2.3.4:1234 (reason : 1)",
+            None,
+            &meta,
+            &audit,
+            None,
+        );
+        assert!(!st.last_pushed.contains_key("1001"));
+        assert_eq!(st.deck_pins.len(), 1);
+
+        // 3) 模式 A 全锁定遇跨阵营默认暂停提示不硬推；开锁阵营则拉回
+        st.upsert_deck_pin(DeckPin {
+            player_id: "1001".to_string(),
+            player_name: "Test".to_string(),
+            mode: PinMode::AnyDivision,
+            target_division: 7,
+            target_coalition: Some(0),
+            deck_code: div7_good.clone(),
+            division_name: "7th Inf".to_string(),
+            lock_alliance: None,
+            scope: "room".to_string(),
+            persistent: false,
+            expires_at: None,
+            created_at: now_epoch_f64(),
+            created_by: "admin".to_string(),
+            conflict_alliance: false,
+            enforce_count: 0,
+        });
+        parse_line(
+            &mut st,
+            "Client 1001 variable PlayerAlliance set to \"1\"",
+            None,
+            &meta,
+            &audit,
+            None,
+        );
+        assert!(st.deck_pins[0].conflict_alliance);
+        let out_cross = parse_line(
+            &mut st,
+            &format!("Client 1001 variable PlayerDeckContent set to \"{div99_other}\""),
+            None,
+            &meta,
+            &audit,
+            None,
+        );
+        assert!(out_cross.guard_push.is_none(), "跨阵营默认暂停强推");
+
+        // 切回原阵营 0 自动恢复强推
+        let out_back = parse_line(
+            &mut st,
+            "Client 1001 variable PlayerAlliance set to \"0\"",
+            None,
+            &meta,
+            &audit,
+            None,
+        );
+        assert!(!st.deck_pins[0].conflict_alliance);
+        assert_eq!(
+            out_back.guard_push.as_ref().map(|j| j.new_code.as_str()),
+            Some(div7_good.as_str())
+        );
+
+        // 4) 进入对局（52/53）立刻静默零 RCON；打完结算（101）自动清除本局单次锁
+        st.set_phase(53, Some("command"), "test");
+        let out_ingame = parse_line(
+            &mut st,
+            &format!("Client 1001 variable PlayerDeckContent set to \"{div7_bad}\""),
+            None,
+            &meta,
+            &audit,
+            None,
+        );
+        assert!(out_ingame.guard_push.is_none(), "对局进行中绝不发改卡 RCON");
+        st.set_phase(101, Some("debriefing"), "test");
+        assert!(st.deck_pins.is_empty(), "本局结算后自动解除单次锁");
     }
 }

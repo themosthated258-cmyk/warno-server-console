@@ -18,7 +18,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
@@ -44,7 +44,9 @@ use crate::db::{
     AuthDB, AuthUser, CreateUserInput, LoginRateLimiter, UpdateUserInput, now_epoch,
     permission_labels_json, role_defaults_json, role_labels_json,
 };
+use crate::observability::{LatencyRing, next_request_id};
 use crate::ops::{BanSyncRequest, OpsBridge};
+use crate::registry_sync::{RegistrySyncManager, spawn_registry_sync_loop};
 use crate::stats_db::StatsDB;
 use crate::store::{Store, load_config_sites, spawn_site_pollers};
 use crate::traffic::TrafficMeter;
@@ -61,7 +63,7 @@ pub static WEB_INSTANCE_ID: LazyLock<String> = LazyLock::new(|| {
     rand::rngs::OsRng.fill_bytes(&mut buf);
     hex::encode(buf)
 });
-pub static WEB_STARTED_AT: LazyLock<i64> = LazyLock::new(|| chrono::Utc::now().timestamp());
+pub static WEB_STARTED_AT: LazyLock<i64> = LazyLock::new(warno_core::time_util::utc_now_timestamp);
 pub const DEFAULT_DATA_FEED_URL: &str =
     "https://themosthated258-cmyk.github.io/warno-data/manifest.json";
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -110,6 +112,8 @@ pub struct WebCtx {
     pub sync: DataSyncManager,
     pub deck_engine: Arc<RwLock<DeckEngine>>,
     pub traffic: Arc<TrafficMeter>,
+    pub metrics: Arc<LatencyRing>,
+    pub registry: RegistrySyncManager,
     pub login_limiter: Arc<LoginRateLimiter>,
     pub cp_limiter: Arc<LoginRateLimiter>,
     pub sse_counts: Arc<StdMutex<(usize, HashMap<String, usize>)>>,
@@ -474,6 +478,30 @@ pub fn build_router(ctx: WebCtx) -> Router {
 }
 
 async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Response<Body> {
+    let req_id = next_request_id(&WEB_INSTANCE_ID);
+    let method_str = req.method().as_str().to_string();
+    let raw_path = req.uri().path().to_string();
+    let started = Instant::now();
+    let mut resp = dispatch_inner(&ctx, req).await;
+    if let Ok(hv) = HeaderValue::from_str(&req_id) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-request-id"), hv);
+    }
+    let clean_path = raw_path.trim_end_matches('/');
+    if (raw_path.starts_with("/api/") || raw_path == "/api") && clean_path != "/api/events" {
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        ctx.metrics.record(
+            &method_str,
+            clean_path,
+            resp.status().as_u16(),
+            elapsed_ms,
+            &req_id,
+        );
+    }
+    resp
+}
+
+async fn dispatch_inner(ctx: &WebCtx, req: Request<Body>) -> Response<Body> {
     let peer = req
         .extensions()
         .get::<SocketAddr>()
@@ -483,13 +511,13 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
     let raw_path = req.uri().path().to_string();
     let query = parse_query_map(req.uri().query());
     let headers = req.headers().clone();
-    let ip = client_ip(&ctx, &headers, peer);
+    let ip = client_ip(ctx, &headers, peer);
 
     // 静态与图片路由
     if !raw_path.starts_with("/api/") && raw_path != "/api" {
         if method != Method::GET && method != Method::HEAD {
             return json_resp(
-                &ctx,
+                ctx,
                 &headers,
                 None,
                 405,
@@ -498,14 +526,14 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
             );
         }
         if let Some(rel) = raw_path.strip_prefix("/images/") {
-            return serve_disk_file(&ctx, &ctx.images_dir, rel, true, &headers).await;
+            return serve_disk_file(ctx, &ctx.images_dir, rel, true, &headers).await;
         }
         let rel = raw_path.trim_start_matches('/');
         let target = if rel.is_empty() { "index.html" } else { rel };
         if let Some(ref ext_dir) = ctx.static_dir {
-            return serve_disk_file(&ctx, ext_dir, target, false, &headers).await;
+            return serve_disk_file(ctx, ext_dir, target, false, &headers).await;
         }
-        return serve_embedded_static(&ctx, target, &headers);
+        return serve_embedded_static(ctx, target, &headers);
     }
 
     let path = raw_path.trim_end_matches('/');
@@ -515,7 +543,7 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
         match path {
             "/api/health" => {
                 return json_resp(
-                    &ctx,
+                    ctx,
                     &headers,
                     None,
                     200,
@@ -532,7 +560,7 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
             "/api/auth/me" => {
                 let Some(ref db) = ctx.db else {
                     return json_resp(
-                        &ctx,
+                        ctx,
                         &headers,
                         None,
                         200,
@@ -543,7 +571,7 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
                 let raw_tok = extract_cookie(&headers, COOKIE_NAME).unwrap_or_default();
                 let user = db.verify_session(&raw_tok, true);
                 return json_resp(
-                    &ctx,
+                    ctx,
                     &headers,
                     user.as_ref(),
                     200,
@@ -559,11 +587,11 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
                 );
             }
             "/api/events" => {
-                return handle_sse(&ctx, &headers, &query);
+                return handle_sse(ctx, &headers, &query);
             }
             _ => {}
         }
-        return handle_api_get(&ctx, path, &headers, &query).await;
+        return handle_api_get(ctx, path, &headers, &query).await;
     }
 
     // 读取 JSON 请求体（data-sync 允许 16MB，其它 256KB）
@@ -588,7 +616,7 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
         // 先有限排空请求体（≤1MB、≤500ms），避免带着未读数据关闭连接触发 RST，导致客户端收不到 413。
         drain_before_413(req.into_body()).await;
         return json_resp(
-            &ctx,
+            ctx,
             &headers,
             None,
             413,
@@ -606,7 +634,7 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
     {
         Err(_) => {
             return json_resp(
-                &ctx,
+                ctx,
                 &headers,
                 None,
                 408,
@@ -617,7 +645,7 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
         Ok(Ok(c)) => c.to_bytes(),
         Ok(Err(e)) if e.is::<LengthLimitError>() => {
             return json_resp(
-                &ctx,
+                ctx,
                 &headers,
                 None,
                 413,
@@ -627,7 +655,7 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
         }
         Ok(Err(_)) => {
             return json_resp(
-                &ctx,
+                ctx,
                 &headers,
                 None,
                 400,
@@ -638,7 +666,7 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
     };
     if body_bytes.len() > max_bytes {
         return json_resp(
-            &ctx,
+            ctx,
             &headers,
             None,
             413,
@@ -653,7 +681,7 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
             Ok(v) if v.is_object() => v,
             _ => {
                 return json_resp(
-                    &ctx,
+                    ctx,
                     &headers,
                     None,
                     400,
@@ -665,11 +693,11 @@ async fn dispatch(AxumState(ctx): AxumState<WebCtx>, req: Request<Body>) -> Resp
     };
 
     match method {
-        Method::POST => handle_api_post(&ctx, path, &headers, &body, &ip).await,
-        Method::PATCH => handle_api_patch(&ctx, path, &headers, &body, &ip),
-        Method::DELETE => handle_api_delete(&ctx, path, &headers, &ip),
+        Method::POST => handle_api_post(ctx, path, &headers, &body, &ip).await,
+        Method::PATCH => handle_api_patch(ctx, path, &headers, &body, &ip),
+        Method::DELETE => handle_api_delete(ctx, path, &headers, &ip),
         _ => json_resp(
-            &ctx,
+            ctx,
             &headers,
             None,
             405,
@@ -1265,6 +1293,72 @@ async fn handle_api_get(
     }
 
     // 1.5) 历史统计、玩家双身份证档案与节点遥测接口
+    if path == "/api/stats/registry/lookup" {
+        let (user, _) = match auth_check(ctx, headers, "view", None, true) {
+            Ok(v) => v,
+            Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+        };
+        let eid = query.get("eugnet_id").map(String::as_str);
+        let s64 = query.get("steam64").map(String::as_str);
+        let res = ctx.registry.lookup(eid, s64).await;
+        let status = if res.get("ok").and_then(Value::as_bool) == Some(false) {
+            400
+        } else {
+            200
+        };
+        return json_resp(ctx, headers, user.as_ref(), status, res, &[]);
+    }
+    if let Some(rest) = path.strip_prefix("/api/stats/players/")
+        && let Some(eid) = rest.strip_suffix("/decks")
+    {
+        let (user, _) = match auth_check(ctx, headers, "view", None, true) {
+            Ok(v) => v,
+            Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+        };
+        let Some(ref stats) = ctx.stats else {
+            return json_resp(
+                ctx,
+                headers,
+                user.as_ref(),
+                503,
+                json!({ "ok": false, "error": "统计库未启用" }),
+                &[],
+            );
+        };
+        let lim = query
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(30)
+            .clamp(1, 100);
+        let st_c = stats.clone();
+        let eid_s = eid.to_string();
+        let list_res = run_blocking_bounded(
+            "查询玩家历史卡组",
+            DEFAULT_BLOCKING_EXEC_TIMEOUT,
+            move || st_c.list_player_decks(&eid_s, lim),
+        )
+        .await
+        .and_then(|r| r);
+        return match list_res {
+            Ok(items) => json_resp(
+                ctx,
+                headers,
+                user.as_ref(),
+                200,
+                json!({ "ok": true, "eugnet_id": eid, "items": items }),
+                &[],
+            ),
+            Err(e) => json_resp(
+                ctx,
+                headers,
+                user.as_ref(),
+                500,
+                json!({ "ok": false, "error": e }),
+                &[],
+            ),
+        };
+    }
+
     match path {
         "/api/avatars" => {
             let (user, _) = match auth_check(ctx, headers, "view", None, true) {
@@ -1436,11 +1530,14 @@ async fn handle_api_get(
             let live = query
                 .get("live")
                 .is_some_and(|s| matches!(s.trim(), "1" | "true" | "yes"));
-            let body = if live {
+            let mut body = if live {
                 ctx.store.refresh_all_telemetry().await
             } else {
                 ctx.store.sites_telemetry_json()
             };
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("observability".to_string(), ctx.metrics.snapshot());
+            }
             return json_resp(ctx, headers, user.as_ref(), 200, body, &[]);
         }
         "/api/whats-new" => {
@@ -1616,7 +1713,38 @@ async fn handle_api_get(
                     headers,
                     user.as_ref(),
                     200,
-                    json!({ "ok": true, "traffic": ctx.traffic.snapshot() }),
+                    json!({
+                        "ok": true,
+                        "traffic": ctx.traffic.snapshot(),
+                        "observability": ctx.metrics.snapshot(),
+                    }),
+                    &[],
+                );
+            }
+            "/api/admin/observability" => {
+                return json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    200,
+                    json!({
+                        "ok": true,
+                        "observability": ctx.metrics.snapshot(),
+                        "registry": ctx.registry.status_snapshot(),
+                    }),
+                    &[],
+                );
+            }
+            "/api/admin/registry" => {
+                return json_resp(
+                    ctx,
+                    headers,
+                    user.as_ref(),
+                    200,
+                    json!({
+                        "ok": true,
+                        "registry": ctx.registry.status_snapshot(),
+                    }),
                     &[],
                 );
             }
@@ -1968,6 +2096,16 @@ async fn handle_api_get(
                     Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
                 };
                 return match ctx.ops.list_backups(&room, kind).await {
+                    Ok(v) => json_resp(ctx, headers, user.as_ref(), 200, v, &[]),
+                    Err(e) => agent_err_resp(ctx, headers, user.as_ref(), e),
+                };
+            }
+            "pins" => {
+                let (user, _) = match auth_check(ctx, headers, "deck_edit", Some(&room), true) {
+                    Ok(v) => v,
+                    Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+                };
+                return match ctx.ops.get_deck_pins(&room).await {
                     Ok(v) => json_resp(ctx, headers, user.as_ref(), 200, v, &[]),
                     Err(e) => agent_err_resp(ctx, headers, user.as_ref(), e),
                 };
@@ -3112,6 +3250,50 @@ async fn handle_api_post(
                     ),
                 };
             }
+            "/api/admin/registry" => {
+                let enabled = body.get("enabled").and_then(Value::as_bool);
+                let site_alias = body
+                    .get("site_alias")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                return match ctx
+                    .registry
+                    .update_config(enabled, site_alias.clone())
+                    .await
+                {
+                    Ok(snap) => {
+                        let actor = user.as_ref().map(|u| u.username.as_str()).unwrap_or("");
+                        let role = user.as_ref().map(|u| u.role.as_str()).unwrap_or("");
+                        db.log_audit(
+                            actor,
+                            role,
+                            ip,
+                            "registry_config",
+                            "",
+                            "",
+                            &json!({ "enabled": enabled, "site_alias": site_alias }),
+                            true,
+                            "ok",
+                        );
+                        json_resp(
+                            ctx,
+                            headers,
+                            user.as_ref(),
+                            200,
+                            json!({ "ok": true, "registry": snap }),
+                            &[],
+                        )
+                    }
+                    Err(e) => json_resp(
+                        ctx,
+                        headers,
+                        user.as_ref(),
+                        500,
+                        json!({ "ok": false, "error": e }),
+                        &[],
+                    ),
+                };
+            }
             _ => {}
         }
 
@@ -3394,7 +3576,7 @@ async fn handle_api_post(
             "map" | "rotation" | "setting" | "restart" => "room_ops",
             "variables" => "config_edit",
             "guard" => "guard",
-            "deck-push" => "deck_edit",
+            "deck-push" | "deck-pin" | "deck-unpin" => "deck_edit",
             "rcon" => "rcon",
             _ => {
                 return json_resp(
@@ -3691,6 +3873,47 @@ async fn handle_api_post(
                 let code = body.get("deck_code").and_then(Value::as_str).unwrap_or("");
                 ctx.ops
                     .deck_push(&room, &pid, code, user.as_ref(), ip)
+                    .await
+            }
+            "deck-pin" => {
+                let pid = json_to_string(body.get("player_id"));
+                let code = body.get("deck_code").and_then(Value::as_str).unwrap_or("");
+                let mode = body
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("any_division");
+                let lock_alliance = body.get("lock_alliance").and_then(Value::as_i64);
+                let player_name = body.get("player_name").and_then(Value::as_str);
+                let scope = body.get("scope").and_then(Value::as_str);
+                let persistent = body
+                    .get("persistent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let expires_at = body.get("expires_at").and_then(Value::as_f64);
+                ctx.ops
+                    .set_deck_pin(
+                        &room,
+                        &pid,
+                        code,
+                        mode,
+                        lock_alliance,
+                        player_name,
+                        scope,
+                        persistent,
+                        expires_at,
+                        user.as_ref(),
+                        ip,
+                    )
+                    .await
+            }
+            "deck-unpin" => {
+                let pid = json_to_string(body.get("player_id"));
+                let division_id = body
+                    .get("division_id")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                ctx.ops
+                    .remove_deck_pin(&room, &pid, division_id, user.as_ref(), ip)
                     .await
             }
             "rcon" => {
@@ -4333,6 +4556,18 @@ where
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let metrics = Arc::new(LatencyRing::new());
+    let registry = RegistrySyncManager::new(&cfg.data_root, cfg.demo);
+    if let Some(ref st_db) = stats {
+        spawn_registry_sync_loop(registry.clone(), st_db.clone(), shutdown_rx.clone());
+    }
+    let obs_path = cfg.data_root.join("data").join("observability.json");
+    spawn_observability_writer(
+        metrics.clone(),
+        registry.clone(),
+        obs_path,
+        shutdown_rx.clone(),
+    );
     let ctx = WebCtx {
         store,
         db,
@@ -4342,6 +4577,8 @@ where
         sync,
         deck_engine,
         traffic: Arc::new(TrafficMeter::default()),
+        metrics,
+        registry,
         login_limiter: Arc::new(LoginRateLimiter::default()),
         cp_limiter: Arc::new(LoginRateLimiter::default()),
         sse_counts: Arc::new(StdMutex::new((0, HashMap::new()))),
@@ -4572,6 +4809,47 @@ fn parse_ban_expiry_opt(raw: &str) -> Option<f64> {
     } else {
         Some(ts as f64)
     }
+}
+
+/// 定期将固定窗口延迟与错误率指标原子写入 `data/observability.json`（`0600` 权限），供本机只读探针零密码读取。
+fn spawn_observability_writer(
+    metrics: Arc<LatencyRing>,
+    registry: RegistrySyncManager,
+    path: PathBuf,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let mut snap = metrics.snapshot();
+                    if let Value::Object(ref mut m) = snap {
+                        m.insert("registry".to_string(), registry.status_snapshot());
+                    }
+                    let p = path.clone();
+                    let _ = run_blocking_bounded("写入可观测性快照", DEFAULT_BLOCKING_EXEC_TIMEOUT, move || {
+                        if let Some(parent) = p.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if let Ok(text) = serde_json::to_string_pretty(&snap) {
+                            let tmp = p.with_extension("json.tmp");
+                            if fs::write(&tmp, text).is_ok() {
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+                                }
+                                let _ = fs::rename(&tmp, &p);
+                            }
+                        }
+                    }).await;
+                }
+                _ = wait_shutdown_flag(&mut shutdown) => break,
+            }
+        }
+    });
 }
 
 /// 定期把各节点所有房间 `banned_clients.ini` 的有效封禁自动同步进 `warno_stats.db`（即使从未进房也完整可见）。

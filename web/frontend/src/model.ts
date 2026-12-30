@@ -169,7 +169,7 @@ export function describe(ev: Ev, maps: Record<string, string> = {}): string {
     case "room_status":
       return ev.running ? "房间容器已上线" : "房间容器已停止";
     case "guard_update":
-      return `卡组保安规则已更新（${ev.enabled ? "已开启" : "已关闭"}，禁卡 ${ev.banned?.length ?? 0} 项）`;
+      return `卡组禁限规则已更新（${ev.enabled ? "已开启" : "已关闭"}，禁卡 ${ev.banned?.length ?? 0} 项）`;
     case "data_version":
       return `游戏数据已热更新（${ev.data_version}）`;
     case "site_status":

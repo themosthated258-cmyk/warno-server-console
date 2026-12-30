@@ -126,7 +126,7 @@ pub fn permission_labels_json() -> Value {
         "moderate": "踢人 / 换边 / 改名",
         "ban": "封禁 / 解封 / 同步封禁",
         "room_ops": "切图 / 轮换 / 房间设置 / 重启",
-        "guard": "卡组保安管理",
+        "guard": "卡组禁限管理",
         "deck_edit": "卡组校验与推送",
         "rcon": "RCON 控制台",
         "config_edit": "编辑 variables.ini",

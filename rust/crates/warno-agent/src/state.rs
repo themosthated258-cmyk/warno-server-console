@@ -1,6 +1,5 @@
 //! 房间状态机、玩家档案、事件队列、摘要与全量快照（对齐 `agent/warno_agent.py`）。
 
-use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -69,13 +68,12 @@ pub fn iso_to_epoch(ts: Option<&str>) -> Option<f64> {
     if raw.is_empty() {
         return None;
     }
-    let dt = DateTime::parse_from_rfc3339(raw).ok()?;
-    let secs = dt.timestamp() as f64 + (dt.timestamp_subsec_nanos() as f64) / 1e9;
+    let secs = warno_core::time_util::parse_rfc3339_epoch_f64(raw)?;
     Some((secs * 1000.0).round() / 1000.0)
 }
 
 pub fn utc_now_iso() -> String {
-    Utc::now().to_rfc3339()
+    warno_core::time_util::utc_now_rfc3339()
 }
 
 pub fn game_phase_info(state: i64) -> Option<(&'static str, &'static str)> {
@@ -338,6 +336,46 @@ pub struct GuardStats {
     pub push: u64,
     pub degrade: u64,
     pub skip_strat: u64,
+    pub pin_push: u64,
+    pub pin_retry_fail: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinMode {
+    /// 全锁定：玩家切换任何师或卡组都强制推回指定卡组（跨阵营默认暂停提示，除非同时锁阵营）。
+    AnyDivision,
+    /// 按师锁定：玩家仅在选回指定师团时强制推回管理员指定版本，选其他合法师放行。
+    ByDivision,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeckPin {
+    pub player_id: String,
+    pub player_name: String,
+    pub mode: PinMode,
+    pub target_division: u32,
+    pub target_coalition: Option<i64>,
+    pub deck_code: String,
+    pub division_name: String,
+    /// 可选「锁阵营」接口（0=北约, 1=华约），默认 None；生命周期与卡组锁一致。
+    pub lock_alliance: Option<i64>,
+    /// 预留作用域字段（"room" | "cluster"），默认 "room"。
+    pub scope: String,
+    /// 预留持久化字段，默认 false（本局打完结算自动清除）。
+    pub persistent: bool,
+    /// 预留自动过期时间戳（秒），默认 None。
+    pub expires_at: Option<f64>,
+    pub created_at: f64,
+    pub created_by: String,
+    pub conflict_alliance: bool,
+    pub enforce_count: u64,
+}
+
+impl DeckPin {
+    pub fn is_expired(&self, now: f64) -> bool {
+        self.expires_at.is_some_and(|exp| exp > 0.0 && now >= exp)
+    }
 }
 
 pub struct RoomState {
@@ -367,7 +405,9 @@ pub struct RoomState {
     pub roster_mismatches: u64,
     pub pending_mismatch: HashSet<String>,
     pub guard: GuardEntry,
+    pub deck_pins: Vec<DeckPin>,
     pub last_pushed: HashMap<String, String>,
+    pub last_alliance_pushed: HashMap<String, i64>,
     pub guard_stats: GuardStats,
     pub dirty: bool,
     pub empty_since: Option<f64>,
@@ -402,7 +442,9 @@ impl RoomState {
             roster_mismatches: 0,
             pending_mismatch: HashSet::new(),
             guard: GuardEntry::default(),
+            deck_pins: Vec::new(),
             last_pushed: HashMap::new(),
+            last_alliance_pushed: HashMap::new(),
             guard_stats: GuardStats::default(),
             dirty: false,
             empty_since: None,
@@ -438,7 +480,73 @@ impl RoomState {
         self.events.push_back(Value::Object(obj));
     }
 
+    /// 仅大厅等候阶段（game_state 为 None 或 0）允许执行强制锁卡组/锁阵营 RCON 回推，
+    /// 一旦进入加载/部署/战斗阶段立刻静默，绝不干扰正在进行的对局。
+    pub fn is_lobby_phase(&self) -> bool {
+        matches!(self.server.game_state, None | Some(0))
+    }
+
+    pub fn upsert_deck_pin(&mut self, pin: DeckPin) {
+        let pid = pin.player_id.clone();
+        match pin.mode {
+            PinMode::AnyDivision => {
+                self.deck_pins.retain(|p| p.player_id != pid);
+            }
+            PinMode::ByDivision => {
+                let div = pin.target_division;
+                self.deck_pins.retain(|p| {
+                    !(p.player_id == pid
+                        && (p.mode == PinMode::AnyDivision || p.target_division == div))
+                });
+            }
+        }
+        self.deck_pins.push(pin);
+        self.last_pushed.remove(&pid);
+        self.last_alliance_pushed.remove(&pid);
+    }
+
+    pub fn remove_deck_pins(&mut self, player_id: &str, division_id: Option<u32>) -> usize {
+        let before = self.deck_pins.len();
+        if player_id == "*" {
+            self.deck_pins.clear();
+            self.last_pushed.clear();
+            self.last_alliance_pushed.clear();
+            return before;
+        }
+        self.deck_pins.retain(|p| {
+            if p.player_id != player_id {
+                return true;
+            }
+            if let Some(div) = division_id {
+                p.target_division != div
+            } else {
+                false
+            }
+        });
+        let removed = before.saturating_sub(self.deck_pins.len());
+        if removed > 0 {
+            self.last_pushed.remove(player_id);
+            self.last_alliance_pushed.remove(player_id);
+        }
+        removed
+    }
+
+    /// 清除本局单次临时锁与已过期锁（本局打完结算/返回大厅/容器重启时调用）。
+    pub fn clear_ephemeral_pins(&mut self) -> usize {
+        let now = now_epoch_f64();
+        let before = self.deck_pins.len();
+        self.deck_pins
+            .retain(|p| p.persistent && !p.is_expired(now));
+        let removed = before.saturating_sub(self.deck_pins.len());
+        if removed > 0 {
+            self.last_pushed.clear();
+            self.last_alliance_pushed.clear();
+        }
+        removed
+    }
+
     pub fn set_phase(&mut self, state: i64, engine_name: Option<&str>, source: &str) {
+        let prev_state = self.server.game_state;
         let (phase_key, phase_label) = match game_phase_info(state) {
             Some((k, l)) => (k.to_string(), l.to_string()),
             None => (
@@ -452,6 +560,19 @@ impl RoomState {
         self.server.game_phase_label = phase_label.clone();
         if matches!(state, 51..=53) {
             self.server.launching = false;
+        }
+        let match_ended = state == 101
+            || (state == 0 && prev_state.is_some_and(|ps| matches!(ps, 51..=53)))
+            || (state == 51 && prev_state.is_some_and(|ps| matches!(ps, 52..=53)));
+        if match_ended {
+            let cleared = self.clear_ephemeral_pins();
+            if cleared > 0 {
+                self.emit(
+                    "deck_pin_cleared",
+                    format!("本局已结束，自动解除 {cleared} 条单次强制卡组锁"),
+                    vec![("cleared", json!(cleared))],
+                );
+            }
         }
         if !source.is_empty() {
             self.server.game_phase_source = source.to_string();
@@ -718,6 +839,7 @@ impl RoomState {
             "launching": self.server.launching,
             "db_timeout_count": self.server.db_timeout_count,
             "recent_conn_anomalies": self.recent_conn_anomalies(now_epoch_f64(), CONN_ANOMALY_WINDOW_S),
+            "deck_pins_count": self.deck_pins.len(),
         })
     }
 
@@ -740,6 +862,7 @@ impl RoomState {
             "online_players": online,
             "online_count": online_count,
             "online_source": online_source,
+            "deck_pins": self.deck_pins,
             "observers": observers,
             "observers_count": self.observers.len(),
             "recent_conn_anomalies": recent_conn_anomalies,
