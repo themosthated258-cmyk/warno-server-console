@@ -77,6 +77,7 @@ const CATEGORY_DOTS: Record<string, string> = {
 };
 
 const loading = ref(false);
+const refreshing = ref(false);
 const loadError = ref("");
 const rawCode = ref("");
 const decoded = ref<DecodedDeck | null>(null);
@@ -286,20 +287,31 @@ function emptySlotCosts(cat: string): number[] {
 const divisionCatalogCache = new Map<string, DivisionCatalog>();
 
 let loadDeckSeq = 0;
+let lastLoadedTargetKey = "";
 
-async function loadPlayerDeck(opts: { retryOnEmpty?: boolean } = {}) {
+async function loadPlayerDeck(opts: { retryOnEmpty?: boolean; silent?: boolean } = {}) {
   if (!props.player) return;
   const seq = ++loadDeckSeq;
   const targetRoom = props.room;
   const targetPid = props.player.id;
+  const targetKey = `${targetRoom}::${targetPid}`;
   const startSig = props.player.deck_sig || "";
+  const isSilent =
+    opts.silent === true ||
+    (opts.silent !== false &&
+      targetKey === lastLoadedTargetKey &&
+      Boolean(decoded.value && catalog.value));
   loadError.value = "";
-  loading.value = true;
-  selectedCardKey.value = null;
-  closeSlotPicker();
-  editErrors.value = [];
-  previewCode.value = "";
-  dirty.value = false;
+  if (isSilent) {
+    refreshing.value = true;
+  } else {
+    loading.value = true;
+    selectedCardKey.value = null;
+    closeSlotPicker();
+    editErrors.value = [];
+    previewCode.value = "";
+    dirty.value = false;
+  }
   remoteDeckChangedNotice.value = false;
   // 全量单位表放后台静默预载，绝不阻塞首屏打开卡组
   void ensureAllUnits().catch(() => {});
@@ -316,13 +328,32 @@ async function loadPlayerDeck(opts: { retryOnEmpty?: boolean } = {}) {
       return;
     }
     const bannedIds = (guardObj.banned || []).map((b: any) => b.id);
-    bannedSet.value = new Set(bannedIds);
-    rawCode.value = deckRes.deck_code || "";
-    if (!rawCode.value) {
+    const nextCode = deckRes.deck_code || "";
+    // 同一套卡组且页面已就绪：原地更新禁卡集合与指纹，零 DOM 重建、零闪烁
+    if (
+      isSilent &&
+      nextCode &&
+      nextCode === rawCode.value &&
+      decoded.value &&
+      catalog.value &&
+      !dirty.value
+    ) {
+      bannedSet.value = new Set(bannedIds);
+      lastLoadedSig.value = startSig;
+      lastLoadedTargetKey = targetKey;
+      remoteDeckChangedNotice.value = false;
+      succeeded = true;
+      return;
+    }
+    if (!nextCode) {
+      bannedSet.value = new Set(bannedIds);
+      rawCode.value = "";
       decoded.value = null;
       catalog.value = null;
       draftCards.value = [];
+      dirty.value = false;
       lastLoadedSig.value = startSig;
+      lastLoadedTargetKey = targetKey;
       remoteDeckChangedNotice.value = false;
       succeeded = true;
       // BUG-036：玩家刚进房/刚推送时日志可能只回显了空包，按 1.2s / 2.5s 最多静默重拉 2 次
@@ -335,18 +366,17 @@ async function loadPlayerDeck(opts: { retryOnEmpty?: boolean } = {}) {
     const dec =
       deckRes.deck && deckRes.deck.ok
         ? deckRes.deck
-        : await api.decodeDeck(rawCode.value, bannedIds);
+        : await api.decodeDeck(nextCode, bannedIds);
     if (seq !== loadDeckSeq || props.room !== targetRoom || props.player?.id !== targetPid) {
       return;
     }
-    decoded.value = dec;
-    draftDivision.value = dec.division;
     const cacheKey = `${dataVersion.value}:${dec.division}`;
+    let nextCatalog: DivisionCatalog | null = null;
     if (deckRes.catalog && deckRes.catalog.id === dec.division) {
       divisionCatalogCache.set(cacheKey, deckRes.catalog);
-      catalog.value = deckRes.catalog;
+      nextCatalog = deckRes.catalog;
     } else if (divisionCatalogCache.has(cacheKey)) {
-      catalog.value = divisionCatalogCache.get(cacheKey)!;
+      nextCatalog = divisionCatalogCache.get(cacheKey)!;
     } else {
       try {
         const catRes = await api.divisionCatalog(dec.division);
@@ -354,23 +384,34 @@ async function loadPlayerDeck(opts: { retryOnEmpty?: boolean } = {}) {
           return;
         }
         divisionCatalogCache.set(cacheKey, catRes.division);
-        catalog.value = catRes.division;
+        nextCatalog = catRes.division;
       } catch {
-        catalog.value = null;
+        nextCatalog = null;
       }
     }
+    // 全部数据就绪后在同一同步帧原子切换，杜绝中间白屏与高度塌陷闪烁
+    bannedSet.value = new Set(bannedIds);
+    rawCode.value = nextCode;
+    decoded.value = dec;
+    catalog.value = nextCatalog;
+    selectedCardKey.value = null;
+    closeSlotPicker();
     syncDraftFromDecoded(dec);
     lastLoadedSig.value = startSig;
+    lastLoadedTargetKey = targetKey;
     remoteDeckChangedNotice.value = false;
     succeeded = true;
   } catch (e: any) {
     if (seq === loadDeckSeq) {
-      loadError.value = e?.message || "读取玩家卡组失败";
+      if (!isSilent) {
+        loadError.value = e?.message || "读取玩家卡组失败";
+      }
       toast(e?.message || "读取玩家卡组失败", "error");
     }
   } finally {
     if (seq === loadDeckSeq) {
       loading.value = false;
+      refreshing.value = false;
       // 若在加载期间玩家刚好又切了卡组（deck_sig 已变），立即补拉一次，绝不漏刷
       const latestSig = props.player?.deck_sig || "";
       if (
@@ -386,7 +427,7 @@ async function loadPlayerDeck(opts: { retryOnEmpty?: boolean } = {}) {
         if (dirty.value) {
           remoteDeckChangedNotice.value = true;
         } else {
-          void loadPlayerDeck({ retryOnEmpty: false });
+          void loadPlayerDeck({ retryOnEmpty: false, silent: true });
         }
       }
     }
@@ -932,26 +973,26 @@ async function pushPastedCodeDirect() {
 }
 
 watch(
-  () => [props.room, props.player?.id],
+  [() => props.room, () => props.player?.id],
   () => {
     clearEmptyRetry();
     emptyRetryCount.value = 0;
-    if (props.player) loadPlayerDeck();
+    if (props.player) loadPlayerDeck({ silent: false });
   },
   { immediate: true }
 );
 
-// 玩家大厅中途换卡组 / 换师：监听 deck_sig + division 实时自动刷新，编辑中绝不强覆盖草稿
+// 玩家大厅中途换卡组 / 换师：使用 getter 数组避免 SSE 新对象引用误触发重拉，静默无闪烁替换
 watch(
-  () => [props.player?.deck_sig, props.player?.division] as const,
+  [() => props.player?.deck_sig, () => props.player?.division],
   ([nowSig, nowDiv], [beforeSig, beforeDiv]) => {
     if (!props.player) return;
-    if (pushing.value || loading.value || pinning.value) return;
+    if (pushing.value || loading.value || refreshing.value || pinning.value) return;
     // BUG-036：师号从空变成有值（真卡组到了），自动重拉一次
     if ((beforeDiv ?? null) === null && nowDiv != null && !rawCode.value) {
       clearEmptyRetry();
       emptyRetryCount.value = 0;
-      loadPlayerDeck({ retryOnEmpty: false });
+      loadPlayerDeck({ retryOnEmpty: false, silent: true });
       return;
     }
     if (!nowSig || nowSig === beforeSig) return;
@@ -962,7 +1003,7 @@ watch(
       remoteDeckChangedNotice.value = true;
     } else {
       remoteDeckChangedNotice.value = false;
-      loadPlayerDeck({ retryOnEmpty: false });
+      loadPlayerDeck({ retryOnEmpty: false, silent: true });
     }
   }
 );
@@ -1397,7 +1438,7 @@ onUnmounted(() => {
 
     <!-- WARYES 8 排全屏卡槽网格 -->
     <div class="surface-card rounded-2xl divide-y divide-[var(--border)] overflow-hidden">
-      <div v-if="loading" class="py-24 text-center text-xs text-[var(--ink-3)] font-mono">
+      <div v-if="loading && !decoded && !catalog" class="py-24 text-center text-xs text-[var(--ink-3)] font-mono">
         正在加载师规则与卡组单位...
       </div>
 
