@@ -69,7 +69,7 @@ export type BanRoomResult = {
 export type BanSyncDiffItem = {
   id: string;
   name?: string;
-  ts?: string;
+  ts?: number | string;
 };
 
 export type BanSyncPartialId = {
@@ -92,6 +92,10 @@ export type BanSyncRoomPlan = {
   changed: boolean;
   updated: boolean;
   status: string;
+  rcon_ok?: boolean;
+  rcon_note?: string;
+  file_ok?: boolean;
+  ts_changed?: number;
 };
 
 export type BansDiffSummary = {
@@ -99,11 +103,14 @@ export type BansDiffSummary = {
   room: string;
   room_count: number;
   total_rooms: number;
+  failed_rooms?: number;
   synced_rooms: number;
   diff_rooms: number;
   union_count: number;
   missing_in_this_room: number;
   extra_in_this_room: number;
+  missing_ids?: string[];
+  extra_ids?: string[];
 };
 
 export interface BanSyncPersist {
@@ -119,13 +126,14 @@ export interface BanSyncPersist {
   per_room?: BanSyncRoomPlan[];
   end_timestamp?: number;
   merge_all?: boolean;
-  results?: Record<string, string>;
+  results?: unknown[];
+  rcon_ok_rooms?: number;
 }
 
 export interface DeckPinItem {
   player_id: string;
   player_name: string;
-  mode: "any_division" | "by_division";
+  mode: "any_division" | "by_division" | "alliance_only";
   target_division: number;
   target_coalition: number | null;
   division_name: string;

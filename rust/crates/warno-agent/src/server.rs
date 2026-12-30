@@ -1626,9 +1626,26 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                     .get("division_id")
                     .and_then(Value::as_u64)
                     .and_then(|v| u32::try_from(v).ok());
+                let mode_filter = match body
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    None => None,
+                    Some("any_division") => Some(PinMode::AnyDivision),
+                    Some("by_division") => Some(PinMode::ByDivision),
+                    Some("alliance_only") => Some(PinMode::AllianceOnly),
+                    Some(other) => {
+                        return json_resp(
+                            400,
+                            json!({ "ok": false, "error": format!("mode 仅支持 any_division/by_division/alliance_only，收到: {other}") }),
+                        );
+                    }
+                };
                 let (removed, pins) = {
                     let mut st = st_arc.lock().await;
-                    let n = st.remove_deck_pins(player_id, division_id);
+                    let n = st.remove_deck_pins(player_id, division_id, mode_filter);
                     if n > 0 {
                         st.emit(
                             "deck_pin_removed",
@@ -1645,7 +1662,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                 ctx.bump_rev();
                 ctx.audit.record(
                     "deckpin_remove",
-                    json!({ "from": who, "actor": actor, "room": room, "player_id": player_id, "division_id": division_id, "removed": removed }),
+                    json!({ "from": who, "actor": actor, "room": room, "player_id": player_id, "division_id": division_id, "mode": mode_filter, "removed": removed }),
                 );
                 return json_resp(
                     200,
@@ -1680,18 +1697,6 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            if deck_code.is_empty() || deck_code.len() > MAX_RCON_LEN {
-                return json_resp(400, json!({ "ok": false, "error": "deck_code 无效或过长" }));
-            }
-            let parsed = match parse_deck(deck_code) {
-                Ok(p) => p,
-                Err(e) => {
-                    return json_resp(
-                        400,
-                        json!({ "ok": false, "error": format!("卡组码无法解码: {e}") }),
-                    );
-                }
-            };
             let mode = match body
                 .get("mode")
                 .and_then(Value::as_str)
@@ -1700,10 +1705,11 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
             {
                 "any_division" => PinMode::AnyDivision,
                 "by_division" => PinMode::ByDivision,
+                "alliance_only" => PinMode::AllianceOnly,
                 other => {
                     return json_resp(
                         400,
-                        json!({ "ok": false, "error": format!("mode 仅支持 any_division/by_division，收到: {other}") }),
+                        json!({ "ok": false, "error": format!("mode 仅支持 any_division/by_division/alliance_only，收到: {other}") }),
                     );
                 }
             };
@@ -1720,6 +1726,56 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                     }
                 },
             };
+            let (target_division, target_coalition, division_name) = if mode
+                == PinMode::AllianceOnly
+            {
+                let Some(alliance) = lock_alliance else {
+                    return json_resp(
+                        400,
+                        json!({ "ok": false, "error": "alliance_only 模式必须指定 lock_alliance 为 0(北约) 或 1(华约)" }),
+                    );
+                };
+                if deck_code.len() > MAX_RCON_LEN || deck_code.contains(['\r', '\n', '\0']) {
+                    return json_resp(400, json!({ "ok": false, "error": "deck_code 无效或过长" }));
+                }
+                let name = if alliance == 0 {
+                    "仅锁北约"
+                } else {
+                    "仅锁华约"
+                };
+                (0u32, lock_alliance, name.to_string())
+            } else {
+                if deck_code.is_empty() || deck_code.len() > MAX_RCON_LEN {
+                    return json_resp(400, json!({ "ok": false, "error": "deck_code 无效或过长" }));
+                }
+                let parsed = match parse_deck(deck_code) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return json_resp(
+                            400,
+                            json!({ "ok": false, "error": format!("卡组码无法解码: {e}") }),
+                        );
+                    }
+                };
+                let (div_meta, _) = ctx.meta.snapshot_maps();
+                let target_coalition = div_meta.get(&parsed.division).and_then(|m| m.coal);
+                if let (Some(la), Some(tc)) = (lock_alliance, target_coalition)
+                    && la != tc
+                {
+                    return json_resp(
+                        400,
+                        json!({ "ok": false, "error": "锁阵营方向与目标卡组所属阵营不一致" }),
+                    );
+                }
+                let division_name = body
+                    .get("division_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("师 #{}", parsed.division));
+                (parsed.division, target_coalition, division_name)
+            };
             let scope = body
                 .get("scope")
                 .and_then(Value::as_str)
@@ -1732,23 +1788,6 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let expires_at = body.get("expires_at").and_then(Value::as_f64);
-            let (div_meta, _) = ctx.meta.snapshot_maps();
-            let target_coalition = div_meta.get(&parsed.division).and_then(|m| m.coal);
-            if let (Some(la), Some(tc)) = (lock_alliance, target_coalition)
-                && la != tc
-            {
-                return json_resp(
-                    400,
-                    json!({ "ok": false, "error": "锁阵营方向与目标卡组所属阵营不一致" }),
-                );
-            }
-            let division_name = body
-                .get("division_name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("师 #{}", parsed.division));
 
             // 写入锁状态并决定是否需要在大厅内立即执行首推
             let (pin_saved, immediate_alliance, immediate_deck, conflict_alliance, cached_link) = {
@@ -1766,7 +1805,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                             .filter(|n| !n.is_empty())
                     })
                     .unwrap_or_else(|| player_id.to_string());
-                let (player_online, player_div, player_coal) = st
+                let (player_online, _player_div, player_coal) = st
                     .players
                     .get(player_id)
                     .map(|p| (p.online, p.division, p.coalition))
@@ -1782,22 +1821,21 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                         imm_alliance = Some(target_all);
                     }
                     let effective_coal = lock_alliance.or(player_coal);
-                    if mode == PinMode::AnyDivision
-                        && let (Some(tc), Some(ec)) = (target_coalition, effective_coal)
-                        && tc != ec
-                    {
-                        conflict = true;
-                    } else if mode == PinMode::AnyDivision
-                        || (mode == PinMode::ByDivision && player_div == Some(parsed.division))
-                    {
-                        imm_deck = Some(deck_code.to_string());
+                    if matches!(mode, PinMode::AnyDivision | PinMode::ByDivision) {
+                        if let (Some(tc), Some(ec)) = (target_coalition, effective_coal)
+                            && tc != ec
+                        {
+                            conflict = true;
+                        } else {
+                            imm_deck = Some(deck_code.to_string());
+                        }
                     }
                 }
                 let pin = DeckPin {
                     player_id: player_id.to_string(),
                     player_name,
                     mode,
-                    target_division: parsed.division,
+                    target_division,
                     target_coalition,
                     deck_code: deck_code.to_string(),
                     division_name,
@@ -1816,16 +1854,16 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                     format!(
                         "管理员锁定玩家 {} 卡组（{}）",
                         pin.player_name,
-                        if mode == PinMode::AnyDivision {
-                            "全锁定"
-                        } else {
-                            "按师锁定"
+                        match mode {
+                            PinMode::AnyDivision => "全锁定",
+                            PinMode::ByDivision => "按师锁定",
+                            PinMode::AllianceOnly => "独立锁阵营",
                         }
                     ),
                     vec![
                         ("player_id", json!(player_id)),
                         ("mode", json!(mode)),
-                        ("division", json!(parsed.division)),
+                        ("division", json!(target_division)),
                         ("lock_alliance", json!(lock_alliance)),
                         ("actor", json!(actor)),
                     ],
@@ -1892,7 +1930,7 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                     "room": room,
                     "player_id": player_id,
                     "mode": mode,
-                    "division": parsed.division,
+                    "division": target_division,
                     "lock_alliance": lock_alliance,
                     "pushed": pushed,
                     "conflict_alliance": conflict_alliance,
@@ -2382,8 +2420,21 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
                 if has_material_event || !guard_jobs.is_empty() || !alliance_jobs.is_empty() {
                     ctx.bump_rev();
                 }
-                // 先执行锁阵营回推（若有）
+                // 先执行锁阵营回推（若有，带单人温和防刷限流防自激循环）
                 for (_, ajob) in alliance_jobs {
+                    let now_inst = Instant::now();
+                    let hist = pid_push_hist.entry(ajob.pid.clone()).or_default();
+                    while hist
+                        .front()
+                        .is_some_and(|t| now_inst.duration_since(*t) > Duration::from_secs(1))
+                    {
+                        hist.pop_front();
+                    }
+                    if hist.len() >= 5 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    hist.push_back(Instant::now());
+
                     let cmd = format!(
                         "setpvar {} PlayerAlliance {}",
                         ajob.pid, ajob.target_alliance

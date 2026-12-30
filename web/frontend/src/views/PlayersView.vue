@@ -14,6 +14,7 @@ import {
   Layers,
   List,
   Lock,
+  LockOpen,
   Map as MapIcon,
   RotateCcw,
   Search,
@@ -74,11 +75,64 @@ const playerPinMap = computed(() => {
   return m;
 });
 
+function alliancePinForPlayer(pid: string) {
+  return (playerPinMap.value.get(pid) || []).find(
+    (pin) => pin.mode === "alliance_only" || pin.lock_alliance != null
+  );
+}
+
+function hasAllianceLock(pid: string): boolean {
+  return Boolean(alliancePinForPlayer(pid));
+}
+
+function canLockAlliance(): boolean {
+  const rid = currentRoom.value?.id;
+  return can("moderate", rid) || can("deck_edit", rid);
+}
+
+async function toggleAllianceLock(p: Player) {
+  const r = currentRoom.value;
+  if (!r || busyKey.value === `alliance-${p.id}`) return;
+  busyKey.value = `alliance-${p.id}`;
+  try {
+    if (hasAllianceLock(p.id)) {
+      await api.removeDeckPin(r.id, p.id, undefined, "alliance_only");
+      toast(`已解除 ${p.name} 的阵营锁`, "success");
+    } else {
+      const lock_alliance: 0 | 1 = p.coalition === 0 || p.coalition === 1 ? p.coalition : 0;
+      await api.setDeckPin(r.id, {
+        player_id: p.id,
+        player_name: p.name,
+        mode: "alliance_only",
+        lock_alliance,
+      });
+      toast(
+        `已锁定 ${p.name} 为${lock_alliance === 0 ? "北约" : "华约"}（防大厅切边，本局结束自动解锁）`,
+        "success"
+      );
+    }
+  } catch (e: any) {
+    toast(e?.message || "切换阵营锁失败", "error");
+  } finally {
+    busyKey.value = "";
+  }
+}
+
 function pinBadgeTitle(pid: string): string {
   const pins = playerPinMap.value.get(pid);
   if (!pins || !pins.length) return "";
   return pins
     .map((pin) => {
+      if (pin.mode === "alliance_only") {
+        const coal =
+          pin.target_coalition === 0
+            ? "仅锁北约"
+            : pin.target_coalition === 1
+              ? "仅锁华约"
+              : "仅锁阵营";
+        const c = pin.conflict_alliance ? " · 跨阵营暂停中" : "";
+        return `阵营锁定：${coal}${c}`;
+      }
       const m = pin.mode === "any_division" ? "全锁定" : "按师锁定";
       const all = pin.lock_alliance != null ? ` · 锁${pin.lock_alliance === 0 ? "北约" : "华约"}` : "";
       const c = pin.conflict_alliance ? " · 跨阵营暂停中" : "";
@@ -946,6 +1000,23 @@ onUnmounted(() => {
                     <ArrowLeftRight class="w-3.5 h-3.5" />跳边
                   </button>
                   <button
+                    v-if="canLockAlliance()"
+                    type="button"
+                    :disabled="busyKey === `alliance-${p.id}`"
+                    class="btn btn-sm"
+                    :class="hasAllianceLock(p.id) ? 'btn-nato' : 'btn-subtle text-[var(--ink-3)]'"
+                    :title="
+                      hasAllianceLock(p.id)
+                        ? '已锁定当前阵营，点击一键解锁'
+                        : '锁定当前阵营（防大厅切边，本局结束自动解锁）'
+                    "
+                    @click="toggleAllianceLock(p)"
+                  >
+                    <Lock v-if="hasAllianceLock(p.id)" class="w-3.5 h-3.5" />
+                    <LockOpen v-else class="w-3.5 h-3.5" />
+                    <span v-if="hasAllianceLock(p.id)">已锁</span>
+                  </button>
+                  <button
                     v-if="can('moderate', currentRoom.id)"
                     type="button"
                     class="btn btn-sm"
@@ -1093,6 +1164,23 @@ onUnmounted(() => {
                     @click="doSwitchSide(p)"
                   >
                     <ArrowLeftRight class="w-3.5 h-3.5" />跳边
+                  </button>
+                  <button
+                    v-if="canLockAlliance()"
+                    type="button"
+                    :disabled="busyKey === `alliance-${p.id}`"
+                    class="btn btn-sm"
+                    :class="hasAllianceLock(p.id) ? 'btn-pact' : 'btn-subtle text-[var(--ink-3)]'"
+                    :title="
+                      hasAllianceLock(p.id)
+                        ? '已锁定当前阵营，点击一键解锁'
+                        : '锁定当前阵营（防大厅切边，本局结束自动解锁）'
+                    "
+                    @click="toggleAllianceLock(p)"
+                  >
+                    <Lock v-if="hasAllianceLock(p.id)" class="w-3.5 h-3.5" />
+                    <LockOpen v-else class="w-3.5 h-3.5" />
+                    <span v-if="hasAllianceLock(p.id)">已锁</span>
                   </button>
                   <button
                     v-if="can('moderate', currentRoom.id)"
@@ -1334,6 +1422,29 @@ onUnmounted(() => {
                         @click="doSwitchSide(p)"
                       >
                         跳边
+                      </button>
+                      <button
+                        v-if="canLockAlliance()"
+                        type="button"
+                        :disabled="busyKey === `alliance-${p.id}`"
+                        class="btn btn-sm"
+                        :class="
+                          hasAllianceLock(p.id)
+                            ? p.coalition === 0
+                              ? 'btn-nato'
+                              : 'btn-pact'
+                            : 'btn-subtle text-[var(--ink-3)]'
+                        "
+                        :title="
+                          hasAllianceLock(p.id)
+                            ? '已锁定当前阵营，点击一键解锁'
+                            : '锁定当前阵营（防大厅切边，本局结束自动解锁）'
+                        "
+                        @click="toggleAllianceLock(p)"
+                      >
+                        <Lock v-if="hasAllianceLock(p.id)" class="w-3.5 h-3.5" />
+                        <LockOpen v-else class="w-3.5 h-3.5" />
+                        <span v-if="hasAllianceLock(p.id)">已锁</span>
                       </button>
                       <button
                         v-if="can('moderate', currentRoom.id)"

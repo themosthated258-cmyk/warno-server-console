@@ -347,6 +347,8 @@ pub enum PinMode {
     AnyDivision,
     /// 按师锁定：玩家仅在选回指定师团时强制推回管理员指定版本，选其他合法师放行。
     ByDivision,
+    /// 独立锁阵营，与卡组锁互不覆盖、各自独立解锁，本局结束自动清除。
+    AllianceOnly,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -489,14 +491,25 @@ impl RoomState {
     pub fn upsert_deck_pin(&mut self, pin: DeckPin) {
         let pid = pin.player_id.clone();
         match pin.mode {
+            PinMode::AllianceOnly => {
+                self.deck_pins
+                    .retain(|p| !(p.player_id == pid && p.mode == PinMode::AllianceOnly));
+                self.deck_pins.push(pin);
+                self.last_alliance_pushed.remove(&pid);
+                return;
+            }
             PinMode::AnyDivision => {
-                self.deck_pins.retain(|p| p.player_id != pid);
+                self.deck_pins.retain(|p| {
+                    !(p.player_id == pid
+                        && matches!(p.mode, PinMode::AnyDivision | PinMode::ByDivision))
+                });
             }
             PinMode::ByDivision => {
                 let div = pin.target_division;
                 self.deck_pins.retain(|p| {
                     !(p.player_id == pid
-                        && (p.mode == PinMode::AnyDivision || p.target_division == div))
+                        && (p.mode == PinMode::AnyDivision
+                            || (p.mode == PinMode::ByDivision && p.target_division == div)))
                 });
             }
         }
@@ -505,7 +518,12 @@ impl RoomState {
         self.last_alliance_pushed.remove(&pid);
     }
 
-    pub fn remove_deck_pins(&mut self, player_id: &str, division_id: Option<u32>) -> usize {
+    pub fn remove_deck_pins(
+        &mut self,
+        player_id: &str,
+        division_id: Option<u32>,
+        mode_filter: Option<PinMode>,
+    ) -> usize {
         let before = self.deck_pins.len();
         if player_id == "*" {
             self.deck_pins.clear();
@@ -513,16 +531,50 @@ impl RoomState {
             self.last_alliance_pushed.clear();
             return before;
         }
-        self.deck_pins.retain(|p| {
-            if p.player_id != player_id {
-                return true;
+        if mode_filter == Some(PinMode::AllianceOnly) {
+            let mut cleared_lock_fields = 0usize;
+            self.deck_pins.retain_mut(|p| {
+                if p.player_id != player_id {
+                    return true;
+                }
+                if p.mode == PinMode::AllianceOnly {
+                    return false;
+                }
+                if p.lock_alliance.is_some() {
+                    p.lock_alliance = None;
+                    cleared_lock_fields += 1;
+                }
+                true
+            });
+            let removed = before.saturating_sub(self.deck_pins.len()) + cleared_lock_fields;
+            if removed > 0 {
+                self.last_alliance_pushed.remove(player_id);
             }
-            if let Some(div) = division_id {
-                p.target_division != div
-            } else {
-                false
+            return removed;
+        }
+        match (mode_filter, division_id) {
+            (Some(m), div) => {
+                self.deck_pins.retain(|p| {
+                    if p.player_id != player_id || p.mode != m {
+                        return true;
+                    }
+                    match div {
+                        Some(d) => p.target_division != d,
+                        None => false,
+                    }
+                });
             }
-        });
+            (None, Some(div)) => {
+                self.deck_pins.retain(|p| {
+                    !(p.player_id == player_id
+                        && p.mode == PinMode::ByDivision
+                        && p.target_division == div)
+                });
+            }
+            (None, None) => {
+                self.deck_pins.retain(|p| p.player_id != player_id);
+            }
+        }
         let removed = before.saturating_sub(self.deck_pins.len());
         if removed > 0 {
             self.last_pushed.remove(player_id);

@@ -256,6 +256,12 @@ pub fn maybe_enforce_deck_pin(st: &mut RoomState, pid: &str, code: &str) -> PinD
     let now = now_epoch_f64();
     let player_coal = st.players.get(pid).and_then(|p| p.coalition);
     let parsed_div = parse_deck(code).ok().map(|d| d.division);
+    let independent_alliance_lock = st.deck_pins.iter().any(|p| {
+        p.player_id == pid
+            && p.mode == PinMode::AllianceOnly
+            && !p.is_expired(now)
+            && p.lock_alliance.is_some()
+    });
 
     // 1) 优先检查全锁定（AnyDivision）
     if let Some(pin) = st
@@ -266,6 +272,7 @@ pub fn maybe_enforce_deck_pin(st: &mut RoomState, pid: &str, code: &str) -> PinD
         if let (Some(tc), Some(pc)) = (pin.target_coalition, player_coal)
             && tc != pc
             && pin.lock_alliance.is_none()
+            && !independent_alliance_lock
         {
             pin.conflict_alliance = true;
             return PinDecision::ConflictAlliance;
@@ -542,7 +549,19 @@ pub fn parse_line(
                             let locked_alliance = st
                                 .deck_pins
                                 .iter()
-                                .find(|p| p.player_id == id && !p.is_expired(now))
+                                .find(|p| {
+                                    p.player_id == id
+                                        && p.mode == PinMode::AllianceOnly
+                                        && !p.is_expired(now)
+                                        && p.lock_alliance.is_some()
+                                })
+                                .or_else(|| {
+                                    st.deck_pins.iter().find(|p| {
+                                        p.player_id == id
+                                            && !p.is_expired(now)
+                                            && p.lock_alliance.is_some()
+                                    })
+                                })
                                 .and_then(|p| p.lock_alliance);
                             if let Some(target_a) = locked_alliance
                                 && coal_val != target_a
@@ -1468,5 +1487,103 @@ mod tests {
         assert!(out_ingame.guard_push.is_none(), "对局进行中绝不发改卡 RCON");
         st.set_phase(101, Some("debriefing"), "test");
         assert!(st.deck_pins.is_empty(), "本局结算后自动解除单次锁");
+    }
+
+    #[test]
+    fn alliance_only_pin_independent_coexist_unlock_and_push() {
+        use crate::state::{DeckPin, PinMode};
+
+        fn pin(mode: PinMode, target_division: u32, lock_alliance: Option<i64>) -> DeckPin {
+            DeckPin {
+                player_id: "1001".to_string(),
+                player_name: "Test".to_string(),
+                mode,
+                target_division,
+                target_coalition: Some(0),
+                deck_code: "deck".to_string(),
+                division_name: "test".to_string(),
+                lock_alliance,
+                scope: "room".to_string(),
+                persistent: false,
+                expires_at: None,
+                created_at: now_epoch_f64(),
+                created_by: "admin".to_string(),
+                conflict_alliance: false,
+                enforce_count: 0,
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let meta = MetaStore::load(dir.path().join("meta"));
+        let audit = AuditLogger::new(dir.path().join("audit.log"));
+        let mut st = RoomState::new("warno-server1");
+        st.rcon_link = Some(Arc::new(RconClient::new(
+            "127.0.0.1",
+            1,
+            "pw",
+            std::time::Duration::from_secs(2),
+            false,
+        )));
+        st.server.game_state = Some(0);
+        st.ensure_player("1001");
+
+        // AllianceOnly 与 ByDivision 共存互不覆盖
+        st.upsert_deck_pin(pin(PinMode::ByDivision, 7, None));
+        st.upsert_deck_pin(pin(PinMode::AllianceOnly, 0, Some(0)));
+        assert_eq!(st.deck_pins.len(), 2);
+        assert!(st.deck_pins.iter().any(|p| p.mode == PinMode::ByDivision));
+        assert!(
+            st.deck_pins
+                .iter()
+                .any(|p| p.mode == PinMode::AllianceOnly && p.lock_alliance == Some(0))
+        );
+
+        // AnyDivision 替换 ByDivision，但保留 AllianceOnly
+        st.upsert_deck_pin(pin(PinMode::AnyDivision, 7, None));
+        assert_eq!(st.deck_pins.len(), 2);
+        assert!(st.deck_pins.iter().any(|p| p.mode == PinMode::AnyDivision));
+        assert!(st.deck_pins.iter().any(|p| p.mode == PinMode::AllianceOnly));
+        assert!(!st.deck_pins.iter().any(|p| p.mode == PinMode::ByDivision));
+
+        // 更新 AllianceOnly 不覆盖卡组锁
+        st.upsert_deck_pin(pin(PinMode::AllianceOnly, 0, Some(1)));
+        assert_eq!(st.deck_pins.len(), 2);
+        assert!(st.deck_pins.iter().any(|p| p.mode == PinMode::AnyDivision));
+        assert_eq!(
+            st.deck_pins
+                .iter()
+                .find(|p| p.mode == PinMode::AllianceOnly)
+                .and_then(|p| p.lock_alliance),
+            Some(1)
+        );
+
+        // 独立解锁 AllianceOnly 不影响卡组锁
+        let removed = st.remove_deck_pins("1001", None, Some(PinMode::AllianceOnly));
+        assert_eq!(removed, 1);
+        assert_eq!(st.deck_pins.len(), 1);
+        assert_eq!(st.deck_pins[0].mode, PinMode::AnyDivision);
+
+        // 残留卡组锁上的 lock_alliance 也会被独立解锁清空
+        st.upsert_deck_pin(pin(PinMode::AnyDivision, 7, Some(0)));
+        st.upsert_deck_pin(pin(PinMode::AllianceOnly, 0, Some(1)));
+        let removed = st.remove_deck_pins("1001", None, Some(PinMode::AllianceOnly));
+        assert_eq!(removed, 2);
+        assert_eq!(st.deck_pins.len(), 1);
+        assert_eq!(st.deck_pins[0].lock_alliance, None);
+
+        // 切阵营触发 alliance_push，锁定 AllianceOnly 优先于其他锁
+        st.upsert_deck_pin(pin(PinMode::ByDivision, 7, Some(0)));
+        st.upsert_deck_pin(pin(PinMode::AllianceOnly, 0, Some(1)));
+        st.players.get_mut("1001").unwrap().coalition = Some(0);
+        let out = parse_line(
+            &mut st,
+            "Client 1001 variable PlayerAlliance set to \"0\"",
+            None,
+            &meta,
+            &audit,
+            None,
+        );
+        let job = out.alliance_push.expect("切阵营应触发 alliance_push");
+        assert_eq!(job.target_alliance, 1);
     }
 }

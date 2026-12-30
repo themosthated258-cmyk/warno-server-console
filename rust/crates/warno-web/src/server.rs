@@ -3422,7 +3422,7 @@ async fn handle_api_post(
                                 dry_run: false,
                                 reason: "从快照回滚封禁名单".to_string(),
                             };
-                            ctx.ops.ban_sync(&room, &req, user.as_ref()).await
+                            ctx.ops.ban_sync(&room, &req, user.as_ref(), ip).await
                         }
                         Err(e) => Err(e),
                     }
@@ -3589,9 +3589,32 @@ async fn handle_api_post(
                 );
             }
         };
-        let (user, _) = match auth_check(ctx, headers, req_perm, Some(&room), true) {
-            Ok(v) => v,
-            Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+        let alliance_only_op = matches!(action, "deck-pin" | "deck-unpin")
+            && body.get("mode").and_then(Value::as_str).map(str::trim) == Some("alliance_only");
+        let (user, _) = if alliance_only_op {
+            let (u, tok) = match auth_check(ctx, headers, "", Some(&room), true) {
+                Ok(v) => v,
+                Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+            };
+            let allowed = u
+                .as_ref()
+                .is_some_and(|x| x.can("moderate", Some(&room)) || x.can("deck_edit", Some(&room)));
+            if !allowed {
+                return json_resp(
+                    ctx,
+                    headers,
+                    None,
+                    403,
+                    json!({ "ok": false, "error": "权限不足或无该房间访问权限" }),
+                    &[],
+                );
+            }
+            (u, tok)
+        } else {
+            match auth_check(ctx, headers, req_perm, Some(&room), true) {
+                Ok(v) => v,
+                Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
+            }
         };
         let actor = user.as_ref().map(|u| u.username.as_str()).unwrap_or("");
         let role = user.as_ref().map(|u| u.role.as_str()).unwrap_or("");
@@ -3629,32 +3652,63 @@ async fn handle_api_post(
                     .unwrap_or(false);
                 let reason = body.get("reason").and_then(Value::as_str).unwrap_or("");
                 let scope = body.get("scope").and_then(Value::as_str).unwrap_or("room");
-                let r = ctx
-                    .ops
-                    .ban(
-                        &room,
-                        &pids,
-                        hours,
-                        &rooms,
-                        merge_all,
-                        reason,
-                        scope,
-                        user.as_ref(),
-                        ip,
-                    )
-                    .await;
-                if r.is_ok()
-                    && let Some(ref st_db) = ctx.stats
-                {
-                    let now = now_epoch();
-                    let until = if hours > 0.0 {
-                        Some((now + hours * 3600.0).min(2_147_483_647.0))
-                    } else {
-                        None
-                    };
-                    for pid in &pids {
-                        let _ = st_db.record_ban(pid, now, until, reason);
+                let mut perm_err: Option<AgentError> = None;
+                if let Some(ref u) = user {
+                    for r_raw in &rooms {
+                        match ctx.ops.resolve(r_raw) {
+                            Ok((canon, _, _)) => {
+                                if !u.can("ban", Some(&canon)) {
+                                    perm_err = Some(AgentError::http(
+                                        403,
+                                        None,
+                                        format!("无权对房间 {canon} 执行封禁操作"),
+                                    ));
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                perm_err = Some(e);
+                                break;
+                            }
+                        }
                     }
+                }
+                let r = if let Some(e) = perm_err {
+                    Err(e)
+                } else {
+                    ctx.ops
+                        .ban(
+                            &room,
+                            &pids,
+                            hours,
+                            &rooms,
+                            merge_all,
+                            reason,
+                            scope,
+                            user.as_ref(),
+                            ip,
+                        )
+                        .await
+                };
+                if let Some(ref db) = ctx.db {
+                    db.log_audit(
+                        actor,
+                        role,
+                        ip,
+                        "ban",
+                        &room,
+                        &pids.join(","),
+                        &json!({
+                            "player_ids": &pids,
+                            "hours": hours,
+                            "rooms": &rooms,
+                            "merge_all": merge_all,
+                            "reason": reason,
+                            "scope": scope,
+                        }),
+                        r.is_ok(),
+                        if r.is_ok() { "ok" } else { "error" },
+                    );
                 }
                 r
             }
@@ -3671,21 +3725,55 @@ async fn handle_api_post(
                     .get("merge_all")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let r = ctx
-                    .ops
-                    .unban(&room, &pids, &rooms, merge_all, user.as_ref(), ip)
-                    .await;
-                if r.is_ok()
-                    && let Some(ref st_db) = ctx.stats
-                {
-                    for pid in &pids {
-                        let _ = st_db.clear_ban(pid);
+                let mut perm_err: Option<AgentError> = None;
+                if let Some(ref u) = user {
+                    for r_raw in &rooms {
+                        match ctx.ops.resolve(r_raw) {
+                            Ok((canon, _, _)) => {
+                                if !u.can("ban", Some(&canon)) {
+                                    perm_err = Some(AgentError::http(
+                                        403,
+                                        None,
+                                        format!("无权对房间 {canon} 执行解封操作"),
+                                    ));
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                perm_err = Some(e);
+                                break;
+                            }
+                        }
                     }
+                }
+                let r = if let Some(e) = perm_err {
+                    Err(e)
+                } else {
+                    ctx.ops
+                        .unban(&room, &pids, &rooms, merge_all, user.as_ref(), ip)
+                        .await
+                };
+                if let Some(ref db) = ctx.db {
+                    db.log_audit(
+                        actor,
+                        role,
+                        ip,
+                        "unban",
+                        &room,
+                        &pids.join(","),
+                        &json!({
+                            "player_ids": &pids,
+                            "rooms": &rooms,
+                            "merge_all": merge_all,
+                        }),
+                        r.is_ok(),
+                        if r.is_ok() { "ok" } else { "error" },
+                    );
                 }
                 r
             }
             "ban-sync" => {
-                let rooms = parse_string_vec(body.get("rooms"));
+                let mut rooms = parse_string_vec(body.get("rooms"));
                 let add_ids = parse_string_vec(body.get("add_ids"));
                 let remove_ids = parse_string_vec(body.get("remove_ids"));
                 let exclude_ids = parse_string_vec(body.get("exclude_ids"));
@@ -3699,6 +3787,36 @@ async fn handle_api_post(
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let reason = body.get("reason").and_then(Value::as_str).unwrap_or("");
+                let mut perm_err: Option<AgentError> = None;
+                if let Some(ref u) = user {
+                    if rooms.is_empty() && merge_all {
+                        rooms = ctx
+                            .store
+                            .all_canonical_rooms()
+                            .into_iter()
+                            .filter(|r_id| u.can("ban", Some(r_id)))
+                            .collect();
+                    } else {
+                        for r_raw in &rooms {
+                            match ctx.ops.resolve(r_raw) {
+                                Ok((canon, _, _)) => {
+                                    if !u.can("ban", Some(&canon)) {
+                                        perm_err = Some(AgentError::http(
+                                            403,
+                                            None,
+                                            format!("无权对房间 {canon} 执行封禁同步"),
+                                        ));
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    perm_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 let req = BanSyncRequest {
                     rooms,
                     add_ids,
@@ -3710,7 +3828,46 @@ async fn handle_api_post(
                     dry_run,
                     reason: reason.to_string(),
                 };
-                ctx.ops.ban_sync(&room, &req, user.as_ref()).await
+                let r = if let Some(e) = perm_err {
+                    Err(e)
+                } else {
+                    ctx.ops.ban_sync(&room, &req, user.as_ref(), ip).await
+                };
+                if !dry_run && let Some(ref db) = ctx.db {
+                    let sync_ok = r.as_ref().is_ok_and(|v| {
+                        v.get("persist")
+                            .and_then(|p| p.get("ok"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true)
+                    });
+                    let audit_status = if r.is_err() {
+                        "error"
+                    } else if sync_ok {
+                        "ok"
+                    } else {
+                        "partial_error"
+                    };
+                    db.log_audit(
+                        actor,
+                        role,
+                        ip,
+                        "ban_sync",
+                        &room,
+                        &format!("add={} remove={}", req.add_ids.len(), req.remove_ids.len()),
+                        &json!({
+                            "rooms": &req.rooms,
+                            "add_ids": &req.add_ids,
+                            "remove_ids": &req.remove_ids,
+                            "exclude_ids": &req.exclude_ids,
+                            "hours": req.hours,
+                            "merge_all": req.merge_all,
+                            "reason": req.reason,
+                        }),
+                        sync_ok,
+                        audit_status,
+                    );
+                }
+                r
             }
             "map" => {
                 let m = body.get("map").and_then(Value::as_str).unwrap_or("");
@@ -3912,8 +4069,9 @@ async fn handle_api_post(
                     .get("division_id")
                     .and_then(Value::as_u64)
                     .and_then(|v| u32::try_from(v).ok());
+                let mode = body.get("mode").and_then(Value::as_str);
                 ctx.ops
-                    .remove_deck_pin(&room, &pid, division_id, user.as_ref(), ip)
+                    .remove_deck_pin(&room, &pid, division_id, mode, user.as_ref(), ip)
                     .await
             }
             "rcon" => {

@@ -222,8 +222,8 @@ export const api = {
     payload: {
       player_id: string;
       player_name?: string;
-      deck_code: string;
-      mode: "any_division" | "by_division";
+      deck_code?: string;
+      mode: "any_division" | "by_division" | "alliance_only";
       lock_alliance?: 0 | 1 | null;
       scope?: "room" | "cluster";
       persistent?: boolean;
@@ -242,14 +242,21 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  removeDeckPin: (room: string, player_id: string, division_id?: number) =>
+  removeDeckPin: (
+    room: string,
+    player_id: string,
+    division_id?: number,
+    mode?: "any_division" | "by_division" | "alliance_only"
+  ) =>
     req<{ ok: boolean; removed: number; pins: import("./types").DeckPinItem[] }>(
       `/api/rooms/${encodeURIComponent(room)}/deck-unpin`,
       {
         method: "POST",
-        body: JSON.stringify(
-          division_id != null ? { player_id, division_id } : { player_id }
-        ),
+        body: JSON.stringify({
+          player_id,
+          ...(division_id != null ? { division_id } : {}),
+          mode: mode ?? null,
+        }),
       }
     ),
 

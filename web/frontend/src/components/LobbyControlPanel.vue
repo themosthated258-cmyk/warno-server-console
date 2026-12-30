@@ -479,12 +479,34 @@ const guardSaving = ref(false);
 const pinRemovingKey = ref("");
 const activeRoomPins = computed(() => currentRoom.value?.deck_pins || []);
 
-async function removeRoomPin(playerId: string, divisionId?: number) {
+function pinRemoveKey(playerId: string, divisionId?: number, mode?: string) {
+  return `${playerId}:${mode ?? "*"}:${divisionId ?? "*"}`;
+}
+
+function pinModeText(pin: { mode: string }): string {
+  if (pin.mode === "any_division") return "全锁定";
+  if (pin.mode === "by_division") return "按师锁定";
+  if (pin.mode === "alliance_only") return "阵营锁定";
+  return pin.mode;
+}
+
+function pinTargetText(pin: { mode: string; division_name?: string; target_coalition?: number | null }): string {
+  if (pin.mode === "alliance_only") {
+    return pin.target_coalition === 0
+      ? "仅锁北约"
+      : pin.target_coalition === 1
+        ? "仅锁华约"
+        : "仅锁阵营";
+  }
+  return pin.division_name || "—";
+}
+
+async function removeRoomPin(playerId: string, divisionId?: number, mode?: string) {
   if (!currentRoom.value) return;
-  const key = `${playerId}:${divisionId ?? "*"}`;
+  const key = pinRemoveKey(playerId, divisionId, mode);
   pinRemovingKey.value = key;
   try {
-    await api.removeDeckPin(currentRoom.value.id, playerId, divisionId);
+    await api.removeDeckPin(currentRoom.value.id, playerId, divisionId, mode as any);
     toast(playerId === "*" ? "已清空本房全部强制卡组锁" : "已解除该玩家的强制卡组锁", "success");
   } catch (e: any) {
     toast(e?.message || "解除锁失败", "error");
@@ -724,7 +746,8 @@ const banPlanExecuted = ref(false);
 const banPlanError = ref("");
 const banPlanRooms = ref<string[]>([]);
 const banPlanPersist = ref<BanSyncPersist | null>(null);
-const excludedPartialIds = ref<string[]>([]);
+type PartialBanAction = "fill" | "unban" | "skip";
+const partialDecisions = ref<Record<string, PartialBanAction>>({});
 
 function resetAddBanForm() {
   addBanIdsText.value = "";
@@ -791,12 +814,40 @@ async function submitAddBan() {
   }
 }
 
-function toggleExcludedPartial(id: string) {
-  if (excludedPartialIds.value.includes(id)) {
-    excludedPartialIds.value = excludedPartialIds.value.filter((x) => x !== id);
-  } else {
-    excludedPartialIds.value = [...excludedPartialIds.value, id];
-  }
+function formatDiffIdPreview(ids?: string[]): string {
+  if (!ids || !ids.length) return "";
+  if (ids.length <= 3) return `（${ids.map((id) => `#${id}`).join("、")}）`;
+  return `（${ids.slice(0, 3).map((id) => `#${id}`).join("、")} 等）`;
+}
+
+function formatRoomListFull(roomIds?: string[]): string {
+  const ids = roomIds || [];
+  if (!ids.length) return "无";
+  return ids.map((id) => roomDisplayName(id)).join("、");
+}
+
+function formatRoomList(roomIds?: string[], max = 4): string {
+  const ids = roomIds || [];
+  if (!ids.length) return "无";
+  const names = ids.map((id) => roomDisplayName(id));
+  if (names.length <= max) return names.join("、");
+  return `${names.slice(0, max).join("、")} 等 ${names.length} 房`;
+}
+
+function partialActionOf(id: string): PartialBanAction {
+  return partialDecisions.value[id] || "fill";
+}
+
+function setPartialDecision(id: string, action: PartialBanAction) {
+  if (banPlanExecuting.value) return;
+  partialDecisions.value = { ...partialDecisions.value, [id]: action };
+  void recalcBanPlan();
+}
+
+function partialDecisionIds(action: PartialBanAction): string[] {
+  return Object.entries(partialDecisions.value)
+    .filter(([, a]) => a === action)
+    .map(([id]) => id);
 }
 
 const filteredBanEntries = computed(() => {
@@ -917,28 +968,40 @@ async function openBanSyncPreview() {
   banPlanExecuted.value = false;
   banPlanError.value = "";
   banPlanPersist.value = null;
-  excludedPartialIds.value = [];
+  partialDecisions.value = {};
   await recalcBanPlan();
 }
+
+let banPlanReqSeq = 0;
 
 async function recalcBanPlan() {
   const r = currentRoom.value;
   if (!r || !banPlanRooms.value.length) return;
+  const seq = ++banPlanReqSeq;
+  const targetRoomId = r.id;
   banPlanLoading.value = true;
   banPlanError.value = "";
   try {
-    const res = await api.banSync(r.id, {
+    const excludeIds = partialDecisionIds("skip");
+    const removeIds = partialDecisionIds("unban");
+    const res = await api.banSync(targetRoomId, {
       rooms: banPlanRooms.value,
       merge_all: true,
       dry_run: true,
-      exclude_ids: excludedPartialIds.value.length ? [...excludedPartialIds.value] : undefined,
+      exclude_ids: excludeIds.length ? excludeIds : undefined,
+      remove_ids: removeIds.length ? removeIds : undefined,
     });
+    if (seq !== banPlanReqSeq || currentRoom.value?.id !== targetRoomId) return;
     banPlanPersist.value = res.persist;
     banPlanExecuted.value = false;
   } catch (e: any) {
-    banPlanError.value = e?.message || "预览计算失败";
+    if (seq === banPlanReqSeq && currentRoom.value?.id === targetRoomId) {
+      banPlanError.value = e?.message || "预览计算失败";
+    }
   } finally {
-    banPlanLoading.value = false;
+    if (seq === banPlanReqSeq) {
+      banPlanLoading.value = false;
+    }
   }
 }
 
@@ -948,19 +1011,27 @@ async function executeBanSync() {
   banPlanExecuting.value = true;
   banPlanError.value = "";
   try {
+    const excludeIds = partialDecisionIds("skip");
+    const removeIds = partialDecisionIds("unban");
     const res = await api.banSync(r.id, {
       rooms: banPlanRooms.value,
       merge_all: true,
-      exclude_ids: excludedPartialIds.value.length ? [...excludedPartialIds.value] : undefined,
+      exclude_ids: excludeIds.length ? excludeIds : undefined,
+      remove_ids: removeIds.length ? removeIds : undefined,
     });
     const p = res.persist;
     banPlanPersist.value = p;
     banPlanExecuted.value = true;
     const updated = p.updated_rooms ?? (p.per_room || []).filter((x) => x.updated).length;
     const skipped = p.skipped_rooms ?? (p.per_room || []).filter((x) => !x.updated).length;
+    const rconPart = p.rcon_ok_rooms != null ? `，RCON 生效 ${p.rcon_ok_rooms} 房` : "";
+    const allOk = p.ok !== false;
+    if (!allOk) {
+      banPlanError.value = "部分房间写盘或同步失败，请检查下方逐房明细";
+    }
     toast(
-      `全服合并重写完成：共 ${p.total_bans} 条，写入 ${updated} 房，跳过 ${skipped} 房，清理过期 ${p.expired_pruned} 条，修正溢出 ${p.clamped_overflow} 条`,
-      "success"
+      `${allOk ? "全服合并重写完成" : "全服合并重写部分失败"}：共 ${p.total_bans} 条，写入 ${updated} 房，跳过 ${skipped} 房，清理过期 ${p.expired_pruned} 条，修正溢出 ${p.clamped_overflow} 条${rconPart}`,
+      allOk ? "success" : "error"
     );
     await loadBans();
   } catch (e: any) {
@@ -1000,11 +1071,14 @@ function resetRoomLocalDrafts(container?: string) {
   addBanOpen.value = false;
   addBanScope.value = "room";
   addBanIdsText.value = "";
+  banPlanReqSeq += 1;
   banPlanOpen.value = false;
+  banPlanRooms.value = [];
+  banPlanLoading.value = false;
   banPlanPersist.value = null;
   banPlanExecuted.value = false;
   banPlanError.value = "";
-  excludedPartialIds.value = [];
+  partialDecisions.value = {};
   for (const f of GAME_FIELDS) {
     values[f.var] = f.defaultVal;
   }
@@ -2447,7 +2521,7 @@ onMounted(async () => {
             <button
               v-if="activeRoomPins.length && can('deck_edit', currentRoom.id)"
               type="button"
-              :disabled="pinRemovingKey === '*:*'"
+              :disabled="pinRemovingKey === pinRemoveKey('*')"
               class="btn btn-sm btn-danger"
               @click="removeRoomPin('*')"
             >
@@ -2458,7 +2532,7 @@ onMounted(async () => {
           <div v-if="activeRoomPins.length" class="space-y-2">
             <div
               v-for="pin in activeRoomPins"
-              :key="`${pin.player_id}-${pin.mode}-${pin.target_division}`"
+              :key="`${pin.player_id}-${pin.mode}-${pin.target_division}-${pin.target_coalition ?? ''}`"
               class="surface-subtle px-3 py-2.5 flex items-center justify-between gap-3 flex-wrap"
             >
               <div class="min-w-0 space-y-1">
@@ -2467,11 +2541,20 @@ onMounted(async () => {
                   <span class="font-mono text-[11px] text-[var(--ink-3)]">#{{ pin.player_id }}</span>
                   <span
                     class="status-tag"
-                    :class="pin.mode === 'any_division' ? 'is-pact' : 'is-nato'"
+                    :class="
+                      pin.mode === 'any_division'
+                        ? 'is-pact'
+                        : pin.mode === 'alliance_only'
+                          ? 'is-neutral'
+                          : 'is-nato'
+                    "
                   >
-                    {{ pin.mode === "any_division" ? "全锁定" : "按师锁定" }}
+                    {{ pinModeText(pin) }}
                   </span>
-                  <span v-if="pin.lock_alliance != null" class="status-tag is-neutral">
+                  <span
+                    v-if="pin.mode !== 'alliance_only' && pin.lock_alliance != null"
+                    class="status-tag is-neutral"
+                  >
                     锁{{ pin.lock_alliance === 0 ? "北约" : "华约" }}
                   </span>
                   <span v-if="pin.conflict_alliance" class="status-tag is-danger">
@@ -2479,17 +2562,34 @@ onMounted(async () => {
                   </span>
                 </div>
                 <div class="text-[11px] text-[var(--ink-2)] flex items-center gap-2 flex-wrap">
-                  <span>目标：{{ pin.division_name }}</span>
+                  <span>目标：{{ pinTargetText(pin) }}</span>
                   <span class="font-mono text-[var(--ink-3)]">· 拦截 ×{{ pin.enforce_count }}</span>
                   <span v-if="pin.created_by" class="text-[var(--ink-3)]">· 操作人 {{ pin.created_by }}</span>
                 </div>
               </div>
               <button
-                v-if="can('deck_edit', currentRoom.id)"
+                v-if="
+                  pin.mode === 'alliance_only'
+                    ? can('moderate', currentRoom.id) || can('deck_edit', currentRoom.id)
+                    : can('deck_edit', currentRoom.id)
+                "
                 type="button"
-                :disabled="pinRemovingKey === `${pin.player_id}:${pin.mode === 'by_division' ? pin.target_division : '*'}`"
+                :disabled="
+                  pinRemovingKey ===
+                  pinRemoveKey(
+                    pin.player_id,
+                    pin.mode === 'by_division' ? pin.target_division : undefined,
+                    pin.mode
+                  )
+                "
                 class="btn btn-sm btn-subtle shrink-0"
-                @click="removeRoomPin(pin.player_id, pin.mode === 'by_division' ? pin.target_division : undefined)"
+                @click="
+                  removeRoomPin(
+                    pin.player_id,
+                    pin.mode === 'by_division' ? pin.target_division : undefined,
+                    pin.mode
+                  )
+                "
               >
                 <Unlock class="w-3.5 h-3.5" />解锁
               </button>
@@ -2633,10 +2733,16 @@ onMounted(async () => {
 
           <div v-if="bansDiff" class="flex flex-wrap items-center gap-1.5">
             <span
-              v-if="bansDiff.diff_rooms === 0 && bansDiff.total_rooms > 1"
+              v-if="bansDiff.diff_rooms === 0 && (bansDiff.failed_rooms ?? 0) === 0 && bansDiff.total_rooms > 1"
               class="status-tag is-ok"
             >
               <CheckCircle2 class="w-3 h-3" />与全服 {{ bansDiff.total_rooms }} 房完全一致
+            </span>
+            <span
+              v-else-if="bansDiff.diff_rooms === 0 && (bansDiff.failed_rooms ?? 0) > 0"
+              class="status-tag is-warn"
+            >
+              <AlertTriangle class="w-3 h-3" />已响应的 {{ bansDiff.room_count }} 房一致，但有 {{ bansDiff.failed_rooms }} 房未响应
             </span>
             <button
               v-else-if="bansDiff.diff_rooms > 0"
@@ -2646,7 +2752,7 @@ onMounted(async () => {
               @click="openBanSyncPreview"
             >
               <AlertTriangle class="w-3 h-3" />
-              与全服有 {{ bansDiff.diff_rooms }} 房差异（本房缺 {{ bansDiff.missing_in_this_room }} / 多 {{ bansDiff.extra_in_this_room }}）· 点击预览对齐
+              与全服有 {{ bansDiff.diff_rooms }} 房差异（本房缺 {{ bansDiff.missing_in_this_room }} 人{{ formatDiffIdPreview(bansDiff.missing_ids) }} / 多 {{ bansDiff.extra_in_this_room }} 人{{ formatDiffIdPreview(bansDiff.extra_ids) }}）· 点击预览对齐
             </button>
           </div>
         </div>
@@ -2929,32 +3035,61 @@ onMounted(async () => {
         </div>
 
         <div
-          v-if="banPlanPersist.partial_ids && banPlanPersist.partial_ids.length"
+          v-if="!banPlanExecuted && banPlanPersist.partial_ids && banPlanPersist.partial_ids.length"
           class="rounded-xl bg-[var(--warn-soft)] border border-[var(--warn)]/30 p-3 space-y-2"
         >
           <div class="font-medium text-[var(--warn)] flex items-center gap-1.5">
             <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
-            以下 ID 仅存在于部分房间（可能曾在某些房单独解封过），勾选排除则本次<strong>不会</strong>回写到缺失房间
+            以下 ID 仅存在于部分房间（可能曾在某些房单独解封过），请逐个选择处理方式（默认「全服补封」）
           </div>
-          <div class="max-h-36 overflow-y-auto space-y-1">
-            <label
+          <div class="max-h-56 overflow-y-auto space-y-1.5">
+            <div
               v-for="p in banPlanPersist.partial_ids"
               :key="p.id"
-              class="flex items-center gap-2 cursor-pointer text-[11px] text-[var(--ink)]"
+              class="rounded-lg bg-[var(--bg)]/60 border border-[var(--border)] px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--ink)]"
             >
-              <input
-                type="checkbox"
-                class="rounded"
-                :checked="excludedPartialIds.includes(p.id)"
-                :disabled="banPlanExecuting"
-                @change="toggleExcludedPartial(p.id)"
-              />
-              <span class="font-mono">#{{ p.id }}</span>
-              <span v-if="p.name" class="truncate max-w-[180px]">({{ p.name }})</span>
-              <span class="text-[10px] text-[var(--ink-2)]">
-                · 所在 {{ p.present_rooms.length }} 房 / 缺失 {{ p.missing_rooms.length }} 房
-              </span>
-            </label>
+              <div class="min-w-0 space-y-0.5">
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span class="font-mono font-medium">#{{ p.id }}</span>
+                  <span v-if="p.name" class="truncate max-w-[200px] text-[var(--ink-2)]">{{ p.name }}</span>
+                </div>
+                <div class="text-[10px] text-[var(--ink-2)]">
+                  已有（{{ p.present_rooms.length }} 房）：<span :title="formatRoomListFull(p.present_rooms)">{{ formatRoomList(p.present_rooms) }}</span>
+                </div>
+                <div class="text-[10px] text-[var(--ink-2)]">
+                  缺失（{{ p.missing_rooms.length }} 房）：<span :title="formatRoomListFull(p.missing_rooms)">{{ formatRoomList(p.missing_rooms) }}</span>
+                </div>
+              </div>
+              <div class="segmented-track inline-flex items-center gap-0.5 text-[11px] shrink-0">
+                <button
+                  type="button"
+                  class="segmented-item px-2 py-1 cursor-pointer"
+                  :class="partialActionOf(p.id) === 'fill' ? 'segmented-item-active' : ''"
+                  :disabled="banPlanExecuting || banPlanLoading"
+                  @click="setPartialDecision(p.id, 'fill')"
+                >
+                  全服补封
+                </button>
+                <button
+                  type="button"
+                  class="segmented-item px-2 py-1 cursor-pointer"
+                  :class="partialActionOf(p.id) === 'unban' ? 'segmented-item-active !text-[var(--pact)]' : ''"
+                  :disabled="banPlanExecuting || banPlanLoading"
+                  @click="setPartialDecision(p.id, 'unban')"
+                >
+                  全服解封
+                </button>
+                <button
+                  type="button"
+                  class="segmented-item px-2 py-1 cursor-pointer"
+                  :class="partialActionOf(p.id) === 'skip' ? 'segmented-item-active !text-[var(--warn)]' : ''"
+                  :disabled="banPlanExecuting || banPlanLoading"
+                  @click="setPartialDecision(p.id, 'skip')"
+                >
+                  暂不处理
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -2976,13 +3111,18 @@ onMounted(async () => {
                   <span class="font-mono text-[10px] text-[var(--ink-3)]">{{ plan.room }}</span>
                 </div>
                 <div class="text-[11px] text-[var(--ink-2)] tabular-nums">
-                  {{ plan.current_count }} 条 → 目标 {{ plan.target_count }} 条
+                  {{ plan.current_count ?? 0 }} 条 → 目标 {{ plan.target_count ?? 0 }} 条
                 </div>
                 <div class="text-[10px] text-[var(--ink-3)]">
-                  <template v-if="plan.online_players > 0">
-                    在线 {{ plan.online_players }} 人 · 写盘不踢人，下次重启生效
+                  <template v-if="!plan.changed">
+                    {{ plan.online_players > 0 ? `在线 ${plan.online_players} 人` : "空房" }} · 名单已一致，无需写入
                   </template>
-                  <template v-else>空房 · 5分钟自动重载</template>
+                  <template v-else-if="banPlanExecuted">
+                    {{ plan.online_players > 0 ? `在线 ${plan.online_players} 人` : "空房" }} · {{ plan.rcon_note || "已完成同步" }}
+                  </template>
+                  <template v-else>
+                    {{ plan.online_players > 0 ? `在线 ${plan.online_players} 人` : "空房" }} · 执行时将发 RCON 即时生效并写盘
+                  </template>
                 </div>
               </div>
               <div class="flex items-center gap-1.5 flex-wrap">
@@ -2997,6 +3137,14 @@ onMounted(async () => {
                 </span>
                 <span v-if="plan.clamped_overflow" class="status-tag is-warn">
                   溢出修正 {{ plan.clamped_overflow }}
+                </span>
+                <span
+                  v-if="banPlanExecuted && plan.rcon_note"
+                  class="status-tag"
+                  :class="plan.rcon_ok ? 'is-ok' : 'is-warn'"
+                  :title="plan.rcon_note"
+                >
+                  RCON：{{ plan.rcon_note }}
                 </span>
                 <span class="status-tag" :class="banPlanStatusClass(plan)">
                   {{ banPlanStatusText(plan) }}

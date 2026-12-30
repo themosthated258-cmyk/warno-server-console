@@ -82,6 +82,15 @@ const {
 } = useAppState();
 
 const deckModal = ref<{ room: string; player: Player } | null>(null);
+
+// 修复查看卡组不随玩家换卡自动刷新：从 rooms 实时查出最新玩家对象，避免传静态快照
+const liveDeckPlayer = computed<Player | null>(() => {
+  const modal = deckModal.value;
+  if (!modal) return null;
+  const room = rooms.value.find((r) => r.id === modal.room);
+  const live = room?.players?.find((p) => p.id === modal.player.id);
+  return live || modal.player;
+});
 const pwModalOpen = ref(false);
 const refreshing = ref(false);
 const roomMenuOpen = ref(false);
@@ -744,7 +753,7 @@ onUnmounted(() => {
         <DeckDrawerModal
           v-if="deckModal"
           :room="deckModal.room"
-          :player="deckModal.player"
+          :player="liveDeckPlayer"
           @close="deckModal = null"
         />
         <RoomsDashboard
