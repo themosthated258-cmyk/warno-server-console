@@ -1465,9 +1465,34 @@ fn ingest_rooms_into_stats(
         }
     }
 
-    // 防止节流缓存无限增长
+    // 防止节流缓存无限增长：先淘汰超 1 小时陈旧项，若仍超硬上限 2000 则按最旧时间硬淘汰至 2000
     if player_cache.len() > 2000 {
         player_cache.retain(|_, (_, _, _, ts)| now - *ts < 3600.0);
+        if player_cache.len() > 2000 {
+            let excess = player_cache.len() - 2000;
+            let mut oldest: Vec<(String, f64)> = player_cache
+                .iter()
+                .map(|(k, (_, _, _, ts))| (k.clone(), *ts))
+                .collect();
+            oldest.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (k, _) in oldest.into_iter().take(excess) {
+                player_cache.remove(&k);
+            }
+        }
+    }
+    if deck_cache.len() > 2000 {
+        deck_cache.retain(|_, (_, ts)| now - *ts < 3600.0);
+        if deck_cache.len() > 2000 {
+            let excess = deck_cache.len() - 2000;
+            let mut oldest: Vec<(String, f64)> = deck_cache
+                .iter()
+                .map(|(k, (_, ts))| (k.clone(), *ts))
+                .collect();
+            oldest.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (k, _) in oldest.into_iter().take(excess) {
+                deck_cache.remove(&k);
+            }
+        }
     }
 }
 

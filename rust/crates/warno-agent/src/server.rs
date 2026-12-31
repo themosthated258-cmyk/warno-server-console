@@ -16,7 +16,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -91,7 +91,7 @@ pub struct AppCtx {
     pub log_wakes: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     pub last_upgrade_trigger: Arc<StdMutex<Option<Instant>>>,
     pub upgrade_log_path: Option<PathBuf>,
-    pub inotify_active: Arc<AtomicBool>,
+    pub inotify_active: Arc<AtomicUsize>,
     /// POST 请求体整体读取超时（默认 `BODY_READ_TIMEOUT_S`；回归测试可注入更短值）。
     pub body_read_timeout: Duration,
 }
@@ -125,7 +125,7 @@ impl AppCtx {
             log_wakes: Arc::new(StdMutex::new(HashMap::new())),
             last_upgrade_trigger: Arc::new(StdMutex::new(None)),
             upgrade_log_path: None,
-            inotify_active: Arc::new(AtomicBool::new(false)),
+            inotify_active: Arc::new(AtomicUsize::new(0)),
             body_read_timeout: Duration::from_secs(BODY_READ_TIMEOUT_S),
         }
     }
@@ -529,12 +529,9 @@ async fn handle_health(ctx: &AppCtx) -> Response<Body> {
     let sp_ok = *lock_unpoisoned(&ctx.selfprobe_ok);
     let sp_fails = *lock_unpoisoned(&ctx.selfprobe_fails);
     let alerts_count = ctx.telemetry.lock().map(|t| t.alerts.len()).unwrap_or(0);
-    let log_watch_mode = if cfg!(target_os = "linux") && ctx.inotify_active.load(Ordering::Relaxed)
-    {
-        "inotify"
-    } else {
-        "poll"
-    };
+    let inotify_active =
+        cfg!(target_os = "linux") && ctx.inotify_active.load(Ordering::Relaxed) > 0;
+    let log_watch_mode = if inotify_active { "inotify" } else { "poll" };
     json_resp(
         200,
         json!({
@@ -548,6 +545,7 @@ async fn handle_health(ctx: &AppCtx) -> Response<Body> {
             "roster_mismatches": total_mismatches,
             "telemetry_alerts": alerts_count,
             "log_watch_mode": log_watch_mode,
+            "inotify_active": inotify_active,
             "active_pins": active_pins,
             "pin_pushes": pin_pushes,
             "pin_retry_fails": pin_retry_fails,
@@ -1849,17 +1847,27 @@ async fn handle_post(ctx: &AppCtx, path: &str, body: &Value) -> Response<Body> {
                     enforce_count: 0,
                 };
                 st.upsert_deck_pin(pin.clone());
+                let pin_set_text = if mode == PinMode::AllianceOnly {
+                    let coalition_name = match lock_alliance {
+                        Some(0) => "北约",
+                        Some(1) => "华约",
+                        _ => "未知阵营",
+                    };
+                    format!(
+                        "管理员锁定玩家 {} 阵营（{}）",
+                        pin.player_name, coalition_name
+                    )
+                } else {
+                    let mode_name = match mode {
+                        PinMode::AnyDivision => "全锁定",
+                        PinMode::ByDivision => "按师锁定",
+                        PinMode::AllianceOnly => "阵营",
+                    };
+                    format!("管理员锁定玩家 {} 卡组（{}）", pin.player_name, mode_name)
+                };
                 st.emit(
                     "deck_pin_set",
-                    format!(
-                        "管理员锁定玩家 {} 卡组（{}）",
-                        pin.player_name,
-                        match mode {
-                            PinMode::AnyDivision => "全锁定",
-                            PinMode::ByDivision => "按师锁定",
-                            PinMode::AllianceOnly => "独立锁阵营",
-                        }
-                    ),
+                    pin_set_text,
                     vec![
                         ("player_id", json!(player_id)),
                         ("mode", json!(mode)),
@@ -2167,13 +2175,34 @@ async fn send_rcon_with_retry(link: &Arc<RconClient>, cmd: &str) -> Result<Strin
     Err(last_err)
 }
 
+/// 目录监听任务存活计数守卫：任务创建时 +1，任务自然结束或被 abort 时 Drop 自动 -1。
+#[cfg(any(target_os = "linux", test))]
+struct InotifyWatcherGuard {
+    active: Arc<AtomicUsize>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl InotifyWatcherGuard {
+    fn new(active: Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::Relaxed);
+        Self { active }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for InotifyWatcherGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Linux 下使用内核 `inotify` 监听容器日志所在目录（防 logrotate/truncate 换 inode 失效），
 /// 一旦写入立即毫秒级唤醒日志读取循环；失败时静默降级为 100-250ms 兜底轮询。
 #[cfg(target_os = "linux")]
 fn spawn_dir_inotify_watcher(
     log_path: &Path,
     wake: Arc<Notify>,
-    active_flag: Arc<AtomicBool>,
+    active_flag: Arc<AtomicUsize>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     use futures_util::StreamExt;
     use inotify::{Inotify, WatchMask};
@@ -2189,8 +2218,9 @@ fn spawn_dir_inotify_watcher(
     let Ok(mut stream) = inotify.into_event_stream(buf) else {
         return None;
     };
-    active_flag.store(true, Ordering::Relaxed);
+    let guard = InotifyWatcherGuard::new(active_flag);
     Some(tokio::spawn(async move {
+        let _guard = guard;
         while let Some(ev_res) = stream.next().await {
             match ev_res {
                 Ok(ev) => {
@@ -2212,7 +2242,7 @@ fn spawn_dir_inotify_watcher(
 fn spawn_dir_inotify_watcher(
     _log_path: &Path,
     _wake: Arc<Notify>,
-    _active_flag: Arc<AtomicBool>,
+    _active_flag: Arc<AtomicUsize>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     None
 }
@@ -2441,11 +2471,12 @@ pub fn spawn_room_worker(ctx: AppCtx, room: String, tail: usize) {
                     );
                     match send_rcon_with_retry(&ajob.rcon_link, &cmd).await {
                         Ok(resp) => {
-                            st_arc
-                                .lock()
-                                .await
-                                .last_alliance_pushed
-                                .insert(ajob.pid.clone(), ajob.target_alliance);
+                            {
+                                let mut st = st_arc.lock().await;
+                                st.last_alliance_pushed
+                                    .insert(ajob.pid.clone(), ajob.target_alliance);
+                                st.guard_stats.pin_push = st.guard_stats.pin_push.saturating_add(1);
+                            }
                             ctx.audit.record(
                                 "pin_alliance_push",
                                 json!({ "room": ajob.room, "player": ajob.pid, "alliance": ajob.target_alliance, "resp": resp }),
@@ -3202,5 +3233,53 @@ mod tests {
         assert_eq!(v["byte_len"], content.len() as u64);
         assert_eq!(v["lines"][0], "upgrade-line-81");
         assert_eq!(v["lines"][19], "upgrade-line-100");
+    }
+
+    #[tokio::test]
+    async fn deckpin_set_alliance_only_event_text_uses_alliance_label() {
+        let (ctx, _dir) = test_ctx(true, "tok123");
+        let st_arc = Arc::new(Mutex::new(RoomState::new("r1")));
+        ctx.states.write().await.insert("r1".into(), st_arc.clone());
+        let router = build_router(ctx);
+        let (s, v) = call(
+            &router,
+            HttpRequest::post("/deckpin")
+                .header("X-Agent-Token", "tok123")
+                .body(Body::from(
+                    r#"{"container":"r1","action":"set","player_id":"1001","mode":"alliance_only","lock_alliance":1,"actor":"admin"}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, 200, "unexpected response: {v}");
+        let st = st_arc.lock().await;
+        let event = st.events.iter().rev().find(|e| e["kind"] == "deck_pin_set");
+        assert!(event.is_some(), "应产生 deck_pin_set 事件");
+        if let Some(event) = event {
+            assert_eq!(event["text"], "管理员锁定玩家 1001 阵营（华约）");
+        }
+    }
+
+    #[test]
+    fn inotify_watcher_guard_tracks_active_count_on_drop() {
+        let active = Arc::new(AtomicUsize::new(0));
+        {
+            let _guard = InotifyWatcherGuard::new(active.clone());
+            assert_eq!(active.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn health_exposes_inotify_active_as_bool() {
+        let (ctx, _dir) = test_ctx(false, "tok123");
+        let router = build_router(ctx);
+        let (s, v) = call(
+            &router,
+            HttpRequest::get("/health").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert!(v.get("inotify_active").is_some_and(Value::is_boolean));
     }
 }

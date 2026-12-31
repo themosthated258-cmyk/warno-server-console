@@ -4,6 +4,7 @@
 //!   首次与最后来过时间、以及有效封禁的时间/原因/倒计时（不记踢人/封禁次数，不记最后房间）；
 //! - 玩家历史 IP 仅对 `admin/superadmin` 开放，普通登录用户自动脱敏剥离。
 
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -634,56 +635,48 @@ impl StatsDB {
         let conn = lock_unpoisoned(&self.conn);
         let mut items = Vec::new();
 
-        // 若带师团过滤，拉宽查询窗口并在内存中精准匹配 JSON key
-        let sql_limit = if division_filter.is_some() {
-            (lim + off).saturating_mul(4).clamp(100, 1000)
-        } else {
-            lim
-        };
-        let sql_offset = if division_filter.is_some() { 0 } else { off };
-
         let like = format!("%{q}%");
-        let ban_cond = if ban_only {
-            "p.ban_at IS NOT NULL AND (p.ban_until IS NULL OR p.ban_until > ?1)"
-        } else {
-            "1 = 1"
-        };
         let order_col = if ban_only {
             "COALESCE(p.ban_at, p.last_seen_at) DESC"
         } else {
             "p.last_seen_at DESC"
         };
 
-        let sql = if q.is_empty() {
-            format!(
-                "SELECT p.eugnet_id, p.steam64, p.current_name, p.aliases_json, p.divisions_json,
-                        p.first_seen_at, p.last_seen_at, p.last_ip, p.ban_at, p.ban_until, p.ban_reason,
-                        COALESCE(a.avatar_url, '')
-                 FROM players_profile p
-                 LEFT JOIN steam_avatars a ON p.steam64 != '' AND a.steam64 = p.steam64
-                 WHERE {ban_cond}
-                 ORDER BY {order_col}
-                 LIMIT ?2 OFFSET ?3"
-            )
+        let mut conds: Vec<String> = Vec::new();
+        let mut where_params: Vec<SqlValue> = Vec::new();
+        if ban_only {
+            conds.push(
+                "p.ban_at IS NOT NULL AND (p.ban_until IS NULL OR p.ban_until > ?)".to_string(),
+            );
+            where_params.push(SqlValue::Real(now));
         } else {
-            format!(
-                "SELECT p.eugnet_id, p.steam64, p.current_name, p.aliases_json, p.divisions_json,
-                        p.first_seen_at, p.last_seen_at, p.last_ip, p.ban_at, p.ban_until, p.ban_reason,
-                        COALESCE(a.avatar_url, '')
-                 FROM players_profile p
-                 LEFT JOIN steam_avatars a ON p.steam64 != '' AND a.steam64 = p.steam64
-                 WHERE ({ban_cond})
-                   AND (p.eugnet_id LIKE ?2
-                        OR p.steam64 LIKE ?2
-                        OR p.current_name LIKE ?2 COLLATE NOCASE
-                        OR p.aliases_json LIKE ?2 COLLATE NOCASE)
-                 ORDER BY {order_col}
-                 LIMIT ?3 OFFSET ?4"
-            )
-        };
+            conds.push("1 = 1".to_string());
+        }
+        if !q.is_empty() {
+            conds.push(
+                "(p.eugnet_id LIKE ? OR p.steam64 LIKE ? OR p.current_name LIKE ? COLLATE NOCASE OR p.aliases_json LIKE ? COLLATE NOCASE)"
+                    .to_string(),
+            );
+            for _ in 0..4 {
+                where_params.push(SqlValue::Text(like.clone()));
+            }
+        }
+        if let Some(div_id) = division_filter {
+            conds.push("json_extract(p.divisions_json, ?) IS NOT NULL".to_string());
+            where_params.push(SqlValue::Text(format!("$.\"{div_id}\"")));
+        }
+        let where_sql = conds.join(" AND ");
+        let sql = format!(
+            "SELECT p.eugnet_id, p.steam64, p.current_name, p.aliases_json, p.divisions_json,
+                    p.first_seen_at, p.last_seen_at, p.last_ip, p.ban_at, p.ban_until, p.ban_reason,
+                    COALESCE(a.avatar_url, '')
+             FROM players_profile p
+             LEFT JOIN steam_avatars a ON p.steam64 != '' AND a.steam64 = p.steam64
+             WHERE {where_sql}
+             ORDER BY {order_col}
+             LIMIT ? OFFSET ?"
+        );
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-
-        let div_key_filter = division_filter.map(|d| d.to_string());
 
         let map_row = |row: &rusqlite::Row<'_>| {
             Ok((
@@ -702,17 +695,14 @@ impl StatsDB {
             ))
         };
 
-        let raw_rows: Vec<_> = if q.is_empty() {
-            stmt.query_map(params![now, sql_limit, sql_offset], map_row)
-                .map_err(|e| e.to_string())?
-                .filter_map(Result::ok)
-                .collect()
-        } else {
-            stmt.query_map(params![now, &like, sql_limit, sql_offset], map_row)
-                .map_err(|e| e.to_string())?
-                .filter_map(Result::ok)
-                .collect()
-        };
+        let mut list_params = where_params.clone();
+        list_params.push(SqlValue::Integer(lim));
+        list_params.push(SqlValue::Integer(off));
+        let raw_rows: Vec<_> = stmt
+            .query_map(rusqlite::params_from_iter(list_params.iter()), map_row)
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
 
         for (
             eid,
@@ -732,12 +722,6 @@ impl StatsDB {
             let aliases: Vec<AliasRecord> = serde_json::from_str(&aliases_json).unwrap_or_default();
             let divs_map: BTreeMap<String, DivisionRecord> =
                 serde_json::from_str(&divs_json).unwrap_or_default();
-
-            if let Some(ref dk) = div_key_filter
-                && !divs_map.contains_key(dk)
-            {
-                continue;
-            }
 
             let mut divisions_list: Vec<Value> = divs_map
                 .into_iter()
@@ -792,14 +776,13 @@ impl StatsDB {
             items.push(obj);
         }
 
-        if division_filter.is_some() {
-            let start = (off as usize).min(items.len());
-            let end = (start + lim as usize).min(items.len());
-            items = items[start..end].to_vec();
-        }
-
+        let count_sql = format!("SELECT COUNT(*) FROM players_profile p WHERE {where_sql}");
         let total_players: i64 = conn
-            .query_row("SELECT COUNT(*) FROM players_profile", [], |r| r.get(0))
+            .query_row(
+                &count_sql,
+                rusqlite::params_from_iter(where_params.iter()),
+                |r| r.get(0),
+            )
             .unwrap_or(0);
 
         Ok(json!({
@@ -1240,6 +1223,55 @@ mod tests {
             .search_players("123456", None, 20, 0, false, false)
             .unwrap();
         assert!(res_unban["items"][0]["ban"].is_null());
+    }
+
+    #[test]
+    fn division_filter_paginates_in_sql_with_exact_total_players() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StatsDB::open(&dir.path().join("warno_stats.db")).unwrap();
+        let now = now_epoch();
+
+        for i in 0..5u32 {
+            let (eid, div, name) = if i < 3 {
+                (format!("422{i}"), Some(422u32), "div422")
+            } else {
+                (format!("11{i}"), Some(11u32), "div11")
+            };
+            db.record_player_sighting(&PlayerSighting {
+                eugnet_id: &eid,
+                steam64: "",
+                name,
+                ip: "",
+                division_id: div,
+                division_name: "test",
+                seen_at: now - f64::from(i) * 10.0,
+            })
+            .unwrap();
+        }
+
+        let page1 = db
+            .search_players("", Some(422), 2, 0, false, false)
+            .unwrap();
+        assert_eq!(page1["total_players"], 3);
+        assert_eq!(page1["items"].as_array().unwrap().len(), 2);
+
+        let page2 = db
+            .search_players("", Some(422), 2, 2, false, false)
+            .unwrap();
+        assert_eq!(page2["total_players"], 3);
+        assert_eq!(page2["items"].as_array().unwrap().len(), 1);
+
+        let filtered_q = db
+            .search_players("div422", Some(422), 10, 0, false, false)
+            .unwrap();
+        assert_eq!(filtered_q["total_players"], 3);
+        assert_eq!(filtered_q["items"].as_array().unwrap().len(), 3);
+
+        let other_div = db
+            .search_players("", Some(11), 10, 0, false, false)
+            .unwrap();
+        assert_eq!(other_div["total_players"], 2);
+        assert_eq!(other_div["items"].as_array().unwrap().len(), 2);
     }
 
     #[test]

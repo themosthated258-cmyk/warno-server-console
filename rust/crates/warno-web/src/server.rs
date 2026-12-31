@@ -2156,12 +2156,23 @@ async fn handle_api_get(
                                 .unwrap_or_default();
                             if !ban_pairs.is_empty() {
                                 for (eid, exp_str) in &ban_pairs {
-                                    let exp_opt = parse_ban_expiry_opt(exp_str);
-                                    let _ = st_db.upsert_active_ban_from_ini(
-                                        eid,
-                                        exp_opt,
-                                        "来自服务器封禁列表",
-                                    );
+                                    match parse_ban_expiry_opt(exp_str) {
+                                        ParsedBanExpiry::Permanent => {
+                                            let _ = st_db.upsert_active_ban_from_ini(
+                                                eid,
+                                                None,
+                                                "来自服务器封禁列表",
+                                            );
+                                        }
+                                        ParsedBanExpiry::Until(ts) => {
+                                            let _ = st_db.upsert_active_ban_from_ini(
+                                                eid,
+                                                Some(ts),
+                                                "来自服务器封禁列表",
+                                            );
+                                        }
+                                        ParsedBanExpiry::InvalidOrExpired => {}
+                                    }
                                 }
                                 let eids: Vec<String> =
                                     ban_pairs.iter().map(|(k, _)| k.clone()).collect();
@@ -3589,8 +3600,11 @@ async fn handle_api_post(
                 );
             }
         };
+        let deck_pid = json_to_string(body.get("player_id"));
+        let deck_pid = deck_pid.trim();
         let alliance_only_op = matches!(action, "deck-pin" | "deck-unpin")
-            && body.get("mode").and_then(Value::as_str).map(str::trim) == Some("alliance_only");
+            && body.get("mode").and_then(Value::as_str).map(str::trim) == Some("alliance_only")
+            && !(action == "deck-unpin" && deck_pid == "*");
         let (user, _) = if alliance_only_op {
             let (u, tok) = match auth_check(ctx, headers, "", Some(&room), true) {
                 Ok(v) => v,
@@ -4960,12 +4974,23 @@ impl Drop for ConnGuard {
     }
 }
 
-fn parse_ban_expiry_opt(raw: &str) -> Option<f64> {
-    let ts = raw.trim().parse::<i64>().ok()?;
-    if ts <= 0 || ts >= 2_147_483_647 {
-        None
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ParsedBanExpiry {
+    Permanent,
+    Until(f64),
+    InvalidOrExpired,
+}
+
+fn parse_ban_expiry_opt(raw: &str) -> ParsedBanExpiry {
+    let Ok(ts) = raw.trim().parse::<i64>() else {
+        return ParsedBanExpiry::InvalidOrExpired;
+    };
+    if ts >= 2_147_483_647 {
+        ParsedBanExpiry::Permanent
+    } else if ts > 0 {
+        ParsedBanExpiry::Until(ts as f64)
     } else {
-        Some(ts as f64)
+        ParsedBanExpiry::InvalidOrExpired
     }
 }
 
@@ -5042,8 +5067,15 @@ fn spawn_room_bans_sync(store: Arc<Store>, stats: Arc<StatsDB>) {
                             .map(String::from)
                             .or_else(|| exp_val.as_i64().map(|n| n.to_string()))
                             .unwrap_or_default();
-                        let exp_opt = parse_ban_expiry_opt(&exp_str);
-                        let _ = stats.upsert_active_ban_from_ini(eid, exp_opt, &reason);
+                        match parse_ban_expiry_opt(&exp_str) {
+                            ParsedBanExpiry::Permanent => {
+                                let _ = stats.upsert_active_ban_from_ini(eid, None, &reason);
+                            }
+                            ParsedBanExpiry::Until(ts) => {
+                                let _ = stats.upsert_active_ban_from_ini(eid, Some(ts), &reason);
+                            }
+                            ParsedBanExpiry::InvalidOrExpired => {}
+                        }
                     }
                 }
             }
@@ -5077,8 +5109,8 @@ fn compute_ui_build_id(static_dir: Option<&Path>) -> String {
 #[cfg(test)]
 mod etag_tests {
     use super::{
-        build_embedded_static_response, embedded_etag, embedded_static_file, json_to_f64,
-        json_to_i64, json_to_string,
+        ParsedBanExpiry, build_embedded_static_response, embedded_etag, embedded_static_file,
+        json_to_f64, json_to_i64, json_to_string, parse_ban_expiry_opt,
     };
     use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
     use serde_json::json;
@@ -5104,6 +5136,36 @@ mod etag_tests {
         assert_eq!(json_to_i64(Some(&json!(1))), Some(1));
         assert_eq!(json_to_i64(Some(&json!("0"))), Some(0));
         assert_eq!(json_to_f64(Some(&json!("24.5"))), Some(24.5));
+    }
+
+    #[test]
+    fn ban_expiry_parser_is_strictly_tri_state() {
+        assert_eq!(parse_ban_expiry_opt("0"), ParsedBanExpiry::InvalidOrExpired);
+        assert_eq!(
+            parse_ban_expiry_opt("-1"),
+            ParsedBanExpiry::InvalidOrExpired
+        );
+        assert_eq!(
+            parse_ban_expiry_opt("abc"),
+            ParsedBanExpiry::InvalidOrExpired
+        );
+        assert_eq!(parse_ban_expiry_opt(""), ParsedBanExpiry::InvalidOrExpired);
+        assert_eq!(
+            parse_ban_expiry_opt("2147483647"),
+            ParsedBanExpiry::Permanent
+        );
+        assert_eq!(
+            parse_ban_expiry_opt("2147483648"),
+            ParsedBanExpiry::Permanent
+        );
+        assert_eq!(
+            parse_ban_expiry_opt("1700000000"),
+            ParsedBanExpiry::Until(1_700_000_000.0)
+        );
+        assert_eq!(
+            parse_ban_expiry_opt(" 2147483646 "),
+            ParsedBanExpiry::Until(2_147_483_646.0)
+        );
     }
 
     #[test]

@@ -113,6 +113,7 @@ const pasteError = ref("");
 
 const remoteDeckChangedNotice = ref(false);
 const lastLoadedSig = ref("");
+let pendingDeckSig = "";
 const toolsMenuOpen = ref(false);
 const pushMenuOpen = ref(false);
 const toolsMenuRef = ref<HTMLElement | null>(null);
@@ -289,6 +290,43 @@ const divisionCatalogCache = new Map<string, DivisionCatalog>();
 let loadDeckSeq = 0;
 let lastLoadedTargetKey = "";
 
+/** 依据最新 bannedSet 本地重算 decoded.hits 与每张卡的命中标记（保持原对象结构不重建 DOM） */
+function refreshDecodedHitsFromBanned() {
+  const dec = decoded.value;
+  if (!dec) return;
+  let hits = 0;
+  for (const c of dec.cards) {
+    const hitMain = bannedSet.value.has(c.uid);
+    const hitTrans = c.tid > 0 && bannedSet.value.has(c.tid);
+    const hit = hitMain || hitTrans;
+    c.hit = hit;
+    c.hit_reason = hitMain ? "主单位被禁" : hitTrans ? "捆绑载具被禁" : "";
+    if (hit) hits += 1;
+  }
+  dec.hits = hits;
+}
+
+/** 结束推送/加载/锁定后，补拉忙碌期间被 watch 跳过的 deck_sig 变更 */
+function flushPendingDeckSig() {
+  const sig = pendingDeckSig;
+  if (!sig) return;
+  if (pushing.value || loading.value || refreshing.value || pinning.value) return;
+  if (!props.player) {
+    pendingDeckSig = "";
+    return;
+  }
+  if (sig === lastLoadedSig.value) {
+    pendingDeckSig = "";
+    return;
+  }
+  pendingDeckSig = "";
+  if (dirty.value) {
+    remoteDeckChangedNotice.value = true;
+    return;
+  }
+  void loadPlayerDeck({ retryOnEmpty: false, silent: true });
+}
+
 async function loadPlayerDeck(opts: { retryOnEmpty?: boolean; silent?: boolean } = {}) {
   if (!props.player) return;
   const seq = ++loadDeckSeq;
@@ -321,13 +359,24 @@ async function loadPlayerDeck(opts: { retryOnEmpty?: boolean; silent?: boolean }
     if (seq !== loadDeckSeq || props.room !== targetRoom || props.player?.id !== targetPid) {
       return;
     }
-    const guardObj =
-      deckRes.guard ??
-      (await api.getGuard(targetRoom).catch(() => ({ enabled: false, banned: [] })));
+    let guardObj = deckRes.guard ?? (await api.getGuard(targetRoom).catch(() => null));
     if (seq !== loadDeckSeq || props.room !== targetRoom || props.player?.id !== targetPid) {
       return;
     }
-    const bannedIds = (guardObj.banned || []).map((b: any) => b.id);
+    const sameTarget = targetKey === lastLoadedTargetKey;
+    const bannedIds: number[] = guardObj
+      ? (guardObj.banned || []).map((b: any) => b.id)
+      : sameTarget
+        ? Array.from(bannedSet.value)
+        : [];
+    if (!guardObj) {
+      toast(
+        sameTarget
+          ? "拉取本房禁限列表失败，已暂留上次禁卡标记"
+          : "拉取本房禁限列表失败，当前暂无法显示禁卡标记，请稍后重试",
+        "error"
+      );
+    }
     const nextCode = deckRes.deck_code || "";
     // 同一套卡组且页面已就绪：原地更新禁卡集合与指纹，零 DOM 重建、零闪烁
     if (
@@ -339,6 +388,7 @@ async function loadPlayerDeck(opts: { retryOnEmpty?: boolean; silent?: boolean }
       !dirty.value
     ) {
       bannedSet.value = new Set(bannedIds);
+      refreshDecodedHitsFromBanned();
       lastLoadedSig.value = startSig;
       lastLoadedTargetKey = targetKey;
       remoteDeckChangedNotice.value = false;
@@ -427,9 +477,11 @@ async function loadPlayerDeck(opts: { retryOnEmpty?: boolean; silent?: boolean }
         if (dirty.value) {
           remoteDeckChangedNotice.value = true;
         } else {
+          if (pendingDeckSig === latestSig) pendingDeckSig = "";
           void loadPlayerDeck({ retryOnEmpty: false, silent: true });
         }
       }
+      flushPendingDeckSig();
     }
   }
 }
@@ -702,6 +754,7 @@ async function pushCodeWithReceipt(code: string) {
     toast(e?.message || "推送卡组失败", "error");
   } finally {
     pushing.value = false;
+    flushPendingDeckSig();
   }
 }
 
@@ -784,6 +837,7 @@ async function toggleAllianceLock() {
     toast(e?.message || "切换阵营锁失败", "error");
   } finally {
     pinning.value = false;
+    flushPendingDeckSig();
   }
 }
 
@@ -819,6 +873,7 @@ async function validateAndPushWithPin(mode: "any_division" | "by_division") {
     toast(e?.message || "设置强制卡组锁失败", "error");
   } finally {
     pinning.value = false;
+    flushPendingDeckSig();
   }
 }
 
@@ -840,6 +895,7 @@ async function unlockPlayerPin(
     toast(e?.message || "解除锁失败", "error");
   } finally {
     pinning.value = false;
+    flushPendingDeckSig();
   }
 }
 
@@ -977,6 +1033,7 @@ watch(
   () => {
     clearEmptyRetry();
     emptyRetryCount.value = 0;
+    pendingDeckSig = "";
     if (props.player) loadPlayerDeck({ silent: false });
   },
   { immediate: true }
@@ -987,7 +1044,10 @@ watch(
   [() => props.player?.deck_sig, () => props.player?.division],
   ([nowSig, nowDiv], [beforeSig, beforeDiv]) => {
     if (!props.player) return;
-    if (pushing.value || loading.value || refreshing.value || pinning.value) return;
+    if (pushing.value || loading.value || refreshing.value || pinning.value) {
+      if (nowSig && nowSig !== beforeSig) pendingDeckSig = nowSig;
+      return;
+    }
     // BUG-036：师号从空变成有值（真卡组到了），自动重拉一次
     if ((beforeDiv ?? null) === null && nowDiv != null && !rawCode.value) {
       clearEmptyRetry();

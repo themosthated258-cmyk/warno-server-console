@@ -271,6 +271,17 @@ watch(
   }
 );
 
+// 在线玩家列表变化（离开/被踢出）时自动剔除已失效的批量勾选，避免批次栏残留幽灵选择
+watch(
+  () => (currentRoom.value?.players || []).map((p) => p.id).join(","),
+  () => {
+    if (!selectedIds.value.length) return;
+    const online = new Set((currentRoom.value?.players || []).map((p) => p.id));
+    const next = selectedIds.value.filter((id) => online.has(id));
+    if (next.length !== selectedIds.value.length) selectedIds.value = next;
+  }
+);
+
 const slotsPerSide = computed(() => {
   const max = currentRoom.value?.players_max || 20;
   return Math.max(5, Math.ceil(max / 2));

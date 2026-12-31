@@ -550,6 +550,7 @@ const unitResults = computed(() => unitMatches.value.slice(0, UNIT_RESULT_LIMIT)
 
 let guardReqSeq = 0;
 let bansReqSeq = 0;
+const guardLoadError = ref(false);
 
 async function loadGuard() {
   const r = currentRoom.value;
@@ -557,16 +558,19 @@ async function loadGuard() {
   const targetRoom = r.id;
   const seq = ++guardReqSeq;
   guardLoading.value = true;
+  guardLoadError.value = false;
   lastRescan.value = null;
   try {
     const res = await api.getGuard(targetRoom);
     if (seq !== guardReqSeq || currentRoom.value?.id !== targetRoom) return;
     guardEnabled.value = Boolean(res.enabled);
     guardBanned.value = Array.isArray(res.banned) ? [...res.banned] : [];
+    guardLoadError.value = false;
   } catch {
     if (seq === guardReqSeq && currentRoom.value?.id === targetRoom) {
-      guardEnabled.value = false;
-      guardBanned.value = [];
+      // 失败时绝不清空已有禁限配置，锁定保存防止误把线上黑名单清空
+      guardLoadError.value = true;
+      toast("拉取卡组禁限配置失败，已锁定保存以防误清，请点重试", "error");
     }
   } finally {
     if (seq === guardReqSeq) guardLoading.value = false;
@@ -1064,6 +1068,7 @@ function resetRoomLocalDrafts(container?: string) {
   applyServerRotation(true);
   guardEnabled.value = false;
   guardBanned.value = [];
+  guardLoadError.value = false;
   lastRescan.value = null;
   bansMap.value = {};
   banDetails.value = {};
@@ -2387,6 +2392,25 @@ onMounted(async () => {
           </button>
         </div>
 
+        <div
+          v-if="guardLoadError"
+          class="rounded-xl bg-[var(--pact-soft)] border border-[var(--pact)] px-3.5 py-2.5 text-xs text-[var(--pact)] flex flex-wrap items-center justify-between gap-2"
+        >
+          <span class="font-semibold flex items-center gap-1.5">
+            <AlertTriangle class="w-4 h-4 shrink-0" />
+            拉取卡组禁限配置失败，已锁定保存以防误清线上黑名单
+          </span>
+          <button
+            type="button"
+            :disabled="guardLoading"
+            class="btn btn-sm btn-subtle shrink-0"
+            @click="loadGuard"
+          >
+            <RefreshCw class="w-3.5 h-3.5" :class="guardLoading ? 'animate-spin' : ''" />
+            {{ guardLoading ? "重试中..." : "重试加载" }}
+          </button>
+        </div>
+
         <div class="space-y-2">
           <div class="flex items-center justify-between">
             <span class="font-medium text-[var(--ink-2)]">黑名单（{{ guardBanned.length }}）</span>
@@ -2491,7 +2515,7 @@ onMounted(async () => {
         <button
           v-if="can('guard', currentRoom.id)"
           type="button"
-          :disabled="guardSaving"
+          :disabled="guardSaving || guardLoadError"
           class="btn btn-primary w-full"
           @click="saveGuard"
         >

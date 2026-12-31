@@ -74,6 +74,8 @@ struct SyncRuntime {
     total_synced: u64,
     consecutive_fails: u32,
     circuit_until: Option<Instant>,
+    lookup_consecutive_fails: u32,
+    lookup_circuit_until: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,21 +97,31 @@ pub struct RegistrySyncManager {
     creds: Arc<StdMutex<Option<NodeCredentials>>>,
     dedup: Arc<StdMutex<DedupMap>>,
     runtime: Arc<StdMutex<SyncRuntime>>,
+    config_lock: Arc<tokio::sync::Mutex<()>>,
+    register_lock: Arc<tokio::sync::Mutex<()>>,
     http_timeout: Duration,
 }
 
 fn write_json_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
     fs::write(&tmp, text).map_err(|e| format!("写入临时文件失败: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
-    fs::rename(&tmp, path).map_err(|e| format!("原子落盘失败: {e}"))
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("原子落盘失败: {e}"));
+    }
+    Ok(())
 }
 
 fn sanitize_alias(raw: &str) -> String {
@@ -120,6 +132,10 @@ fn sanitize_alias(raw: &str) -> String {
         .chars()
         .take(48)
         .collect()
+}
+
+fn is_valid_lookup_id(raw: &str) -> bool {
+    !raw.is_empty() && raw.len() <= 32 && raw.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn default_anonymous_alias(node_id: &str) -> String {
@@ -178,6 +194,8 @@ impl RegistrySyncManager {
             creds: Arc::new(StdMutex::new(creds)),
             dedup: Arc::new(StdMutex::new(HashMap::new())),
             runtime: Arc::new(StdMutex::new(SyncRuntime::default())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            register_lock: Arc::new(tokio::sync::Mutex::new(())),
             http_timeout: REGISTRY_HTTP_TIMEOUT,
         }
     }
@@ -248,23 +266,17 @@ impl RegistrySyncManager {
         enabled: Option<bool>,
         site_alias: Option<String>,
     ) -> Result<Value, String> {
+        let _cfg_guard = self.config_lock.lock().await;
         let updated = {
-            let mut cfg = lock_unpoisoned(&self.config);
+            let mut cfg = lock_unpoisoned(&self.config).clone();
             if let Some(en) = enabled {
                 cfg.enabled = en;
             }
             if let Some(alias) = site_alias {
                 cfg.site_alias = sanitize_alias(&alias);
             }
-            cfg.clone()
+            cfg
         };
-        if !updated.enabled {
-            let mut rt = lock_unpoisoned(&self.runtime);
-            rt.degraded = false;
-            rt.last_error.clear();
-            rt.consecutive_fails = 0;
-            rt.circuit_until = None;
-        }
         let text = serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())?;
         let p = self.config_path.clone();
         run_blocking_bounded(
@@ -273,7 +285,37 @@ impl RegistrySyncManager {
             move || write_json_atomic_0600(&p, &text),
         )
         .await??;
+        *lock_unpoisoned(&self.config) = updated.clone();
+        if !updated.enabled {
+            let mut rt = lock_unpoisoned(&self.runtime);
+            rt.degraded = false;
+            rt.last_error.clear();
+            rt.consecutive_fails = 0;
+            rt.circuit_until = None;
+            rt.lookup_consecutive_fails = 0;
+            rt.lookup_circuit_until = None;
+        }
         Ok(self.status_snapshot())
+    }
+
+    fn is_lookup_circuit_open(&self) -> bool {
+        let rt = lock_unpoisoned(&self.runtime);
+        let now = Instant::now();
+        rt.lookup_circuit_until.is_some_and(|u| now < u)
+    }
+
+    fn record_lookup_success(&self) {
+        let mut rt = lock_unpoisoned(&self.runtime);
+        rt.lookup_consecutive_fails = 0;
+        rt.lookup_circuit_until = None;
+    }
+
+    fn record_lookup_failure(&self) {
+        let mut rt = lock_unpoisoned(&self.runtime);
+        rt.lookup_consecutive_fails = rt.lookup_consecutive_fails.saturating_add(1);
+        if rt.lookup_consecutive_fails >= CIRCUIT_OPEN_FAILS {
+            rt.lookup_circuit_until = Some(Instant::now() + Duration::from_secs(60));
+        }
     }
 
     fn record_success(&self, count: usize) {
@@ -304,13 +346,23 @@ impl RegistrySyncManager {
         rt.circuit_until.is_some_and(|until| Instant::now() < until)
     }
 
+    fn cached_credentials_for(&self, endpoint: &str) -> Option<NodeCredentials> {
+        let c = lock_unpoisoned(&self.creds).clone()?;
+        if c.endpoint_url == endpoint && !c.node_id.is_empty() && !c.node_token.is_empty() {
+            Some(c)
+        } else {
+            None
+        }
+    }
+
     async fn ensure_credentials(&self) -> Result<NodeCredentials, String> {
         let endpoint = self.effective_endpoint();
-        if let Some(c) = lock_unpoisoned(&self.creds).clone()
-            && c.endpoint_url == endpoint
-            && !c.node_id.is_empty()
-            && !c.node_token.is_empty()
-        {
+        if let Some(c) = self.cached_credentials_for(&endpoint) {
+            return Ok(c);
+        }
+        let _register_guard = self.register_lock.lock().await;
+        let endpoint = self.effective_endpoint();
+        if let Some(c) = self.cached_credentials_for(&endpoint) {
             return Ok(c);
         }
         let alias = lock_unpoisoned(&self.config).site_alias.clone();
@@ -517,18 +569,54 @@ impl RegistrySyncManager {
                 "sightings": [],
             });
         }
-        let eid = eugnet_id.map(str::trim).filter(|s| !s.is_empty());
-        let s64 = steam64.map(str::trim).filter(|s| !s.is_empty());
+        let eid = match eugnet_id {
+            Some(raw) => {
+                if !is_valid_lookup_id(raw) {
+                    return json!({
+                        "ok": false,
+                        "error": "eugnet_id 格式非法：仅允许 1-32 位纯 ASCII 数字",
+                    });
+                }
+                Some(raw)
+            }
+            None => None,
+        };
+        let s64 = match steam64 {
+            Some(raw) => {
+                if !is_valid_lookup_id(raw) {
+                    return json!({
+                        "ok": false,
+                        "error": "steam64 格式非法：仅允许 1-32 位纯 ASCII 数字",
+                    });
+                }
+                Some(raw)
+            }
+            None => None,
+        };
         if eid.is_none() && s64.is_none() {
             return json!({
                 "ok": false,
                 "error": "请提供 eugnet_id 或 steam64",
             });
         }
+        if self.is_lookup_circuit_open() {
+            return json!({
+                "ok": true,
+                "enabled": true,
+                "degraded": true,
+                "error": "公益速查库处于熔断冷却期，已自动降级",
+                "found": false,
+                "server_count": 0,
+                "steam64_candidates": [],
+                "eugnet_candidates": [],
+                "aliases": [],
+                "sightings": [],
+            });
+        }
         let creds = match self.ensure_credentials().await {
             Ok(c) => c,
             Err(e) => {
-                self.record_failure(&e);
+                self.record_lookup_failure();
                 return json!({
                     "ok": true,
                     "enabled": true,
@@ -570,7 +658,7 @@ impl RegistrySyncManager {
             Ok((st, mut val))
                 if st < 400 && val.get("ok").and_then(Value::as_bool) == Some(true) =>
             {
-                self.record_success(0);
+                self.record_lookup_success();
                 if let Value::Object(ref mut m) = val {
                     m.insert("enabled".to_string(), Value::Bool(true));
                     m.insert("degraded".to_string(), Value::Bool(false));
@@ -578,12 +666,12 @@ impl RegistrySyncManager {
                 val
             }
             Ok((st, val)) => {
+                self.record_lookup_failure();
                 let msg = val
                     .get("error")
                     .and_then(Value::as_str)
                     .unwrap_or("查询失败");
                 let err = format!("HTTP {st}: {msg}");
-                self.record_failure(&err);
                 json!({
                     "ok": true,
                     "enabled": true,
@@ -598,7 +686,7 @@ impl RegistrySyncManager {
                 })
             }
             Err(e) => {
-                self.record_failure(&e);
+                self.record_lookup_failure();
                 json!({
                     "ok": true,
                     "enabled": true,
@@ -713,6 +801,45 @@ mod tests {
             0,
             "关闭后绝不能发出任何外网请求"
         );
+    }
+
+    #[tokio::test]
+    async fn lookup_rejects_malformed_ids_without_outbound_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = RegistrySyncManager::with_endpoint_and_timeout(
+            dir.path(),
+            "http://127.0.0.1:9",
+            true,
+            Duration::from_millis(100),
+        );
+        let bad_ids = [
+            "",
+            "12 34",
+            " 123",
+            "123 ",
+            "123&steam64=1",
+            "abc",
+            "123456789012345678901234567890123",
+        ];
+        for bad in bad_ids {
+            let res = mgr.lookup(Some(bad), None).await;
+            assert_eq!(res.get("ok").and_then(Value::as_bool), Some(false));
+            assert!(
+                res.get("error")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| e.contains("格式非法"))
+            );
+            let res_s64 = mgr.lookup(None, Some(bad)).await;
+            assert_eq!(res_s64.get("ok").and_then(Value::as_bool), Some(false));
+            assert!(
+                res_s64
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| e.contains("格式非法"))
+            );
+        }
+        let no_id = mgr.lookup(None, None).await;
+        assert_eq!(no_id.get("ok").and_then(Value::as_bool), Some(false));
     }
 
     #[tokio::test]

@@ -1485,11 +1485,16 @@ impl OpsBridge {
                 "file_ok": outcome.updated,
             }));
         }
-        let canon_rooms: Vec<String> = targets.iter().map(|(c, _, _)| c.clone()).collect();
         let updated_canon_rooms: Vec<String> = targets
             .iter()
             .enumerate()
             .filter(|(i, _)| outcomes[*i].updated)
+            .map(|(_, (c, _, _))| c.clone())
+            .collect();
+        let ok_canon_rooms: Vec<String> = targets
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !outcomes[*i].changed || outcomes[*i].updated)
             .map(|(_, (c, _, _))| c.clone())
             .collect();
         let total_known_rooms = self.store.all_canonical_rooms().len();
@@ -1560,7 +1565,7 @@ impl OpsBridge {
                     }
                 }
             }
-            if !req.add_ids.is_empty() {
+            if !req.add_ids.is_empty() && !ok_canon_rooms.is_empty() {
                 for pid in &req.add_ids {
                     db.upsert_ban_record(
                         pid,
@@ -1571,7 +1576,7 @@ impl OpsBridge {
                         db_actor,
                         add_expires_at,
                         if req.merge_all { "all" } else { "global" },
-                        &canon_rooms,
+                        &ok_canon_rooms,
                     );
                 }
             }
@@ -1589,8 +1594,10 @@ impl OpsBridge {
             } else {
                 Some(add_expires_at as f64)
             };
-            for pid in &req.add_ids {
-                let _ = st.record_ban(pid, now, ban_until, &req.reason);
+            if !ok_canon_rooms.is_empty() {
+                for pid in &req.add_ids {
+                    let _ = st.record_ban(pid, now, ban_until, &req.reason);
+                }
             }
             if full_global_remove || (!req.merge_all && all_ok && !updated_canon_rooms.is_empty()) {
                 for pid in &req.remove_ids {

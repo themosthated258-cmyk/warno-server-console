@@ -256,12 +256,16 @@ pub fn maybe_enforce_deck_pin(st: &mut RoomState, pid: &str, code: &str) -> PinD
     let now = now_epoch_f64();
     let player_coal = st.players.get(pid).and_then(|p| p.coalition);
     let parsed_div = parse_deck(code).ok().map(|d| d.division);
-    let independent_alliance_lock = st.deck_pins.iter().any(|p| {
-        p.player_id == pid
-            && p.mode == PinMode::AllianceOnly
-            && !p.is_expired(now)
-            && p.lock_alliance.is_some()
-    });
+    let independent_locked_alliance = st
+        .deck_pins
+        .iter()
+        .find(|p| {
+            p.player_id == pid
+                && p.mode == PinMode::AllianceOnly
+                && !p.is_expired(now)
+                && p.lock_alliance.is_some()
+        })
+        .and_then(|p| p.lock_alliance);
 
     // 1) 优先检查全锁定（AnyDivision）
     if let Some(pin) = st
@@ -271,11 +275,13 @@ pub fn maybe_enforce_deck_pin(st: &mut RoomState, pid: &str, code: &str) -> PinD
     {
         if let (Some(tc), Some(pc)) = (pin.target_coalition, player_coal)
             && tc != pc
-            && pin.lock_alliance.is_none()
-            && !independent_alliance_lock
         {
-            pin.conflict_alliance = true;
-            return PinDecision::ConflictAlliance;
+            let target_locked =
+                pin.lock_alliance == Some(tc) || independent_locked_alliance == Some(tc);
+            if !target_locked {
+                pin.conflict_alliance = true;
+                return PinDecision::ConflictAlliance;
+            }
         }
         pin.conflict_alliance = false;
         if code.trim() == pin.deck_code.trim() {
@@ -1585,5 +1591,63 @@ mod tests {
         );
         let job = out.alliance_push.expect("切阵营应触发 alliance_push");
         assert_eq!(job.target_alliance, 1);
+    }
+
+    #[test]
+    fn independent_lock_on_opposite_alliance_blocks_any_division_push() {
+        use crate::state::{DeckPin, PinMode};
+
+        let mut st = RoomState::new("warno-server1");
+        st.server.game_state = Some(0);
+        st.ensure_player("1001");
+        if let Some(p) = st.players.get_mut("1001") {
+            p.division = Some(7);
+            p.coalition = Some(1);
+        }
+        st.upsert_deck_pin(DeckPin {
+            player_id: "1001".to_string(),
+            player_name: "Test".to_string(),
+            mode: PinMode::AllianceOnly,
+            target_division: 0,
+            target_coalition: Some(1),
+            deck_code: String::new(),
+            division_name: "仅锁华约".to_string(),
+            lock_alliance: Some(1),
+            scope: "room".to_string(),
+            persistent: false,
+            expires_at: None,
+            created_at: now_epoch_f64(),
+            created_by: "admin".to_string(),
+            conflict_alliance: false,
+            enforce_count: 0,
+        });
+        st.upsert_deck_pin(DeckPin {
+            player_id: "1001".to_string(),
+            player_name: "Test".to_string(),
+            mode: PinMode::AnyDivision,
+            target_division: 7,
+            target_coalition: Some(0),
+            deck_code: "nato-deck".to_string(),
+            division_name: "7th Armored".to_string(),
+            lock_alliance: None,
+            scope: "room".to_string(),
+            persistent: false,
+            expires_at: None,
+            created_at: now_epoch_f64(),
+            created_by: "admin".to_string(),
+            conflict_alliance: false,
+            enforce_count: 0,
+        });
+
+        let decision = maybe_enforce_deck_pin(&mut st, "1001", "other-deck");
+        assert!(matches!(decision, PinDecision::ConflictAlliance));
+        let any_pin = st.deck_pins.iter().find(|p| p.mode == PinMode::AnyDivision);
+        assert!(any_pin.is_some(), "AnyDivision pin 应保留");
+        if let Some(any_pin) = any_pin {
+            assert!(any_pin.conflict_alliance);
+            assert_eq!(any_pin.deck_code, "nato-deck");
+            assert_eq!(any_pin.enforce_count, 0);
+        }
+        assert!(st.last_pushed.is_empty());
     }
 }

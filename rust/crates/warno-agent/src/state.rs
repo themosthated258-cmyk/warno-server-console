@@ -526,10 +526,45 @@ impl RoomState {
     ) -> usize {
         let before = self.deck_pins.len();
         if player_id == "*" {
-            self.deck_pins.clear();
-            self.last_pushed.clear();
-            self.last_alliance_pushed.clear();
-            return before;
+            if mode_filter.is_none() {
+                self.deck_pins.clear();
+                self.last_pushed.clear();
+                self.last_alliance_pushed.clear();
+                return before;
+            }
+            if mode_filter == Some(PinMode::AllianceOnly) {
+                let mut cleared_lock_fields = 0usize;
+                self.deck_pins.retain_mut(|p| {
+                    if p.mode == PinMode::AllianceOnly {
+                        return false;
+                    }
+                    if p.lock_alliance.is_some() {
+                        p.lock_alliance = None;
+                        cleared_lock_fields += 1;
+                    }
+                    true
+                });
+                let removed = before.saturating_sub(self.deck_pins.len()) + cleared_lock_fields;
+                self.last_alliance_pushed.clear();
+                return removed;
+            }
+            if let Some(m) = mode_filter {
+                self.deck_pins.retain(|p| {
+                    if p.mode != m {
+                        return true;
+                    }
+                    match division_id {
+                        Some(d) => p.target_division != d,
+                        None => false,
+                    }
+                });
+                let removed = before.saturating_sub(self.deck_pins.len());
+                if removed > 0 {
+                    self.last_pushed.clear();
+                    self.last_alliance_pushed.clear();
+                }
+                return removed;
+            }
         }
         if mode_filter == Some(PinMode::AllianceOnly) {
             let mut cleared_lock_fields = 0usize;
@@ -964,5 +999,70 @@ mod tests {
         assert_eq!(p2.id, "10001");
         assert_eq!(p2.name, "Alpha");
         assert_eq!(st.players.len(), 1);
+    }
+
+    fn test_pin(player_id: &str, mode: PinMode, lock_alliance: Option<i64>) -> DeckPin {
+        DeckPin {
+            player_id: player_id.to_string(),
+            player_name: player_id.to_string(),
+            mode,
+            target_division: 1,
+            target_coalition: lock_alliance,
+            deck_code: String::new(),
+            division_name: String::new(),
+            lock_alliance,
+            scope: "room".to_string(),
+            persistent: false,
+            expires_at: None,
+            created_at: 0.0,
+            created_by: "tester".to_string(),
+            conflict_alliance: false,
+            enforce_count: 0,
+        }
+    }
+
+    #[test]
+    fn remove_deck_pins_wildcard_alliance_only_keeps_deck_locks() {
+        let mut st = RoomState::new("warno-server1");
+        st.deck_pins
+            .push(test_pin("p1", PinMode::AnyDivision, Some(1)));
+        st.deck_pins
+            .push(test_pin("p1", PinMode::ByDivision, Some(0)));
+        st.deck_pins
+            .push(test_pin("p1", PinMode::AllianceOnly, Some(1)));
+        st.deck_pins
+            .push(test_pin("p2", PinMode::AllianceOnly, Some(0)));
+        st.last_pushed.insert("p1".to_string(), "deck".to_string());
+        st.last_alliance_pushed.insert("p1".to_string(), 1);
+
+        let removed = st.remove_deck_pins("*", None, Some(PinMode::AllianceOnly));
+
+        assert_eq!(removed, 4);
+        assert_eq!(st.deck_pins.len(), 2);
+        assert!(st.deck_pins.iter().all(|p| p.mode != PinMode::AllianceOnly));
+        assert!(st.deck_pins.iter().all(|p| p.lock_alliance.is_none()));
+        assert!(st.last_pushed.contains_key("p1"));
+        assert!(st.last_alliance_pushed.is_empty());
+    }
+
+    #[test]
+    fn remove_deck_pins_wildcard_mode_filter_only_removes_matching_mode() {
+        let mut st = RoomState::new("warno-server1");
+        st.deck_pins
+            .push(test_pin("p1", PinMode::AnyDivision, Some(1)));
+        st.deck_pins
+            .push(test_pin("p1", PinMode::ByDivision, Some(0)));
+        st.deck_pins
+            .push(test_pin("p2", PinMode::AllianceOnly, Some(0)));
+        st.last_pushed.insert("p1".to_string(), "deck".to_string());
+        st.last_alliance_pushed.insert("p1".to_string(), 1);
+
+        let removed = st.remove_deck_pins("*", None, Some(PinMode::AnyDivision));
+
+        assert_eq!(removed, 1);
+        assert_eq!(st.deck_pins.len(), 2);
+        assert!(st.deck_pins.iter().all(|p| p.mode != PinMode::AnyDivision));
+        assert!(st.last_pushed.is_empty());
+        assert!(st.last_alliance_pushed.is_empty());
     }
 }
