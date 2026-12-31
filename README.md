@@ -143,8 +143,9 @@ curl -fsSL https://raw.githubusercontent.com/themosthated258-cmyk/warno-server-c
 | `tools/` | Windows | 游戏大版本更新一键同步脚本与自动更新日志生成器 |
 | `deploy/` | Linux | 部署教程、AI 一键部署提示词、4 套 Web 入口实战案例与可选主机加固附录 |
 
-## 部署文档
+## 部署文档与更新日志
 
+- 版本演进与完整更新日志：[`CHANGELOG.md`](CHANGELOG.md)
 - 完整部署教程、热更指南与处女机避坑大全：[`deploy/部署教程.md`](deploy/部署教程.md)
 - 4 套实战 Web 入口案例（无域名 IP HTTPS / 域名 Certbot / Cloudflare Tunnel / SSH 隧道）：
   [`deploy/examples/README.md`](deploy/examples/README.md)
