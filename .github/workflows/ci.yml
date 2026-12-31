@@ -85,10 +85,12 @@ jobs:
         working-directory: rust
         run: cargo test --workspace --release -- --test-threads=1
 
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
       - name: Dependency audit (cargo-deny)
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          arguments: --manifest-path rust/Cargo.toml check
+        working-directory: rust
+        run: cargo deny check
 
   tools-scripts:
     name: Tools & Changelog Unit Tests
