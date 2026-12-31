@@ -1,7 +1,7 @@
-# WARNO Server Console 2.0（WARNO 服务器控制台 · 0.8 Beta）
+# WARNO Server Console 2.0（WARNO 服务器控制台 · 0.8.1 Beta）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.8.0--beta.1-blue.svg)](../../releases)
+[![Release](https://img.shields.io/badge/release-v0.8.1--beta.1-blue.svg)](../../releases)
 
 面向多节点 / 多容器 **WARNO 专用服务器**的纯 Rust 单文件控制台、实时卡组保安与游戏数据一键解包套件。
 
