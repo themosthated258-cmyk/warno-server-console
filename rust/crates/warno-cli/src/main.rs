@@ -336,9 +336,117 @@ async fn check_tcp_open(port: u16) -> bool {
     )
 }
 
+fn extract_agent_bind_from_unit(unit_text: &str) -> String {
+    for line in unit_text.lines() {
+        let trimmed = line.trim();
+        let Some(exec) = trimmed.strip_prefix("ExecStart=") else {
+            continue;
+        };
+        let tokens = split_shell_args(exec);
+        let mut iter = tokens.iter();
+        while let Some(tok) = iter.next() {
+            if tok == "--bind" {
+                if let Some(val) = iter.next() {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        return v.to_string();
+                    }
+                }
+            } else if let Some(val) = tok.strip_prefix("--bind=") {
+                let v = val.trim();
+                if !v.is_empty() {
+                    return v.to_string();
+                }
+            }
+        }
+    }
+    "0.0.0.0".to_string()
+}
+
+fn config_uses_local_agent(config_json_text: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(config_json_text) else {
+        return false;
+    };
+    let Some(groups) = val.get("groups").and_then(|g| g.as_array()) else {
+        return false;
+    };
+    for group in groups {
+        let Some(servers) = group.get("servers").and_then(|s| s.as_array()) else {
+            continue;
+        };
+        for srv in servers {
+            let Some(url) = srv.get("agent_url").and_then(|u| u.as_str()) else {
+                continue;
+            };
+            let lower = url.trim().to_ascii_lowercase();
+            if lower.starts_with("https://127.0.0.1:")
+                || lower.starts_with("http://127.0.0.1:")
+                || lower.starts_with("https://localhost:")
+                || lower.starts_with("http://localhost:")
+                || lower.starts_with("https://[::1]:")
+                || lower.starts_with("http://[::1]:")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn assess_agent_exposure(
+    agent_unit_text: Option<&str>,
+    web_unit_exists: bool,
+    config_json_text: Option<&str>,
+    agent_port: u16,
+) -> serde_json::Value {
+    let Some(unit_text) = agent_unit_text else {
+        return json!({ "level": "ok", "checked": false });
+    };
+    let bind = extract_agent_bind_from_unit(unit_text);
+    let is_wildcard = matches!(bind.as_str(), "0.0.0.0" | "::" | "*");
+    let uses_local = config_json_text.is_some_and(config_uses_local_agent);
+    if web_unit_exists && uses_local && is_wildcard {
+        return json!({
+            "level": "warn",
+            "checked": true,
+            "bind": bind,
+            "port": agent_port,
+            "message": format!("本机同时运行 Web 与 Agent（且配置连接本机回环），但 warno-agent 监听 {bind}:{agent_port}（对外开放）"),
+            "fix_hint": format!("如无外部主控远程连接本机，建议执行 install.sh upgrade 自动收紧单机 --bind 127.0.0.1，并核查防火墙关闭 {agent_port}/tcp 外网放行"),
+        });
+    }
+    json!({
+        "level": "ok",
+        "checked": true,
+        "bind": bind,
+        "port": agent_port,
+    })
+}
+
 async fn run_doctor(args: DoctorArgs) -> i32 {
     let web_listening = check_tcp_open(args.web_port).await;
     let agent_listening = check_tcp_open(args.agent_port).await;
+
+    let agent_unit_text = tokio::fs::read_to_string("/etc/systemd/system/warno-agent.service")
+        .await
+        .ok();
+    let web_unit_exists = tokio::fs::try_exists("/etc/systemd/system/warno-web.service")
+        .await
+        .unwrap_or(false);
+    let config_path = args
+        .db
+        .as_ref()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(|root| root.join("config.json"))
+        .unwrap_or_else(|| PathBuf::from("/opt/warno-web/config.json"));
+    let config_json_text = tokio::fs::read_to_string(&config_path).await.ok();
+    let agent_exposure = assess_agent_exposure(
+        agent_unit_text.as_deref(),
+        web_unit_exists,
+        config_json_text.as_deref(),
+        args.agent_port,
+    );
 
     let db_status = if let Some(ref p) = args.db {
         if !p.is_file() {
@@ -380,6 +488,7 @@ async fn run_doctor(args: DoctorArgs) -> i32 {
         },
         "database": db_status,
         "certificate": cert_status,
+        "agent_exposure": agent_exposure,
     });
 
     if args.json {
@@ -416,6 +525,20 @@ async fn run_doctor(args: DoctorArgs) -> i32 {
         }
         if args.cert.is_some() {
             println!("  - TLS 证书    : {}", cert_status);
+        }
+        if agent_exposure.get("level").and_then(|v| v.as_str()) == Some("warn") {
+            let msg = agent_exposure
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let hint = agent_exposure
+                .get("fix_hint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            println!("  - [警告] 暴露面: {msg}");
+            if !hint.is_empty() {
+                println!("    修复建议    : {hint}");
+            }
         }
     }
     0
@@ -599,5 +722,25 @@ mod tests {
     fn build_tokio_runtime_succeeds_for_single_and_multi_worker() {
         assert!(build_tokio_runtime(1).is_ok());
         assert!(build_tokio_runtime(2).is_ok());
+    }
+
+    #[test]
+    fn doctor_exposure_warns_only_for_single_host_wildcard_agent() {
+        let local_cfg =
+            r#"{"groups":[{"id":"g1","servers":[{"agent_url":"https://127.0.0.1:27960"}]}]}"#;
+        let wildcard_unit =
+            "[Service]\nExecStart=/usr/local/bin/warno agent --auto --allow-write\n";
+        let local_unit = "[Service]\nExecStart=/usr/local/bin/warno agent --auto --allow-write --bind 127.0.0.1\n";
+
+        let warn = assess_agent_exposure(Some(wildcard_unit), true, Some(local_cfg), 27960);
+        assert_eq!(warn["level"], "warn");
+        assert_eq!(warn["bind"], "0.0.0.0");
+
+        let ok_bound = assess_agent_exposure(Some(local_unit), true, Some(local_cfg), 27960);
+        assert_eq!(ok_bound["level"], "ok");
+        assert_eq!(ok_bound["bind"], "127.0.0.1");
+
+        let ok_remote_node = assess_agent_exposure(Some(wildcard_unit), false, None, 27960);
+        assert_eq!(ok_remote_node["level"], "ok");
     }
 }

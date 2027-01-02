@@ -34,6 +34,35 @@ fn normalize_version(raw: &str) -> String {
     raw.trim().trim_start_matches(['v', 'V']).to_string()
 }
 
+pub(crate) fn next_poll_delay_secs(
+    has_error: bool,
+    failed_retries: u32,
+    missing_installed_notes: bool,
+    missing_notes_retries: u32,
+) -> (u64, u32, u32) {
+    if has_error && failed_retries < 2 {
+        let backoff = if failed_retries == 0 { 15 } else { 60 };
+        return (backoff, failed_retries + 1, missing_notes_retries);
+    }
+    if !has_error && missing_installed_notes && missing_notes_retries < 3 {
+        let delay = match missing_notes_retries {
+            0 => 300,
+            1 => 900,
+            _ => 1800,
+        };
+        return (delay, 0, missing_notes_retries + 1);
+    }
+    (
+        APP_UPDATE_POLL_INTERVAL_SECS,
+        0,
+        if missing_installed_notes {
+            missing_notes_retries
+        } else {
+            0
+        },
+    )
+}
+
 fn trigger_cmd_configured() -> bool {
     std::env::var("WARNO_UPGRADE_TRIGGER_CMD")
         .map(|s| !s.trim().is_empty())
@@ -772,7 +801,14 @@ impl AppUpdateManager {
         if let Ok(mut guard) = self.installed_release.lock() {
             *guard = Some(notes.clone());
         }
-        self.persist_installed_release(&notes);
+        let mgr = self.clone();
+        let notes_c = notes;
+        let _ = run_blocking_bounded(
+            "写入版本更新日志缓存",
+            DEFAULT_BLOCKING_EXEC_TIMEOUT,
+            move || mgr.persist_installed_release(&notes_c),
+        )
+        .await;
     }
 
     pub async fn refresh_notice(&self) -> AppUpdateNotice {
@@ -810,16 +846,19 @@ impl AppUpdateManager {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(2)).await;
             let mut failed_retries = 0u32;
+            let mut missing_notes_retries = 0u32;
             loop {
                 let notice = mgr.refresh_notice().await;
-                if notice.error.is_some() && failed_retries < 2 {
-                    let backoff = if failed_retries == 0 { 15 } else { 60 };
-                    failed_retries += 1;
-                    tokio::time::sleep(Duration::from_secs(backoff)).await;
-                    continue;
-                }
-                failed_retries = 0;
-                tokio::time::sleep(Duration::from_secs(APP_UPDATE_POLL_INTERVAL_SECS)).await;
+                let missing_installed_notes = mgr.installed_release_snapshot().is_none();
+                let (delay, next_failed, next_missing) = next_poll_delay_secs(
+                    notice.error.is_some(),
+                    failed_retries,
+                    missing_installed_notes,
+                    missing_notes_retries,
+                );
+                failed_retries = next_failed;
+                missing_notes_retries = next_missing;
+                tokio::time::sleep(Duration::from_secs(delay)).await;
             }
         });
     }
@@ -828,8 +867,9 @@ impl AppUpdateManager {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppUpdateManager, DEFAULT_UPGRADE_COMMAND, InstalledReleaseNotes, format_display_version,
-        is_loopback_agent_url, is_newer_semver, is_trigger_dir_writable, parse_github_release_json,
+        APP_UPDATE_POLL_INTERVAL_SECS, AppUpdateManager, DEFAULT_UPGRADE_COMMAND,
+        InstalledReleaseNotes, format_display_version, is_loopback_agent_url, is_newer_semver,
+        is_trigger_dir_writable, next_poll_delay_secs, parse_github_release_json,
         read_local_upgrade_log_from_path,
     };
     use serde_json::json;
@@ -1062,6 +1102,37 @@ mod tests {
         assert_eq!(
             expected.installed_release_snapshot().unwrap().release_name,
             "Persisted"
+        );
+    }
+
+    #[test]
+    fn poll_delay_retries_errors_and_missing_notes_then_falls_back_to_daily() {
+        // 请求失败：15s / 60s 两次退避，第三次回落到每日轮询
+        assert_eq!(next_poll_delay_secs(true, 0, false, 0), (15, 1, 0));
+        assert_eq!(next_poll_delay_secs(true, 1, true, 2), (60, 2, 2));
+        assert_eq!(
+            next_poll_delay_secs(true, 2, false, 0),
+            (APP_UPDATE_POLL_INTERVAL_SECS, 0, 0)
+        );
+
+        // 请求成功但缺失当前版本日志：5/15/30 分钟短重试
+        assert_eq!(next_poll_delay_secs(false, 0, true, 0), (300, 0, 1));
+        assert_eq!(next_poll_delay_secs(false, 0, true, 1), (900, 0, 2));
+        assert_eq!(next_poll_delay_secs(false, 0, true, 2), (1800, 0, 3));
+        assert_eq!(
+            next_poll_delay_secs(false, 0, true, 3),
+            (APP_UPDATE_POLL_INTERVAL_SECS, 0, 3)
+        );
+
+        // 日志已就绪：清除 missing 重试计数并回到每日轮询
+        assert_eq!(
+            next_poll_delay_secs(false, 0, false, 2),
+            (APP_UPDATE_POLL_INTERVAL_SECS, 0, 0)
+        );
+        // 有错误但已超过重试上限时，回落到每日轮询并清除 failed 计数
+        assert_eq!(
+            next_poll_delay_secs(true, 2, true, 1),
+            (APP_UPDATE_POLL_INTERVAL_SECS, 0, 1)
         );
     }
 }

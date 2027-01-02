@@ -13,6 +13,13 @@ use tokio::process::Command;
 use crate::docker::{DockerClient, exposed_host_ports};
 use crate::state::now_epoch_f64;
 
+pub const STARTUP_INITIAL_DELAY_SECS: u64 = 3;
+pub const STARTUP_GRACE_SECS: u64 = 15;
+
+pub(crate) fn in_startup_grace(elapsed_secs: u64) -> bool {
+    elapsed_secs < STARTUP_GRACE_SECS
+}
+
 #[derive(Debug, Clone)]
 pub struct WatchdogConfig {
     pub alert_only: bool,
@@ -364,9 +371,20 @@ pub async fn run_watchdog_loop(cfg: WatchdogConfig) {
         cfg.second_wait_sec
     ));
 
+    let started_at = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(STARTUP_INITIAL_DELAY_SECS)).await;
+    let mut startup_wait_logged = false;
     let mut fail_streak = 0u64;
     loop {
         if local_agent_get_json(&cfg, "/health").await.is_none() {
+            if in_startup_grace(started_at.elapsed().as_secs()) && fail_streak == 0 {
+                if !startup_wait_logged {
+                    startup_wait_logged = true;
+                    wlog("INFO 采集器启动中，等待就绪后重试…");
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
             fail_streak += 1;
             if fail_streak == 1 || fail_streak.is_multiple_of(5) {
                 wlog(&format!(
@@ -504,5 +522,14 @@ mod tests {
    3: 00000000:1234 05060708:C353 01 00000000:00000000 00:00000000 00000000     0        0 103
 ";
         assert_eq!(count_proc_net_tcp_external(sample, &[13128]), 1);
+    }
+
+    #[test]
+    fn startup_grace_covers_only_first_fifteen_seconds() {
+        assert!(in_startup_grace(0));
+        assert!(in_startup_grace(3));
+        assert!(in_startup_grace(14));
+        assert!(!in_startup_grace(15));
+        assert!(!in_startup_grace(60));
     }
 }

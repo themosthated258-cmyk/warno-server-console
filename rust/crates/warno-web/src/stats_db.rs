@@ -74,7 +74,8 @@ impl StatsDB {
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA auto_vacuum=INCREMENTAL;
-             PRAGMA busy_timeout=5000;",
+             PRAGMA busy_timeout=5000;
+             PRAGMA journal_size_limit=4194304;",
         )
         .map_err(|e| format!("初始化统计库 PRAGMA 失败: {e}"))?;
 
@@ -142,6 +143,22 @@ impl StatsDB {
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    pub fn checkpoint_passive(&self) -> Result<(i64, i64, i64), String> {
+        let conn = lock_unpoisoned(&self.conn);
+        conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("统计库 wal_checkpoint(PASSIVE) 失败: {e}"))
+    }
+
+    pub fn checkpoint_truncate(&self) -> Result<(i64, i64, i64), String> {
+        let conn = lock_unpoisoned(&self.conn);
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("统计库 wal_checkpoint(TRUNCATE) 失败: {e}"))
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
@@ -942,25 +959,77 @@ impl StatsDB {
         top_divs.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()));
         top_divs.truncate(15);
 
-        // 上座率曲线
-        let mut occ_stmt = conn
-            .prepare(
-                "SELECT ts, online_players, active_rooms, total_rooms
-                 FROM occupancy_samples WHERE ts >= ?1 ORDER BY ts ASC LIMIT 2500",
+        // 上座率曲线：<= 2500 点原样返回；超出时按等宽时间桶取峰值 MAX，
+        // 完整覆盖 [min_ts, max_ts] 全部时间跨度且严格保证返回点数 <= 2500。
+        const MAX_OCCUPANCY_POINTS: usize = 2500;
+        let (occ_count, min_ts_opt, max_ts_opt): (i64, Option<f64>, Option<f64>) = conn
+            .query_row(
+                "SELECT COUNT(*), MIN(ts), MAX(ts) FROM occupancy_samples WHERE ts >= ?1",
+                params![since],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(|e| e.to_string())?;
-        let occupancy: Vec<Value> = occ_stmt
-            .query_map(params![since], |r| {
-                Ok(json!({
-                    "ts": r.get::<_, f64>(0)?,
-                    "online_players": r.get::<_, i64>(1)?,
-                    "active_rooms": r.get::<_, i64>(2)?,
-                    "total_rooms": r.get::<_, i64>(3)?,
-                }))
-            })
-            .map_err(|e| e.to_string())?
-            .filter_map(Result::ok)
-            .collect();
+
+        let occupancy: Vec<Value> = if occ_count <= MAX_OCCUPANCY_POINTS as i64 {
+            let mut occ_stmt = conn
+                .prepare(
+                    "SELECT ts, online_players, active_rooms, total_rooms
+                     FROM occupancy_samples WHERE ts >= ?1 ORDER BY ts ASC LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = occ_stmt
+                .query_map(params![since, MAX_OCCUPANCY_POINTS as i64], |r| {
+                    Ok(json!({
+                        "ts": r.get::<_, f64>(0)?,
+                        "online_players": r.get::<_, i64>(1)?,
+                        "active_rooms": r.get::<_, i64>(2)?,
+                        "total_rooms": r.get::<_, i64>(3)?,
+                    }))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
+        } else {
+            let min_ts = min_ts_opt.unwrap_or(since);
+            let max_ts = max_ts_opt.unwrap_or(min_ts);
+            let span = (max_ts - min_ts).max(1.0);
+            let bucket_secs = (span / ((MAX_OCCUPANCY_POINTS - 1) as f64)).ceil().max(1.0);
+            let mut occ_stmt = conn
+                .prepare(
+                    "SELECT
+                        MAX(ts) AS bucket_ts,
+                        MAX(online_players) AS peak_players,
+                        MAX(active_rooms) AS peak_active,
+                        MAX(total_rooms) AS peak_total
+                     FROM occupancy_samples
+                     WHERE ts >= ?1
+                     GROUP BY CAST((ts - ?2) / ?3 AS INTEGER)
+                     ORDER BY bucket_ts ASC
+                     LIMIT ?4",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = occ_stmt
+                .query_map(
+                    params![since, min_ts, bucket_secs, MAX_OCCUPANCY_POINTS as i64],
+                    |r| {
+                        Ok(json!({
+                            "ts": r.get::<_, f64>(0)?,
+                            "online_players": r.get::<_, i64>(1)?,
+                            "active_rooms": r.get::<_, i64>(2)?,
+                            "total_rooms": r.get::<_, i64>(3)?,
+                        }))
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
+        };
 
         Ok(json!({
             "ok": true,
@@ -1375,5 +1444,91 @@ mod tests {
         }
         let spam_list = db.list_player_decks("spammer", 100).unwrap();
         assert_eq!(spam_list.len() as i64, MAX_NEW_DECKS_PER_PLAYER_DAY);
+    }
+
+    #[test]
+    fn checkpoint_passive_and_truncate_preserve_stats_on_temp_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("warno_stats.db");
+        let db = StatsDB::open(&db_path).unwrap();
+        let ts = now_epoch();
+        db.record_occupancy(ts, 12, 2, 4).unwrap();
+        let (busy_p, _log_p, _ckpt_p) = db.checkpoint_passive().unwrap();
+        assert_eq!(busy_p, 0);
+        assert_eq!(
+            db.overview(7).unwrap()["occupancy"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        db.record_occupancy(ts + 1.0, 18, 3, 4).unwrap();
+        let (busy_t, _log_t, _ckpt_t) = db.checkpoint_truncate().unwrap();
+        assert_eq!(busy_t, 0);
+        drop(db);
+
+        let reopened = StatsDB::open(&db_path).unwrap();
+        assert_eq!(
+            reopened.overview(7).unwrap()["occupancy"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn occupancy_overview_downsamples_over_2500_points_preserving_full_span_and_peaks() {
+        let db = StatsDB::open_in_memory().unwrap();
+        let now = now_epoch();
+        let start = now - 29.0 * 86400.0;
+        let step = (29.0 * 86400.0) / 3000.0;
+        // 写入 3001 条横跨 29 天的采样点，并在最后一天（最新时刻）制造峰值 180 人
+        {
+            let mut conn = lock_unpoisoned(&db.conn);
+            let tx = conn.transaction().unwrap();
+            for i in 0..=3000usize {
+                let ts = start + (i as f64) * step;
+                let players = if i == 3000 {
+                    180
+                } else if i == 1500 {
+                    140
+                } else {
+                    (i % 20) as i64
+                };
+                tx.execute(
+                    "INSERT OR REPLACE INTO occupancy_samples (ts, online_players, active_rooms, total_rooms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![ts, players, 4i64, 10i64],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let ov = db.overview(30).unwrap();
+        let occ = ov["occupancy"].as_array().unwrap();
+        assert!(
+            occ.len() <= 2500 && occ.len() >= 1000,
+            "unexpected len={}",
+            occ.len()
+        );
+
+        // 时间必须严格单调递增，且覆盖从最早到最新（不能把最近 21 天截丢）
+        let first_ts = occ.first().unwrap()["ts"].as_f64().unwrap();
+        let last_ts = occ.last().unwrap()["ts"].as_f64().unwrap();
+        assert!((first_ts - start).abs() < 3600.0);
+        assert!((last_ts - now).abs() < 60.0);
+        for w in occ.windows(2) {
+            assert!(w[0]["ts"].as_f64().unwrap() < w[1]["ts"].as_f64().unwrap());
+        }
+
+        // 中期峰值 140 和最新峰值 180 都必须被 MAX 分桶保留
+        assert!(
+            occ.iter()
+                .any(|p| p["online_players"].as_i64() == Some(140))
+        );
+        assert_eq!(occ.last().unwrap()["online_players"].as_i64(), Some(180));
     }
 }

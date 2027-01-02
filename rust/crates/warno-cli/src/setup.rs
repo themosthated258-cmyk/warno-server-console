@@ -87,6 +87,9 @@ pub struct InstallServiceArgs {
     /// Agent 以只读模式运行（不传 --allow-write）
     #[arg(long)]
     pub read_only: bool,
+    /// 可选：Agent 监听地址（单机模式推荐 127.0.0.1；留空则沿用默认 0.0.0.0）
+    #[arg(long)]
+    pub agent_bind: Option<String>,
     /// 传给 `warno agent` 的额外参数字符串
     #[arg(long, default_value = "", allow_hyphen_values = true)]
     pub agent_extra: String,
@@ -133,6 +136,7 @@ impl Default for InstallServiceArgs {
             auto_cert: None,
             agent_env: PathBuf::from("/etc/warno_agent.env"),
             read_only: false,
+            agent_bind: None,
             agent_extra: String::new(),
             watchdog_env: PathBuf::from("/root/.warno-watchdog.env"),
             alert_only: 1,
@@ -273,6 +277,13 @@ pub fn render_systemd_unit(role: &str, args: &InstallServiceArgs) -> Option<(Str
             if !args.read_only {
                 cmd.push("--allow-write".to_string());
             }
+            if let Some(ref ab) = args.agent_bind {
+                let ab = ab.trim();
+                if !ab.is_empty() {
+                    cmd.push("--bind".to_string());
+                    cmd.push(quote_systemd_arg(ab));
+                }
+            }
             cmd.push("--meta-dir".to_string());
             cmd.push(quote_systemd_arg(&args.meta_dir.to_string_lossy()));
             if args.cert.is_some() && args.key.is_some() {
@@ -292,7 +303,7 @@ pub fn render_systemd_unit(role: &str, args: &InstallServiceArgs) -> Option<(Str
             )
         }
         "watchdog" => {
-            after = "network-online.target docker.service".to_string();
+            after = "network-online.target docker.service warno-agent.service".to_string();
             env_file = Some(args.watchdog_env.as_path());
             let mut cmd = vec![
                 bin,
@@ -758,6 +769,11 @@ pub async fn run_setup(args: SetupArgs) -> i32 {
         auto_cert: auto_cert_opt,
         agent_env: default_agent_env.clone(),
         read_only: false,
+        agent_bind: if has_web && has_agent {
+            Some("127.0.0.1".to_string())
+        } else {
+            None
+        },
         agent_extra: String::new(),
         watchdog_env: PathBuf::from("/root/.warno-watchdog.env"),
         alert_only: 1,
@@ -877,10 +893,17 @@ mod tests {
 
         let (wd_name, wd_unit) = render_systemd_unit("watchdog", &args).unwrap();
         assert_eq!(wd_name, "warno-watchdog.service");
-        assert!(wd_unit.contains("After=network-online.target docker.service"));
+        assert!(wd_unit.contains("After=network-online.target docker.service warno-agent.service"));
         assert!(wd_unit.contains("EnvironmentFile=-/srv/wd.env"));
         assert!(wd_unit.contains("--alert-only 0"));
         assert!(wd_unit.contains("StandardOutput=append:/var/log/warno-wd.log"));
+
+        let local_agent_args = InstallServiceArgs {
+            agent_bind: Some("127.0.0.1".to_string()),
+            ..args
+        };
+        let (_, a_local_unit) = render_systemd_unit("agent", &local_agent_args).unwrap();
+        assert!(a_local_unit.contains("--bind 127.0.0.1"));
     }
 
     #[test]
@@ -978,9 +1001,13 @@ mod tests {
             fs::read_to_string(&env_file).unwrap(),
             "WARNO_AGENT_TOKEN=keep-my-secret\n"
         );
-        // 3 个独立 systemd 单元均已生成
+        // 3 个独立 systemd 单元均已生成，且单机模式默认绑定本机 127.0.0.1
         assert!(systemd_dir.join("warno-web.service").is_file());
         assert!(systemd_dir.join("warno-agent.service").is_file());
         assert!(systemd_dir.join("warno-watchdog.service").is_file());
+        let agent_unit = fs::read_to_string(systemd_dir.join("warno-agent.service")).unwrap();
+        assert!(agent_unit.contains("--bind 127.0.0.1"));
+        let wd_unit = fs::read_to_string(systemd_dir.join("warno-watchdog.service")).unwrap();
+        assert!(wd_unit.contains("warno-agent.service"));
     }
 }

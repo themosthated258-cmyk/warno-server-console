@@ -1633,12 +1633,11 @@ impl OpsBridge {
     ) -> Result<Value, AgentError> {
         let (canon, _bare, _cli) = self.resolve(room)?;
         let all_rooms = self.store.all_canonical_rooms();
-        let requested: Vec<String> =
-            if allowed_rooms.is_empty() || allowed_rooms.iter().any(|r| r == "*") {
-                all_rooms.clone()
-            } else {
-                allowed_rooms.to_vec()
-            };
+        let requested: Vec<String> = if allowed_rooms.iter().any(|r| r == "*") {
+            all_rooms.clone()
+        } else {
+            allowed_rooms.to_vec()
+        };
         let mut targets: Vec<(String, String, AgentClient)> = Vec::new();
         let mut seen = HashSet::new();
         for r in &requested {

@@ -8,7 +8,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 use warno_core::deck::DeckEngine;
-use warno_core::sync_util::{read_unpoisoned, write_unpoisoned};
+use warno_core::sync_util::{
+    DEFAULT_BLOCKING_EXEC_TIMEOUT, read_unpoisoned, run_blocking_bounded, write_unpoisoned,
+};
 
 use crate::agent_client::{AgentClient, DEFAULT_AGENT_TIMEOUT_S, StatesPollResult};
 use crate::db::{AuthDB, now_epoch, room_in_scope};
@@ -1603,18 +1605,85 @@ pub fn spawn_site_pollers(
         });
     }
 
-    // 后台每 5 分钟采样一次全服上座率，并每天滚动清理超过 90 天的旧统计
-    if let Some(st_db) = stats {
+    // 后台每 5 分钟采样一次全服上座率、对两个 SQLite 库执行 PASSIVE WAL checkpoint，
+    // 并每天滚动清理超过 90 天的旧统计
+    if db.is_some() || stats.is_some() {
         let store_occ = store;
+        let db_bg = db;
+        let stats_bg = stats;
         tokio::spawn(async move {
             let mut last_prune = std::time::Instant::now();
             loop {
                 tokio::time::sleep(Duration::from_secs(300)).await;
                 let (online, active_rooms, total_rooms) = store_occ.occupancy_counts();
-                let _ = st_db.record_occupancy(now_epoch(), online, active_rooms, total_rooms);
-                if last_prune.elapsed() >= Duration::from_secs(86400) {
-                    last_prune = std::time::Instant::now();
-                    let _ = st_db.prune_older_than_days(DEFAULT_RETENTION_DAYS);
+                if let Some(ref st_db) = stats_bg {
+                    let st_c = st_db.clone();
+                    let should_prune = last_prune.elapsed() >= Duration::from_secs(86400);
+                    if should_prune {
+                        last_prune = std::time::Instant::now();
+                    }
+                    let ts = now_epoch();
+                    match run_blocking_bounded(
+                        "定期上座率采样与过期统计清理",
+                        DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                        move || -> Result<(), String> {
+                            st_c.record_occupancy(ts, online, active_rooms, total_rooms)?;
+                            if should_prune {
+                                st_c.prune_older_than_days(DEFAULT_RETENTION_DAYS)?;
+                            }
+                            Ok(())
+                        },
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            eprintln!("[web] 警告：定期上座率采样/清理失败: {e}")
+                        }
+                        Err(e) => {
+                            eprintln!("[web] 警告：定期上座率采样/清理超时或队列已满: {e}")
+                        }
+                    }
+                }
+                if let Some(ref auth_db) = db_bg {
+                    let db_c = auth_db.clone();
+                    match run_blocking_bounded(
+                        "定期 WAL checkpoint(warno_web.db)",
+                        DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                        move || db_c.checkpoint_passive(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            eprintln!("[web] 警告：定期 WAL checkpoint(warno_web.db) 失败: {e}")
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[web] 警告：定期 WAL checkpoint(warno_web.db) 超时或队列已满: {e}"
+                            )
+                        }
+                    }
+                }
+                if let Some(ref st_db) = stats_bg {
+                    let st_c = st_db.clone();
+                    match run_blocking_bounded(
+                        "定期 WAL checkpoint(warno_stats.db)",
+                        DEFAULT_BLOCKING_EXEC_TIMEOUT,
+                        move || st_c.checkpoint_passive(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            eprintln!("[web] 警告：定期 WAL checkpoint(warno_stats.db) 失败: {e}")
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[web] 警告：定期 WAL checkpoint(warno_stats.db) 超时或队列已满: {e}"
+                            )
+                        }
+                    }
                 }
             }
         });

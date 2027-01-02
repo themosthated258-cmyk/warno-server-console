@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -32,7 +32,15 @@ pub const ALL_PERMISSIONS: &[&str] = &[
 static USERNAME_RE: LazyLock<StaticRegex> =
     LazyLock::new(|| StaticRegex::new(r"^[A-Za-z0-9_.-]{2,32}$"));
 static ROOM_RE: LazyLock<StaticRegex> =
-    LazyLock::new(|| StaticRegex::new(r"^(\*|[A-Za-z0-9_.-]{1,64})$"));
+    LazyLock::new(|| StaticRegex::new(r"^(\*|[\p{L}\p{N}_.-]{1,64}(/[\p{L}\p{N}_.-]{1,64})?)$"));
+
+fn is_valid_room_scope(r: &str) -> bool {
+    ROOM_RE.is_match(r)
+        && !r.contains("..")
+        && r != "."
+        && !r.ends_with("/.")
+        && !r.starts_with("./")
+}
 
 #[derive(Debug, Clone)]
 pub struct LegacyPlayerProfile {
@@ -194,7 +202,7 @@ pub fn normalize_rooms(rooms: &[String], role: &str) -> Result<Vec<String>, Stri
         if r.is_empty() {
             continue;
         }
-        if !ROOM_RE.is_match(r) {
+        if !is_valid_room_scope(r) {
             return Err(format!("非法房间范围: {r}"));
         }
         if seen.insert(r.to_string()) {
@@ -202,7 +210,7 @@ pub fn normalize_rooms(rooms: &[String], role: &str) -> Result<Vec<String>, Stri
         }
     }
     if out.is_empty() {
-        out.push("*".to_string());
+        return Err("非超级管理员必须至少选择一个房间，或勾选「全部房间 (*)」".to_string());
     }
     Ok(out)
 }
@@ -375,6 +383,8 @@ impl AuthDB {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA foreign_keys=ON;
+             PRAGMA busy_timeout=5000;
+             PRAGMA journal_size_limit=4194304;
 
              CREATE TABLE IF NOT EXISTS users (
                  username      TEXT PRIMARY KEY,
@@ -491,6 +501,22 @@ impl AuthDB {
             .map_err(|e| format!("integrity_check 失败: {e}"))
     }
 
+    pub fn checkpoint_passive(&self) -> Result<(i64, i64, i64), String> {
+        let g = lock_unpoisoned(&self.conn);
+        g.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("wal_checkpoint(PASSIVE) 失败: {e}"))
+    }
+
+    pub fn checkpoint_truncate(&self) -> Result<(i64, i64, i64), String> {
+        let g = lock_unpoisoned(&self.conn);
+        g.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("wal_checkpoint(TRUNCATE) 失败: {e}"))
+    }
+
     pub fn list_tables(&self) -> Result<Vec<String>, String> {
         let g = lock_unpoisoned(&self.conn);
         let mut stmt = g
@@ -507,17 +533,28 @@ impl AuthDB {
     }
 
     fn row_to_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuthUser> {
+        let role: String = row.get(2)?;
         let perms_raw: String = row.get(4)?;
         let rooms_raw: String = row.get(5)?;
-        let perms: Vec<String> =
-            serde_json::from_str(&perms_raw).unwrap_or_else(|_| vec!["view".into()]);
-        let rooms: Vec<String> =
-            serde_json::from_str(&rooms_raw).unwrap_or_else(|_| vec!["*".into()]);
+        let perms: Vec<String> = serde_json::from_str(&perms_raw).unwrap_or_else(|_| {
+            if role == "superadmin" {
+                ALL_PERMISSIONS.iter().map(|s| (*s).to_string()).collect()
+            } else {
+                Vec::new()
+            }
+        });
+        let rooms: Vec<String> = serde_json::from_str(&rooms_raw).unwrap_or_else(|_| {
+            if role == "superadmin" {
+                vec!["*".into()]
+            } else {
+                Vec::new()
+            }
+        });
         let enabled_i: i64 = row.get(6)?;
         Ok(AuthUser {
             username: row.get(0)?,
             display_name: row.get(1)?,
-            role: row.get(2)?,
+            role,
             permissions: perms,
             allowed_rooms: rooms,
             enabled: enabled_i != 0,
@@ -577,7 +614,7 @@ impl AuthDB {
         };
         let rooms = match inp.allowed_rooms {
             Some(r) => normalize_rooms(&r, &inp.role)?,
-            None => vec!["*".to_string()],
+            None => normalize_rooms(&[], &inp.role)?,
         };
         let now = now_epoch();
         let perms_json = serde_json::to_string(&perms).unwrap_or_else(|_| "[\"view\"]".into());
@@ -1358,14 +1395,27 @@ impl AuthDB {
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
-                let perms: Value = serde_json::from_str(&r.get::<_, String>(4)?)
-                    .unwrap_or_else(|_| json!(["view"]));
+                let role: String = r.get(2)?;
+                let perms: Value =
+                    serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| {
+                        if role == "superadmin" {
+                            json!(ALL_PERMISSIONS)
+                        } else {
+                            json!([])
+                        }
+                    });
                 let rooms: Value =
-                    serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_else(|_| json!(["*"]));
+                    serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_else(|_| {
+                        if role == "superadmin" {
+                            json!(["*"])
+                        } else {
+                            json!([])
+                        }
+                    });
                 Ok(json!({
                     "username": r.get::<_, String>(0)?,
                     "display_name": r.get::<_, String>(1)?,
-                    "role": r.get::<_, String>(2)?,
+                    "role": role,
                     "pw_hash": r.get::<_, String>(3)?,
                     "permissions": perms,
                     "allowed_rooms": rooms,
@@ -1388,49 +1438,59 @@ impl AuthDB {
             .and_then(Value::as_array)
             .ok_or_else(|| "用户快照格式错误".to_string())?;
         let now = now_epoch();
-        let mut g = lock_unpoisoned(&self.conn);
-        let tx = g.transaction().map_err(|e| e.to_string())?;
-        let mut restored = 0usize;
+
+        struct ParsedUser<'a> {
+            uname: &'a str,
+            display_name: &'a str,
+            role: &'a str,
+            pw_hash: &'a str,
+            perms_json: String,
+            rooms_json: String,
+            enabled: bool,
+            created_at: f64,
+            created_by: &'a str,
+        }
+
+        let mut parsed: Vec<ParsedUser<'_>> = Vec::new();
         let mut kept_names = HashSet::new();
         let mut has_active_superadmin = false;
+        let mut actor_active_superadmin = false;
 
-        for item in arr {
-            let Some(uname) = item.get("username").and_then(Value::as_str) else {
-                continue;
-            };
-            let role = item.get("role").and_then(Value::as_str).unwrap_or("viewer");
-            let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-            if role == "superadmin" && enabled {
-                has_active_superadmin = true;
+        for (idx, item) in arr.iter().enumerate() {
+            if !item.is_object() {
+                return Err(format!("拒绝回滚：快照第 {} 条账号格式非法", idx + 1));
             }
-            kept_names.insert(uname.to_string());
-        }
-        if !has_active_superadmin {
-            return Err("拒绝回滚：快照中没有启用的超级管理员".to_string());
-        }
-        if !actor.is_empty() && !kept_names.contains(actor) {
-            return Err("拒绝回滚：快照会删除当前操作者账号".to_string());
-        }
-
-        for item in arr {
-            let Some(uname) = item.get("username").and_then(Value::as_str) else {
-                continue;
-            };
+            let uname_raw = item
+                .get("username")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("拒绝回滚：快照第 {} 条缺少 username", idx + 1))?;
+            let uname = uname_raw.trim();
+            if !USERNAME_RE.is_match(uname) {
+                return Err(format!("拒绝回滚：快照包含非法用户名 {uname}"));
+            }
+            if !kept_names.insert(uname.to_string()) {
+                return Err(format!("拒绝回滚：快照包含重复用户名 {uname}"));
+            }
+            let pw_hash = item
+                .get("pw_hash")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("拒绝回滚：账号 {uname} 缺少密码哈希"))?;
+            let role = item
+                .get("role")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("拒绝回滚：账号 {uname} 缺少角色字段"))?;
+            if !is_valid_role(role) {
+                return Err(format!("拒绝回滚：快照包含未知角色 {role}"));
+            }
             let display_name = item
                 .get("display_name")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let role = item.get("role").and_then(Value::as_str).unwrap_or("viewer");
-            let pw_hash = item.get("pw_hash").and_then(Value::as_str).unwrap_or("");
-            let perms_json = item
-                .get("permissions")
-                .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[\"view\"]".into()))
-                .unwrap_or_else(|| "[\"view\"]".into());
-            let rooms_json = item
-                .get("allowed_rooms")
-                .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[\"*\"]".into()))
-                .unwrap_or_else(|| "[\"*\"]".into());
-            let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let enabled = item
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| format!("拒绝回滚：账号 {uname} 缺少有效的 enabled 布尔字段"))?;
             let created_at = item
                 .get("created_at")
                 .and_then(Value::as_f64)
@@ -1439,9 +1499,106 @@ impl AuthDB {
                 .get("created_by")
                 .and_then(Value::as_str)
                 .unwrap_or("rollback");
-            if pw_hash.is_empty() {
-                continue;
+
+            let raw_perms: Vec<String> = item
+                .get("permissions")
+                .and_then(Value::as_array)
+                .ok_or_else(|| format!("拒绝回滚：账号 {uname} 缺少有效的 permissions 数组"))?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(String::from)
+                        .ok_or_else(|| format!("拒绝回滚：账号 {uname} permissions 包含非字符串项"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let norm_perms = normalize_permissions(&raw_perms, role)?;
+            let perms_json = serde_json::to_string(&norm_perms).map_err(|e| e.to_string())?;
+
+            let norm_rooms: Vec<String> = if role == "superadmin" {
+                vec!["*".to_string()]
+            } else {
+                let raw_rooms: Vec<String> = item
+                    .get("allowed_rooms")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| format!("拒绝回滚：账号 {uname} 缺少有效的 allowed_rooms 数组"))?
+                    .iter()
+                    .map(|v| {
+                        v.as_str().map(String::from).ok_or_else(|| {
+                            format!("拒绝回滚：账号 {uname} allowed_rooms 包含非字符串项")
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                normalize_rooms(&raw_rooms, role)?
+            };
+            let rooms_json = serde_json::to_string(&norm_rooms).map_err(|e| e.to_string())?;
+
+            if role == "superadmin" && enabled {
+                has_active_superadmin = true;
+                if uname == actor {
+                    actor_active_superadmin = true;
+                }
             }
+            parsed.push(ParsedUser {
+                uname,
+                display_name,
+                role,
+                pw_hash,
+                perms_json,
+                rooms_json,
+                enabled,
+                created_at,
+                created_by,
+            });
+        }
+        if !has_active_superadmin {
+            return Err("拒绝回滚：快照中没有启用的超级管理员".to_string());
+        }
+        if !actor.is_empty() && !kept_names.contains(actor) {
+            return Err("拒绝回滚：快照会删除当前操作者账号".to_string());
+        }
+        if !actor.is_empty() && !actor_active_superadmin {
+            return Err("拒绝回滚：快照会禁用或降级当前操作者超级管理员权限".to_string());
+        }
+
+        let mut g = lock_unpoisoned(&self.conn);
+        let tx = g
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+
+        // 记录回滚前的现有账号状态，用于删除快照外账号及精准吊销变更/禁用账号的会话
+        let mut prev_users: HashMap<String, (String, String, String, String, bool)> =
+            HashMap::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT username, pw_hash, role, permissions, allowed_rooms, enabled FROM users",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)? != 0,
+                        ),
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let (u, state) = r.map_err(|e| e.to_string())?;
+                prev_users.insert(u, state);
+            }
+        }
+
+        let mut restored = 0usize;
+        let mut deleted = 0usize;
+        let mut revoked_sessions = 0usize;
+
+        for u in &parsed {
             tx.execute(
                 "INSERT INTO users(username, display_name, role, pw_hash, permissions, allowed_rooms, enabled, created_at, created_by, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -1453,13 +1610,69 @@ impl AuthDB {
                    allowed_rooms=excluded.allowed_rooms,
                    enabled=excluded.enabled,
                    updated_at=excluded.updated_at",
-                params![uname, display_name, role, pw_hash, perms_json, rooms_json, i64::from(enabled), created_at, created_by, now],
+                params![
+                    u.uname,
+                    u.display_name,
+                    u.role,
+                    u.pw_hash,
+                    u.perms_json,
+                    u.rooms_json,
+                    i64::from(u.enabled),
+                    u.created_at,
+                    u.created_by,
+                    now
+                ],
             )
             .map_err(|e| e.to_string())?;
             restored += 1;
+
+            let needs_revoke = match prev_users.get(u.uname) {
+                Some((old_pw, old_role, old_perms, old_rooms, old_en)) => {
+                    !u.enabled
+                        || old_pw != u.pw_hash
+                        || old_role != u.role
+                        || old_perms != &u.perms_json
+                        || old_rooms != &u.rooms_json
+                        || *old_en != u.enabled
+                }
+                None => !u.enabled,
+            };
+            if needs_revoke {
+                let rev = tx
+                    .execute(
+                        "UPDATE sessions SET revoked=1 WHERE username=?1 AND revoked=0",
+                        params![u.uname],
+                    )
+                    .map_err(|e| e.to_string())?;
+                revoked_sessions += rev;
+            }
         }
+
+        // 删除不在快照中的账号，并立即吊销/清除其全部会话
+        for old_uname in prev_users.keys() {
+            if !kept_names.contains(old_uname) {
+                let rev = tx
+                    .execute(
+                        "UPDATE sessions SET revoked=1 WHERE username=?1 AND revoked=0",
+                        params![old_uname],
+                    )
+                    .map_err(|e| e.to_string())?;
+                revoked_sessions += rev;
+                tx.execute("DELETE FROM sessions WHERE username=?1", params![old_uname])
+                    .map_err(|e| e.to_string())?;
+                let del = tx
+                    .execute("DELETE FROM users WHERE username=?1", params![old_uname])
+                    .map_err(|e| e.to_string())?;
+                deleted += del;
+            }
+        }
+
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(json!({ "restored": restored }))
+        Ok(json!({
+            "restored": restored,
+            "deleted": deleted,
+            "revoked_sessions": revoked_sessions,
+        }))
     }
 }
 
@@ -1895,5 +2108,287 @@ mod tests {
         assert_eq!(auth_u.username, "compat_admin");
         let snaps = restored.list_snapshots("", "", 10).unwrap();
         assert_eq!(snaps.len(), 1);
+    }
+
+    #[test]
+    fn checkpoint_passive_and_truncate_preserve_data_on_temp_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("warno_web.db");
+        let db = AuthDB::open(&db_path).unwrap();
+        db.set_room_kv("VPS1/warno-server1", "password", "secret_passive");
+        let (busy_p, _log_p, _ckpt_p) = db.checkpoint_passive().unwrap();
+        assert_eq!(busy_p, 0);
+        assert_eq!(
+            db.get_room_kv_all("password")
+                .get("VPS1/warno-server1")
+                .map(String::as_str),
+            Some("secret_passive")
+        );
+
+        db.set_room_kv("VPS1/warno-server1", "password", "secret_truncate");
+        let (busy_t, _log_t, _ckpt_t) = db.checkpoint_truncate().unwrap();
+        assert_eq!(busy_t, 0);
+        drop(db);
+
+        let reopened = AuthDB::open(&db_path).unwrap();
+        assert_eq!(
+            reopened
+                .get_room_kv_all("password")
+                .get("VPS1/warno-server1")
+                .map(String::as_str),
+            Some("secret_truncate")
+        );
+        assert_eq!(reopened.integrity_check().unwrap(), "ok");
+    }
+
+    #[test]
+    fn allowed_rooms_is_fail_closed_on_empty_and_corrupt_json() {
+        // 1) 非超管提交空房间列表必须被拒绝，严禁静默提权为 ["*"]；支持多节点 site/room 格式并拒绝路径穿越
+        assert!(normalize_rooms(&[], "admin").is_err());
+        assert!(normalize_rooms(&[], "moderator").is_err());
+        assert!(normalize_rooms(&[], "viewer").is_err());
+        assert_eq!(normalize_rooms(&[], "superadmin").unwrap(), vec!["*"]);
+        assert_eq!(
+            normalize_rooms(
+                &["VPS1/warno-server1".into(), "warno-server2".into()],
+                "admin"
+            )
+            .unwrap(),
+            vec!["VPS1/warno-server1", "warno-server2"]
+        );
+        assert!(normalize_rooms(&["VPS1/..".into()], "admin").is_err());
+        assert!(normalize_rooms(&["VPS1/*".into()], "admin").is_err());
+        assert!(normalize_rooms(&["a/b/c".into()], "admin").is_err());
+
+        // 2) 数据库里 allowed_rooms / permissions JSON 损坏时，普通管理员必须 fail-closed（0 房间 / 无权限）
+        let db = AuthDB::open_in_memory().unwrap();
+        db.create_user(CreateUserInput {
+            username: "root_sa".into(),
+            password: "Password!1".into(),
+            role: "superadmin".into(),
+            display_name: "Root".into(),
+            permissions: None,
+            allowed_rooms: None,
+            enabled: true,
+            created_by: "test".into(),
+        })
+        .unwrap();
+        db.create_user(CreateUserInput {
+            username: "sub_admin".into(),
+            password: "Password!1".into(),
+            role: "admin".into(),
+            display_name: "Sub".into(),
+            permissions: Some(vec!["view".into(), "ban".into()]),
+            allowed_rooms: Some(vec!["VPS1/warno-server1".into()]),
+            enabled: true,
+            created_by: "test".into(),
+        })
+        .unwrap();
+
+        {
+            let conn = lock_unpoisoned(&db.conn);
+            conn.execute(
+                "UPDATE users SET allowed_rooms='{corrupt_json' WHERE username='sub_admin'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE users SET allowed_rooms='{corrupt_json' WHERE username='root_sa'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let sub = db.get_user("sub_admin").unwrap().unwrap();
+        assert!(sub.allowed_rooms.is_empty());
+        assert!(!sub.can("view", Some("VPS1/warno-server1")));
+        assert!(!sub.can("ban", Some("VPS1/warno-server1")));
+
+        let root = db.get_user("root_sa").unwrap().unwrap();
+        assert_eq!(root.allowed_rooms, vec!["*"]);
+        assert!(root.can("ban", Some("VPS1/warno-server1")));
+
+        // 快照导出同样不得把损坏 JSON 放大为 ["*"]
+        let snap = db.export_users_snapshot().unwrap();
+        let sub_snap = snap["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["username"] == "sub_admin")
+            .unwrap();
+        assert_eq!(sub_snap["allowed_rooms"], json!([]));
+    }
+
+    #[test]
+    fn create_user_omitted_allowed_rooms_is_fail_closed_for_non_superadmin() {
+        let db = AuthDB::open_in_memory().unwrap();
+        for role in ["admin", "moderator", "viewer"] {
+            let uname = format!("u_{role}");
+            let res = db.create_user(CreateUserInput {
+                username: uname.clone(),
+                password: "Password!1".into(),
+                role: role.into(),
+                display_name: "Test".into(),
+                permissions: None,
+                allowed_rooms: None,
+                enabled: true,
+                created_by: "test".into(),
+            });
+            assert!(
+                res.is_err(),
+                "role {role} must reject omitted allowed_rooms"
+            );
+            assert!(db.get_user(&uname).unwrap().is_none());
+        }
+
+        let sa = db
+            .create_user(CreateUserInput {
+                username: "sa_omitted".into(),
+                password: "Password!1".into(),
+                role: "superadmin".into(),
+                display_name: "SA".into(),
+                permissions: None,
+                allowed_rooms: None,
+                enabled: true,
+                created_by: "test".into(),
+            })
+            .unwrap();
+        assert_eq!(sa.allowed_rooms, vec!["*"]);
+    }
+
+    #[test]
+    fn apply_users_snapshot_deletes_removed_users_and_revokes_changed_sessions() {
+        let db = AuthDB::open_in_memory().unwrap();
+        db.create_user(CreateUserInput {
+            username: "owner".into(),
+            password: "Password!1".into(),
+            role: "superadmin".into(),
+            display_name: "Owner".into(),
+            permissions: None,
+            allowed_rooms: None,
+            enabled: true,
+            created_by: "test".into(),
+        })
+        .unwrap();
+        db.create_user(CreateUserInput {
+            username: "mod1".into(),
+            password: "Password!1".into(),
+            role: "moderator".into(),
+            display_name: "Mod1".into(),
+            permissions: Some(vec!["view".into(), "ban".into()]),
+            allowed_rooms: Some(vec!["VPS1/warno-server1".into()]),
+            enabled: true,
+            created_by: "owner".into(),
+        })
+        .unwrap();
+
+        let snap = db.export_users_snapshot().unwrap();
+
+        // 快照之后：新建未授权账号 rogue、并给 mod1 改密提权
+        db.create_user(CreateUserInput {
+            username: "rogue".into(),
+            password: "Password!1".into(),
+            role: "admin".into(),
+            display_name: "Rogue".into(),
+            permissions: Some(vec!["view".into(), "ban".into()]),
+            allowed_rooms: Some(vec!["*".into()]),
+            enabled: true,
+            created_by: "owner".into(),
+        })
+        .unwrap();
+        db.update_user(
+            "mod1",
+            UpdateUserInput {
+                display_name: None,
+                role: Some("admin".into()),
+                permissions: Some(vec!["view".into(), "ban".into(), "config_edit".into()]),
+                allowed_rooms: Some(vec!["*".into()]),
+                enabled: None,
+                password: Some("Password!2".into()),
+            },
+        )
+        .unwrap();
+
+        let (owner_tok, _) = db.create_session("owner", "127.0.0.1", "ua").unwrap();
+        let (mod_tok, _) = db.create_session("mod1", "127.0.0.1", "ua").unwrap();
+        let (rogue_tok, _) = db.create_session("rogue", "127.0.0.1", "ua").unwrap();
+
+        let res = db.apply_users_snapshot(&snap, "owner").unwrap();
+        assert_eq!(res["restored"], 2);
+        assert_eq!(res["deleted"], 1);
+        assert_eq!(res["revoked_sessions"], 2);
+
+        // rogue 已彻底删除且会话失效；mod1 恢复旧角色且会话被吊销；未变动的 owner 保持登录
+        assert!(db.get_user("rogue").unwrap().is_none());
+        assert!(db.verify_session(&rogue_tok, false).is_none());
+        assert!(db.verify_session(&mod_tok, false).is_none());
+        assert!(db.verify_session(&owner_tok, false).is_some());
+        let mod_after = db.get_user("mod1").unwrap().unwrap();
+        assert_eq!(mod_after.role, "moderator");
+        assert_eq!(mod_after.allowed_rooms, vec!["VPS1/warno-server1"]);
+
+        // 缺少 pw_hash、重复用户名、损坏非超管条目、降级操作者、缺失 enabled 均必须整体拒绝（不得静默跳过删号或自锁）
+        let bad_snap = json!({
+            "users": [
+                { "username": "owner", "role": "superadmin", "pw_hash": "", "permissions": ["view"], "allowed_rooms": ["*"], "enabled": true }
+            ]
+        });
+        assert!(db.apply_users_snapshot(&bad_snap, "owner").is_err());
+
+        let owner_hash = snap["users"][1]["pw_hash"].as_str().unwrap_or("");
+        let owner_hash = if owner_hash.is_empty() {
+            snap["users"][0]["pw_hash"].as_str().unwrap()
+        } else {
+            owner_hash
+        };
+        // 1) 重复用户名（先超管后禁用 viewer）必须被拒绝，不能绕过超管校验
+        let dup_snap = json!({
+            "users": [
+                { "username": "owner", "role": "superadmin", "pw_hash": owner_hash, "permissions": ["view"], "allowed_rooms": ["*"], "enabled": true },
+                { "username": " owner ", "role": "viewer", "pw_hash": owner_hash, "permissions": ["view"], "allowed_rooms": ["*"], "enabled": false }
+            ]
+        });
+        assert!(db.apply_users_snapshot(&dup_snap, "owner").is_err());
+
+        // 2) 非超管条目缺少 pw_hash 必须整份拒绝，不能静默跳过并把原 mod1 删掉
+        let corrupt_mod_snap = json!({
+            "users": [
+                { "username": "owner", "role": "superadmin", "pw_hash": owner_hash, "permissions": ["view"], "allowed_rooms": ["*"], "enabled": true },
+                { "username": "mod1", "role": "moderator", "pw_hash": "", "permissions": ["view"], "allowed_rooms": ["VPS1/warno-server1"], "enabled": true }
+            ]
+        });
+        assert!(db.apply_users_snapshot(&corrupt_mod_snap, "owner").is_err());
+        assert!(db.get_user("mod1").unwrap().is_some());
+
+        // 3) 快照把当前操作者降级或禁用必须被拒绝（防止自锁）
+        let demote_actor_snap = json!({
+            "users": [
+                { "username": "backup_sa", "role": "superadmin", "pw_hash": owner_hash, "permissions": ["view"], "allowed_rooms": ["*"], "enabled": true },
+                { "username": "owner", "role": "viewer", "pw_hash": owner_hash, "permissions": ["view"], "allowed_rooms": ["*"], "enabled": true }
+            ]
+        });
+        assert!(
+            db.apply_users_snapshot(&demote_actor_snap, "owner")
+                .is_err()
+        );
+
+        // 4) 缺少 enabled 字段或非法用户名必须被拒绝
+        let missing_enabled_snap = json!({
+            "users": [
+                { "username": "owner", "role": "superadmin", "pw_hash": owner_hash, "permissions": ["view"], "allowed_rooms": ["*"] }
+            ]
+        });
+        assert!(
+            db.apply_users_snapshot(&missing_enabled_snap, "owner")
+                .is_err()
+        );
+
+        let bad_uname_snap = json!({
+            "users": [
+                { "username": "owner", "role": "superadmin", "pw_hash": owner_hash, "permissions": ["view"], "allowed_rooms": ["*"], "enabled": true },
+                { "username": "bad user/name", "role": "viewer", "pw_hash": owner_hash, "permissions": ["view"], "allowed_rooms": ["*"], "enabled": true }
+            ]
+        });
+        assert!(db.apply_users_snapshot(&bad_uname_snap, "owner").is_err());
     }
 }

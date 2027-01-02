@@ -2087,9 +2087,18 @@ async fn handle_api_get(
                     .filter(|s| !s.is_empty());
                 let req_perm = match kind {
                     Some("bans") => "ban",
-                    Some("variables") | Some("admins") => "config_edit",
                     Some("maps") => "room_ops",
-                    _ => "room_ops",
+                    Some("variables") | Some("admins") | Some("all") | None => "config_edit",
+                    Some(_) => {
+                        return json_resp(
+                            ctx,
+                            headers,
+                            None,
+                            400,
+                            json!({ "ok": false, "error": "不支持的备份类型 kind" }),
+                            &[],
+                        );
+                    }
                 };
                 let (user, _) = match auth_check(ctx, headers, req_perm, Some(&room), true) {
                     Ok(v) => v,
@@ -2249,16 +2258,21 @@ async fn handle_api_get(
                 };
             }
             "bans-diff" => {
-                let (user, _) = match auth_check(ctx, headers, "ban", Some(&room), true) {
+                // 只读差异对比：有 AuthDB 时要求 ban 权限并按房间范围过滤；无 AuthDB 只读模式（auth=false）按 view 放行
+                let required_perm = if ctx.db.is_some() { "ban" } else { "view" };
+                let (user, _) = match auth_check(ctx, headers, required_perm, Some(&room), true) {
                     Ok(v) => v,
                     Err((s, b)) => return json_resp(ctx, headers, None, s, b, &[]),
                 };
-                let mut allowed: Vec<String> = ctx
-                    .store
-                    .all_canonical_rooms()
-                    .into_iter()
-                    .filter(|r| user.as_ref().is_some_and(|u| u.can("ban", Some(r))))
-                    .collect();
+                let mut allowed: Vec<String> = match user.as_ref() {
+                    Some(u) => ctx
+                        .store
+                        .all_canonical_rooms()
+                        .into_iter()
+                        .filter(|r| u.can("ban", Some(r)))
+                        .collect(),
+                    None => ctx.store.all_canonical_rooms(),
+                };
                 if allowed.is_empty() {
                     allowed.push(room.clone());
                 }
@@ -4798,6 +4812,8 @@ where
         cfg.demo
     );
 
+    let shutdown_db = ctx.db.clone();
+    let shutdown_stats = ctx.stats.clone();
     let router = build_router(ctx);
     let active_conns = Arc::new(AtomicUsize::new(0));
     let drain_notify = Arc::new(Notify::new());
@@ -4904,6 +4920,32 @@ where
             GRACEFUL_SHUTDOWN_TIMEOUT_S,
             active_conns.load(Ordering::SeqCst)
         ),
+    }
+    if let Some(auth_db) = shutdown_db {
+        match run_blocking_bounded(
+            "退出前 TRUNCATE WAL(warno_web.db)",
+            DEFAULT_BLOCKING_EXEC_TIMEOUT,
+            move || auth_db.checkpoint_truncate(),
+        )
+        .await
+        {
+            Ok(Ok(_)) => println!("[web] 已对 warno_web.db 执行 WAL TRUNCATE checkpoint。"),
+            Ok(Err(e)) => eprintln!("[web] 警告：退出前 TRUNCATE WAL(warno_web.db) 失败: {e}"),
+            Err(e) => eprintln!("[web] 警告：退出前 TRUNCATE WAL(warno_web.db) 未执行: {e}"),
+        }
+    }
+    if let Some(st_db) = shutdown_stats {
+        match run_blocking_bounded(
+            "退出前 TRUNCATE WAL(warno_stats.db)",
+            DEFAULT_BLOCKING_EXEC_TIMEOUT,
+            move || st_db.checkpoint_truncate(),
+        )
+        .await
+        {
+            Ok(Ok(_)) => println!("[web] 已对 warno_stats.db 执行 WAL TRUNCATE checkpoint。"),
+            Ok(Err(e)) => eprintln!("[web] 警告：退出前 TRUNCATE WAL(warno_stats.db) 失败: {e}"),
+            Err(e) => eprintln!("[web] 警告：退出前 TRUNCATE WAL(warno_stats.db) 未执行: {e}"),
+        }
     }
     0
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # WARNO Server Console 2.0 公开分发版 - 纯 Rust 2.0 统一安装/升级/回滚/体检脚本
-# 版本: 0.8 Beta (0.8.0-beta.1)
+# 版本: 0.8.1 Beta (0.8.1-beta.2)
 #
 # 使用方式（请使用 root 或 sudo）:
 #   sudo bash install.sh inspect      # 纯只读全盘体检（系统/房间/封禁差异与隐患，零写入）
@@ -36,7 +36,7 @@
 
 set -uo pipefail
 
-VERSION="0.8.0-beta.1"
+VERSION="0.8.1-beta.2"
 REPO="themosthated258-cmyk/warno-server-console"
 GITHUB_BASE="https://github.com/${REPO}"
 LATEST_API="https://api.github.com/repos/${REPO}/releases/latest"
@@ -158,7 +158,7 @@ WARNO Server Console 2.0 公开分发版 - 统一安装/升级/回滚/体检脚�
   sudo bash install.sh adopt-bans --import-bans /path/to/old_bans.ini
   sudo bash install.sh node
   sudo bash install.sh upgrade --auto
-  sudo bash install.sh upgrade --version v0.8.0-beta.1
+  sudo bash install.sh upgrade --version v0.8.1-beta.2
   sudo bash install.sh upgrade --bin ./warno-linux-x86_64-musl
   sudo bash install.sh rollback
   sudo bash install.sh auto-upgrade enable
@@ -187,12 +187,12 @@ parse_args() {
       --force) FORCE=1 ;;
       --version)
         shift
-        [[ $# -gt 0 && -n "$1" ]] || die "--version 需要一个版本号，例如 v0.8.0-beta.1"
+        [[ $# -gt 0 && -n "$1" ]] || die "--version 需要一个版本号，例如 v0.8.1-beta.2"
         TARGET_VERSION="$1"
         ;;
       --version=*)
         TARGET_VERSION="${1#--version=}"
-        [[ -n "$TARGET_VERSION" ]] || die "--version 需要一个版本号，例如 v0.8.0-beta.1"
+        [[ -n "$TARGET_VERSION" ]] || die "--version 需要一个版本号，例如 v0.8.1-beta.2"
         ;;
       --bin)
         shift
@@ -379,6 +379,47 @@ _prune_remove() {
   rm -rf -- "$target" 2>/dev/null || warn "清理失败（已跳过）: $target"
 }
 
+_prune_legacy_group() {
+  local expected_root="$1"
+  local cfg_keep_secs="$2"
+  shift 2
+  local -a legacy_baks=() legacy_sorted=()
+  local path="" mt="" now="" idx=0
+  now="$(date +%s)"
+  for path in "$@"; do
+    [[ -e "$path" && ! -L "$path" ]] || continue
+    [[ "$path" == "${expected_root}/"* ]] || continue
+    legacy_baks+=("$path")
+  done
+  if ((${#legacy_baks[@]} <= 2)); then
+    return 0
+  fi
+  while IFS=$'\t' read -r mt path; do
+    [[ -n "$path" && "$path" == "${expected_root}/"* ]] && legacy_sorted+=("$path")
+  done < <(
+    for path in "${legacy_baks[@]}"; do
+      stat -c $'%Y\t%n' -- "$path" 2>/dev/null || printf '0\t%s\n' "$path"
+    done | sort -t $'\t' -k1,1nr -k2,2r
+  )
+  if ((${#legacy_sorted[@]} != ${#legacy_baks[@]})); then
+    mapfile -t legacy_sorted < <(printf '%s\n' "${legacy_baks[@]}" | sort -r)
+  fi
+  idx=0
+  for path in "${legacy_sorted[@]}"; do
+    if ((idx < 2)); then
+      idx=$((idx + 1))
+      continue
+    fi
+    [[ "$path" == "${expected_root}/"* && ! -L "$path" ]] || { idx=$((idx + 1)); continue; }
+    mt="$(stat -c '%Y' -- "$path" 2>/dev/null || printf '%s' "$now")"
+    [[ "$mt" =~ ^[0-9]+$ ]] || mt="$now"
+    if ((now - mt > cfg_keep_secs)) || ((idx >= 5)); then
+      _prune_remove "$path"
+    fi
+    idx=$((idx + 1))
+  done
+}
+
 prune_backups_and_temp() {
   local bin_dir="${WARNO_BIN_DIR:-/usr/local/bin}"
   local tmp_root="${WARNO_TMP_ROOT:-${TMPDIR:-/tmp}}"
@@ -476,6 +517,17 @@ prune_backups_and_temp() {
       _prune_remove "$path"
     fi
   done
+
+  # 规则 4：工具自动生成的配置/数据库/升级前热备，超过 14 天滚动清理，每类永远保底留最新 2 份
+  local web_dir_root="${WARNO_WEB_DIR:-${WEB_DIR}}"
+  local cfg_keep_days="${WARNO_CONFIG_BACKUP_KEEP_DAYS:-14}"
+  [[ "$cfg_keep_days" =~ ^[0-9]+$ ]] || cfg_keep_days=14
+  local cfg_keep_secs=$((cfg_keep_days * 86400))
+  shopt -s nullglob
+  _prune_legacy_group "$web_dir_root" "$cfg_keep_secs" "${web_dir_root}"/config.json.bak-*
+  _prune_legacy_group "$web_data_dir" "$cfg_keep_secs" "${web_data_dir}"/warno_web.db.bak-*
+  _prune_legacy_group "$web_data_dir" "$cfg_keep_secs" "${web_data_dir}"/backup-pre-*
+  shopt -u nullglob
 }
 
 check_upgrade_disk_space() {
@@ -1105,13 +1157,16 @@ ensure_agent_token() {
 
 install_console_units() {
   local roles="$1"
-  local root_roles="" has_web=0 r
+  local root_roles="" has_web=0 has_agent=0 r
   IFS=',' read -r -a _role_list <<< "$roles"
   for r in "${_role_list[@]}"; do
     r="${r// /}"
     if [[ "$r" == "web" ]]; then
       has_web=1
     elif [[ -n "$r" ]]; then
+      if [[ "$r" == "agent" ]]; then
+        has_agent=1
+      fi
       root_roles="${root_roles:+${root_roles},}${r}"
     fi
   done
@@ -1125,6 +1180,9 @@ install_console_units() {
       --meta-dir "$AGENT_META_DIR"
       --auto-cert "$AGENT_CERT_DIR"
     )
+    if [[ $has_web -eq 1 && $has_agent -eq 1 ]]; then
+      root_args+=(--agent-bind 127.0.0.1)
+    fi
     info "生成 systemd 服务单元（roles=${root_roles}，root 运行以访问 Docker Socket）..."
     "$BIN_PATH" "${root_args[@]}" || die "warno install-service (${root_roles}) 执行失败"
   fi
@@ -2180,6 +2238,161 @@ cmd_upgrade() {
   return "$rc"
 }
 
+MIGRATED_UNIT_BACKUPS=()
+
+config_has_local_agent_url() {
+  local cfg="$1"
+  [[ -f "$cfg" ]] || return 1
+  grep -qiE '"agent_url"[[:space:]]*:[[:space:]]*"https?://(127\.0\.0\.1|localhost|\[::1\]):' "$cfg" 2>/dev/null
+}
+
+agent_port_has_external_clients() {
+  local port="$1"
+  # 无法可靠检测时默认保守返回 0（视为可能有外部连接，绝不擅自改 --bind）
+  command -v ss >/dev/null 2>&1 || return 0
+  local ss_out="" peers="" peer=""
+  if ! ss_out="$(ss -Htn state established "( sport = :${port} )" 2>/dev/null)"; then
+    return 0
+  fi
+  peers="$(printf '%s\n' "$ss_out" | awk '{print $NF}')"
+  while IFS= read -r peer; do
+    [[ -n "$peer" ]] || continue
+    case "$peer" in
+      127.0.0.1:*|\[::1\]:*|\[::ffff:127.0.0.1\]:*|::ffff:127.0.0.1:*)
+        continue
+        ;;
+      *)
+        return 0
+        ;;
+    esac
+  done <<< "$peers"
+  return 1
+}
+
+migrate_legacy_units_and_hygiene() {
+  MIGRATED_UNIT_BACKUPS=()
+  if [[ $DRY_RUN -eq 1 ]]; then
+    info "[dry-run] 将检查并执行保守升级迁移（warno-cleanup.timer / watchdog 启动顺序 / 纯单机 5 道锁 --bind 127.0.0.1）"
+    return 0
+  fi
+  command -v systemctl >/dev/null 2>&1 || return 0
+
+  # 1) 确保每日自动清理定时器已激活
+  if ! systemctl is-enabled --quiet warno-cleanup.timer 2>/dev/null \
+    || ! systemctl is-active --quiet warno-cleanup.timer 2>/dev/null; then
+    install_cleanup_timer
+  fi
+
+  local need_reload=0 ts=""
+  ts="$(date +%Y%m%d-%H%M%S)-$$"
+  local wd_unit="/etc/systemd/system/warno-watchdog.service"
+  local ag_unit="/etc/systemd/system/warno-agent.service"
+  local web_unit="/etc/systemd/system/warno-web.service"
+
+  # 2) 为旧版 warno-watchdog.service 补齐 After=warno-agent.service（消除重启瞬间 1 轮假告警；含续行符时保守跳过）
+  if [[ -f "$wd_unit" && ! -L "$wd_unit" && -f "$ag_unit" ]]; then
+    local wd_after_line=""
+    wd_after_line="$(grep -m 1 '^After=' "$wd_unit" 2>/dev/null || true)"
+    if [[ -n "$wd_after_line" && "$wd_after_line" != *\\ ]] \
+      && ! printf '%s\n' "$wd_after_line" | grep -q 'warno-agent\.service'; then
+      local wd_bak="${wd_unit}.bak-${ts}"
+      local wd_tmp="${wd_unit}.tmp.$$"
+      if cp -a "$wd_unit" "$wd_bak" 2>/dev/null \
+        && awk '
+          !done && /^After=/ { print $0 " warno-agent.service"; done=1; next }
+          { print }
+        ' "$wd_unit" > "$wd_tmp" \
+        && [[ -s "$wd_tmp" ]] \
+        && chmod --reference="$wd_unit" "$wd_tmp" 2>/dev/null \
+        && mv -f "$wd_tmp" "$wd_unit"; then
+        MIGRATED_UNIT_BACKUPS+=("${wd_unit}|${wd_bak}")
+        need_reload=1
+        ok "升级迁移：已为 warno-watchdog.service 补齐 After=warno-agent.service（备份: ${wd_bak}）"
+      else
+        rm -f "$wd_tmp" 2>/dev/null || true
+        warn "升级迁移：更新 warno-watchdog.service 失败，已跳过"
+      fi
+    fi
+  fi
+
+  # 3) 5 道安全锁：仅对“纯单机且未手工指定 --bind/-b（含 drop-in）且无续行且无外网活跃连接”的老服收紧 warno-agent 为 --bind 127.0.0.1
+  if [[ -f "$ag_unit" && ! -L "$ag_unit" && -f "$web_unit" ]] \
+    && systemctl is-enabled --quiet warno-web.service 2>/dev/null \
+    && config_has_local_agent_url "$WEB_CONFIG"; then
+    local exec_count=0 exec_line="" effective_ag=""
+    exec_count="$(grep -c '^ExecStart=' "$ag_unit" 2>/dev/null || echo 0)"
+    exec_line="$(grep -m 1 '^ExecStart=' "$ag_unit" 2>/dev/null || true)"
+    effective_ag="$(systemctl cat warno-agent.service 2>/dev/null || cat "$ag_unit" 2>/dev/null || true)"
+    if ((exec_count == 1)) \
+      && [[ -n "$exec_line" && "$exec_line" != *\\ ]] \
+      && printf '%s\n' "$exec_line" | grep -qE '[[:space:]](agent|serve)([[:space:]]|$)' \
+      && ! printf '%s\n' "$effective_ag" | grep -qE '(^|[[:space:]])(--bind|-b)([[:space:]=]|$)'; then
+      local cur_agent_port="${AGENT_PORT:-27960}"
+      if [[ -f "$AGENT_ENV_FILE" ]]; then
+        local env_p=""
+        env_p="$(awk -F= '$1=="WARNO_AGENT_PORT" {gsub(/"/, "", $2); print $2; exit}' "$AGENT_ENV_FILE" 2>/dev/null || true)"
+        [[ "$env_p" =~ ^[0-9]+$ ]] && cur_agent_port="$env_p"
+      fi
+      local exec_p=""
+      exec_p="$(printf '%s\n' "$exec_line" | sed -nE 's/.*[[:space:]]--port([[:space:]]+|=)"?([0-9]+)"?([[:space:]]|$).*/\2/p' | head -n 1 || true)"
+      [[ "$exec_p" =~ ^[0-9]+$ ]] && cur_agent_port="$exec_p"
+      if agent_port_has_external_clients "$cur_agent_port"; then
+        info "升级迁移：检测到端口 ${cur_agent_port} 存在外部连接（或无法确认），保留 warno-agent 现有监听地址不改动"
+      else
+        local ag_bak="${ag_unit}.bak-${ts}"
+        local ag_tmp="${ag_unit}.tmp.$$"
+        if cp -a "$ag_unit" "$ag_bak" 2>/dev/null \
+          && awk '
+            !done && /^ExecStart=/ { print $0 " --bind 127.0.0.1"; done=1; next }
+            { print }
+          ' "$ag_unit" > "$ag_tmp" \
+          && [[ -s "$ag_tmp" ]] \
+          && chmod --reference="$ag_unit" "$ag_tmp" 2>/dev/null \
+          && mv -f "$ag_tmp" "$ag_unit"; then
+          MIGRATED_UNIT_BACKUPS+=("${ag_unit}|${ag_bak}")
+          need_reload=1
+          ok "升级迁移：已通过 5 道安全锁将纯单机 warno-agent.service 收紧为 --bind 127.0.0.1（备份: ${ag_bak}）"
+        else
+          rm -f "$ag_tmp" 2>/dev/null || true
+          warn "升级迁移：更新 warno-agent.service 失败，已跳过"
+        fi
+      fi
+    fi
+  fi
+
+  if [[ $need_reload -eq 1 ]]; then
+    systemctl daemon-reload 2>/dev/null || warn "systemctl daemon-reload 返回非零"
+  fi
+}
+
+rollback_migrated_units() {
+  if ((${#MIGRATED_UNIT_BACKUPS[@]} == 0)); then
+    return 0
+  fi
+  local entry target bak tmp rc=0
+  for entry in "${MIGRATED_UNIT_BACKUPS[@]}"; do
+    target="${entry%%|*}"
+    bak="${entry#*|}"
+    if [[ -z "$target" || -z "$bak" || ! -f "$bak" ]]; then
+      rerror "回滚 systemd 单元失败：缺少备份文件 ${bak:-<空>}"
+      rc=1
+      continue
+    fi
+    tmp="${target}.rollback.$$"
+    if cp -a "$bak" "$tmp" && mv -f "$tmp" "$target" && cmp -s "$bak" "$target"; then
+      info "已原子回滚 systemd 单元: ${target} <- ${bak}"
+    else
+      rm -f "$tmp" 2>/dev/null || true
+      rerror "原子回滚 systemd 单元失败: ${target} <- ${bak}"
+      rc=1
+    fi
+  done
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload 2>/dev/null || { rerror "回滚后 systemctl daemon-reload 失败"; rc=1; }
+  fi
+  return "$rc"
+}
+
 cmd_upgrade_apply() {
   local current_ver="$1" target_tag="$2" target_ver="$3" offline_explicit="$4"
   check_upgrade_disk_space
@@ -2195,13 +2408,14 @@ cmd_upgrade_apply() {
     return 1
   fi
   install_web_upgrade_trigger
+  migrate_legacy_units_and_hygiene
   if id -u warno-web >/dev/null 2>&1 && [[ -d "$WEB_DIR" ]]; then
     chown warno-web:warno-web "$WEB_DATA" "${WEB_DIR}/meta" 2>/dev/null || true
     [[ -d "$WEB_DATA" ]] && chmod 0700 "$WEB_DATA" 2>/dev/null || true
     local own_target
     for own_target in "$WEB_DATA" "${WEB_DIR}/meta"; do
-      [[ -d "$own_target" ]] || continue
-      find "$own_target" -mindepth 1 -maxdepth 1 ! -type l -exec chown warno-web:warno-web {} + 2>/dev/null || true
+      [[ -d "$own_target" && ! -L "$own_target" ]] || continue
+      find "$own_target" -xdev -mindepth 1 ! -type l -exec chown -h warno-web:warno-web {} + 2>/dev/null || true
     done
   fi
 
@@ -2221,15 +2435,22 @@ cmd_upgrade_apply() {
   fi
 
   rerror "升级后服务验证失败，立即自动回滚到备份 ${backup} ..."
-  local rollback_rc=0
+  local unit_rollback_ok=1
+  if ! rollback_migrated_units; then
+    unit_rollback_ok=0
+    rerror "自动回滚警告：部分已迁移的 systemd 单元回滚失败，请立即核对 /etc/systemd/system/warno-*.service.bak-* 备份"
+  fi
   if restore_backup_atomic "$backup"; then
     if restart_and_verify_console_services "${svcs[@]}"; then
-      rerror "自动回滚成功：已恢复旧版 warno 并重新拉起原有控制台服务。请查看 journalctl -u warno-web -u warno-agent -u warno-watchdog -n 100 --no-pager 排查升级失败原因"
+      if [[ $unit_rollback_ok -eq 1 ]]; then
+        rerror "自动回滚成功：已恢复旧版 warno 并重新拉起原有控制台服务。请查看 journalctl -u warno-web -u warno-agent -u warno-watchdog -n 100 --no-pager 排查升级失败原因"
+      else
+        rerror "自动回滚部分失败：旧版 warno 已恢复并拉起服务，但部分已迁移的 systemd 单元未能回滚！请立即人工检查 /etc/systemd/system/warno-*.service 及 .bak-* 备份"
+      fi
     else
       rerror "自动回滚已恢复旧二进制，但部分服务仍未恢复 active！请立即人工检查: systemctl status warno-agent warno-watchdog warno-web --no-pager"
     fi
   else
-    rollback_rc=1
     rerror "自动回滚失败：无法恢复备份 ${backup}！请立即人工执行 cp -a ${backup} ${BIN_PATH} 并检查服务状态"
   fi
   printf '[WARNO_UPGRADE_FAIL] %s -> %s\n' "$current_ver" "${target_ver:-$target_tag}"
@@ -2417,6 +2638,19 @@ doctor_report() {
     fi
     if [[ -e "${WEB_DIR}/web/static" ]]; then
       d_warn "检测到旧目录 ${WEB_DIR}/web/static；Rust 2.0 前端已内嵌二进制，Nginx 不应再 root 到该目录"
+    fi
+    if command -v ufw >/dev/null 2>&1 && config_has_local_agent_url "$WEB_CONFIG"; then
+      local ufw_out="" doc_agent_port="${AGENT_PORT:-27960}"
+      if [[ -f "$AGENT_ENV_FILE" ]]; then
+        local env_p=""
+        env_p="$(awk -F= '$1=="WARNO_AGENT_PORT" {gsub(/"/, "", $2); print $2; exit}' "$AGENT_ENV_FILE" 2>/dev/null || true)"
+        [[ "$env_p" =~ ^[0-9]+$ ]] && doc_agent_port="$env_p"
+      fi
+      ufw_out="$(ufw status 2>/dev/null || true)"
+      if printf '%s\n' "$ufw_out" | grep -qi '^Status:[[:space:]]*active' \
+        && printf '%s\n' "$ufw_out" | sed 's/#.*//' | grep -qiE "^[[:space:]]*${doc_agent_port}/tcp([[:space:]]|\(v6\)).*ALLOW[[:space:]]+(IN[[:space:]]+)?Anywhere"; then
+        d_warn "单机模式检测到 UFW 对全网放行 ${doc_agent_port}/tcp（如无外部主控远程连接本机，建议执行: sudo ufw delete allow ${doc_agent_port}/tcp）"
+      fi
     fi
   else
     d_warn "未找到 ${WEB_DIR}（仅从节点部署时属正常）"
